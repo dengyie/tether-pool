@@ -77,17 +77,22 @@ p1_ok() {
 }
 
 # ---- 探测 2: SOCKS5 握手穿透 (转发 → mesh → huawei-sg sing-box) ----
+# 2026-11-23 根修: 旧版在子进程 bash -c 里开 fd3, 父 shell 的 printf >&3 /
+# read <&3 拿到 Bad file descriptor → resp 恒空 → p2 永远失败, "双探针冗余"
+# 实际退化为 probe1 单点。整个握手放进同一个子 shell 内完成。
 p2_ok() {
-    timeout 6 bash -c 'exec 3<>/dev/tcp/'"${PROBE2_ADDR}" 2>/dev/null || return 1
-    printf '\x05\x01\x00' >&3
-    resp=""
-    while [ ${#resp} -lt 2 ]; do
-        IFS= read -r -n1 -t 3 ch <&3 || break
-        resp="${resp}${ch}"
-    done
-    exec 3>&-
-    # 05 00 = no-auth 握手成功 (shell 无法可靠比对 \x05\x00, 用 od 数值判定)
-    printf '%s' "$resp" | od -An -tx1 | tr -d ' \n' | grep -q '^0500$'
+    timeout 8 bash -c '
+        exec 3<>/dev/tcp/'"${PROBE2_ADDR}"' || exit 1
+        printf "\x05\x01\x00" >&3
+        resp=""
+        while [ ${#resp} -lt 2 ]; do
+            IFS= read -r -n1 -t 3 ch <&3 || break
+            resp="${resp}${ch}"
+        done
+        exec 3>&-
+        # 05 00 = no-auth 握手成功 (shell 无法可靠比对 \x05\x00, 用 od 数值判定)
+        printf "%s" "$resp" | od -An -tx1 | tr -d " \n" | grep -q "^0500$"
+    ' 2>/dev/null
 }
 
 # ---- 探测: 短路式, 任一通即健康 ----

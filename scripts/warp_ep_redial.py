@@ -59,6 +59,9 @@ def log(msg):
         pass
 
 
+_lock_fd = None
+
+
 def acquire_lock():
     os.makedirs(LOCK_DIR, exist_ok=True)
     fd = open(os.path.join(LOCK_DIR, "lock"), "w")
@@ -101,7 +104,11 @@ def warp_ok(port):
 
 
 def main():
-    acquire_lock()
+    # 2026-11-23: 必须持有 fd 引用 —— 裸调用返回值被丢弃, CPython 引用计数
+    # 立即回收并关闭文件 → flock 同步释放, 双实例可并发读-改-写 tagmap
+    # 造成 identity 双重分配 (P1 实证)。
+    global _lock_fd
+    _lock_fd = acquire_lock()
     cfg = json.load(open(CONFIG))
     inbounds = {i["tag"]: i for i in cfg.get("inbounds", [])}
     endpoints = cfg.get("endpoints", [])

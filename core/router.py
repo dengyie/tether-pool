@@ -695,11 +695,20 @@ class Router:
             (None, None, target_tier),
             (None, None, None),
         ]
+        # 2026-11-23 P0: ladder 8 级每级一次 list_nodes() 全表扫 (3600 行 + Pydantic
+        # 映射), 且 rehome 全部发生在 BINDING_WRITE_LOCK 内 —— 域故障数百账号时
+        # 数千次全表扫串行化整个服务。改用 list_nodes_snapshot() 一次加载后纯内存
+        # 过滤, 语义与 SQL 等价 (region/egress_type/status/tier 全为等值匹配;
+        # 快照含全部节点, 内存补 status 过滤; 排序无关, 候选集仅做过滤不改序)。
+        snap = self.storage.list_nodes_snapshot()
+        snap_healthy = [n for n in snap if n.status == HealthStatus.HEALTHY.value]
         for region, egress, tier in ladder:
-            cands = self.storage.list_nodes(
-                region=region, egress_type=egress,
-                status=HealthStatus.HEALTHY.value, tier=tier
-            )
+            cands = [
+                n for n in snap_healthy
+                if (region is None or n.region == region)
+                and (egress is None or n.egress_type == egress)
+                and (tier is None or n.tier == tier)
+            ]
             cands = [c for c in cands if c.name not in exclude_names]
             if service in SERVICE_EXCLUSIVE_SERVICES and cands:
                 occupied = self.storage.count_allocations_per_node(service)
@@ -779,12 +788,11 @@ class Router:
                 tier_pref = self._rehome_tier_pref(bound_policy, bound_tier)
                 for t in tier_pref:
                     cands = _svc_exclusive_filter([
-                        n for n in self.storage.list_nodes(
-                            egress_type=bound_egress,
-                            status=HealthStatus.HEALTHY.value,
-                            tier=t,
-                        )
-                        if n.name not in exclude_names
+                        n for n in self.storage.list_nodes_snapshot()
+                        if n.status == HealthStatus.HEALTHY.value
+                        and n.egress_type == bound_egress
+                        and (t is None or n.tier == t)
+                        and n.name not in exclude_names
                     ])
                     if cands:
                         return cands, None
@@ -798,10 +806,14 @@ class Router:
             return (cands or None), None
 
         def _pool(egress: Optional[str], tier: Optional[str]) -> List[ProxyNode]:
-            nodes = self.storage.list_nodes(
-                region=bound_region, egress_type=egress,
-                status=HealthStatus.HEALTHY.value, tier=tier
-            )
+            # 2026-11-23 P0: 锁内全表扫改快照内存过滤 (同 _find_rehome_candidates)
+            nodes = [
+                n for n in self.storage.list_nodes_snapshot()
+                if n.status == HealthStatus.HEALTHY.value
+                and (bound_region is None or n.region == bound_region)
+                and (egress is None or n.egress_type == egress)
+                and (tier is None or n.tier == tier)
+            ]
             return _svc_exclusive_filter(
                 [n for n in nodes if n.name not in exclude_names])
 

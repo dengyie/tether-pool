@@ -6,6 +6,16 @@ from typing import List, Dict
 from core.storage import Storage
 
 
+def _escape_label(value) -> str:
+    """Prometheus exposition-format label escaping (2026-11-23 P1)。
+
+    runtime_metrics 的 label 值含客户端可控字段 (X-Service 头 → svc、report.service),
+    与 gateway/server.py::_escape_label 同款: 未转义的 \" \\n 可注入任意 metric 行
+    毒化抓取。非 str 值 (le 阈值等数值) 先转字符串。"""
+    s = value if isinstance(value, str) else str(value)
+    return s.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+
+
 class MetricsCollector:
     def __init__(self, storage: Storage):
         self.storage = storage
@@ -127,7 +137,7 @@ class MetricsCollector:
                     lines.append(help_line)
                     lines.append(type_line)
                     emitted = True
-                labels = ",".join(f'{k}="{v}"' for k, v in sorted(item["labels"].items()))
+                labels = ",".join(f'{k}="{_escape_label(v)}"' for k, v in sorted(item["labels"].items()))
                 lines.append(f"{name}{{{labels}}} {item['value']:.0f}")
             if emitted:
                 lines.append("")

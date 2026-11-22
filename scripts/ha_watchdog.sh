@@ -63,8 +63,32 @@ for k in "${DISPOSITION_FAIL[@]}"; do KEY="$KEY$k "; done
 PREV=$(cat "$STATE" 2>/dev/null)
 if [ -z "$PREV" ]; then
   echo "$KEY" > "$STATE"
-  echo "[HA_SELFHEAL] first-seen failures: $KEY — restarting services"
-  for svc in ip-pool-api ip-pool-gateway ip-pool-huawei-bridge pigeonw-bridge; do
+  echo "[HA_SELFHEAL] first-seen failures: $KEY — precise disposition"
+  # 2026-11-23: 旧版无条件 try-restart 全部四服务 —— 磁盘/tmp/WAL 告警也会
+  # 重启健康的 api+gateway+两桥核; 其中桥核 restart 会全量重摇 WARP 会话
+  # (warp_ep_redial.py 明示净期望为负)。改为按 FAIL key 精确处置:
+  # 服务类只重启对应服务, 资源类 (disk/tmp/wal) 只告警不重启。
+  RESTART=()
+  for k in "${!FAIL[@]}"; do
+    case "$k" in
+      ip-pool-api)      RESTART+=("ip-pool-api") ;;
+      ip-pool-gateway)  RESTART+=("ip-pool-gateway") ;;
+      ip-pool-huawei-bridge|bridge_listeners) RESTART+=("ip-pool-huawei-bridge") ;;
+      pigeonw-bridge)   RESTART+=("pigeonw-bridge") ;;
+      api_health)       RESTART+=("ip-pool-api") ;;
+      disk|tmp_disk|wal_giant)
+        echo "[HA_ALERT] $k=${FAIL[$k]} — resource alert only, NOT restarting services"
+        ;;
+    esac
+  done
+  # 去重 (如 ip-pool-api + api_health 同时命中), 保持插入序
+  SEEN=" "; UNIQUE=()
+  for svc in "${RESTART[@]}"; do
+    case "$SEEN" in *" $svc "*) continue ;; esac
+    SEEN="$SEEN$svc "; UNIQUE+=("$svc")
+  done
+  for svc in "${UNIQUE[@]}"; do
+    echo "[HA_SELFHEAL] try-restart $svc"
     systemctl try-restart "$svc"
   done
   exit 0

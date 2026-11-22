@@ -269,18 +269,24 @@ def update_sing_box_config(endpoints, mesh_ip, start_port=10881, has_native_v6=F
     cfg["route"]["rules"] = rules
 
     # Write temp and check syntax
-    tmp_cfg = "/tmp/sing-box-check.json"
-    with open(tmp_cfg, "w", encoding="utf-8") as f:
+    # 2026-11-23: mkstemp 0600 —— cfg 含 WireGuard private_key, 旧版 open("w")
+    # 按 umask 0644 落 /tmp, 窗口内全局可读; 同目录唯一 tmp + os.replace 原子替换
+    # (旧版 open(SING_BOX_CONFIG,"w") 原地截断, 中途被杀留半截 config)。
+    import tempfile
+    fd, tmp_cfg = tempfile.mkstemp(
+        dir=os.path.dirname(SING_BOX_CONFIG) or "/tmp",
+        prefix="sing-box-check.", suffix=".json")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
         json.dump(cfg, f, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
 
     print("[*] Checking sing-box configuration syntax...")
     run_cmd(["sing-box", "check", "-c", tmp_cfg])
     print("[+] Syntax check passed!")
 
-    # Atomic move
-    with open(SING_BOX_CONFIG, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, indent=2)
-    os.remove(tmp_cfg)
+    # Atomic replace (目标与 tmp 同目录同文件系统)
+    os.replace(tmp_cfg, SING_BOX_CONFIG)
     print(f"[+] Written new configuration to {SING_BOX_CONFIG}.")
 
     # Restart service
