@@ -130,16 +130,103 @@ _INFO_ENTRY_RE = re.compile(
     r"剩余流量|套餐到期|官网|放丢失|建议|到期时间|重置|订阅|流量：|过期")
 
 
+def _decode_ss_userinfo(userinfo: str):
+    """SIP002 userinfo -> (method, password)。SIP002 允许 base64url(method:password)
+    (无 padding) 或明文 method:password。base64 字母表含 '/'/'_' 会干扰 urlsplit,
+    故由调用方在 raw URI 上手工切分后再传入。解码失败返回 None (宁缺勿错)。"""
+    s = urllib.parse.unquote(userinfo)
+    if ":" in s:
+        method, _, password = s.partition(":")
+        return (method, password) if method and password else None
+    pad = "=" * (-len(s) % 4)
+    for cand in (s + pad, s.replace("-", "+").replace("_", "/") + pad):
+        try:
+            dec = base64.b64decode(cand, validate=True).decode("utf-8")
+        except Exception:
+            continue
+        if ":" in dec:
+            method, _, password = dec.partition(":")
+            return (method, password) if method and password else None
+    return None
+
+
+def _parse_ss_uri(uri: str):
+    """ss:// SIP002 URI -> Clash (mihomo) ss proxy dict。不支持的 plugin / 缺
+    字段返回 None。手工切 fragment/query/userinfo@host:port, 避开 urlsplit 对
+    base64 中 '/' 的截断与对 IPv6 的歧义。"""
+    rest = uri.strip()[len("ss://"):]
+    name = ""
+    if "#" in rest:
+        rest, frag = rest.split("#", 1)
+        name = urllib.parse.unquote(frag).strip()
+    plugin = None
+    if "?" in rest:
+        rest, query = rest.split("?", 1)
+        q = urllib.parse.parse_qs(query, keep_blank_values=True)
+        plugin = (q.get("plugin") or [None])[0]
+    if "@" not in rest:
+        return None
+    userinfo, hostport = rest.rsplit("@", 1)
+    if hostport.startswith("["):
+        m = re.match(r"\[([^\]]+)\]:(\d+)$", hostport)
+        if not m:
+            return None
+        server, port = m.group(1), int(m.group(2))
+    else:
+        if ":" not in hostport:
+            return None
+        server, port_s = hostport.rsplit(":", 1)
+        if not port_s.isdigit():
+            return None
+        port = int(port_s)
+    if not server or port <= 1 or not name:
+        return None
+    cred = _decode_ss_userinfo(userinfo)
+    if not cred:
+        return None
+    method, password = cred
+    p = {"name": name, "type": "ss", "server": server, "port": port,
+         "cipher": method, "password": password, "udp": True}
+    if plugin:
+        # plugin=obfs-local;obfs=http;obfs-host=x  /  v2ray-plugin;mode=websocket;...
+        parts = urllib.parse.unquote(plugin).split(";")
+        kind = parts[0]
+        opts = {}
+        for kv in parts[1:]:
+            k, _, v = kv.partition("=")
+            opts[k] = v
+        if kind in ("obfs-local", "simple-obfs", "obfs"):
+            p["plugin"] = "obfs"
+            p["plugin-opts"] = {"mode": opts.get("obfs", "")}
+            if opts.get("obfs-host"):
+                p["plugin-opts"]["host"] = opts["obfs-host"]
+        elif kind == "v2ray-plugin":
+            p["plugin"] = "v2ray-plugin"
+            po = {}
+            for src, dst in (("mode", "mode"), ("host", "host"), ("path", "path")):
+                if opts.get(src):
+                    po[dst] = opts[src]
+            if "tls" in opts and opts["tls"].lower() not in ("0", "false", "none"):
+                po["tls"] = True
+            p["plugin-opts"] = po
+        else:
+            return None  # 未知 plugin 宁缺勿错, 不进池
+    return p
+
+
 def _parse_uri_to_clash(uri: str):
-    """单条 trojan/hysteria2/vless URI -> Clash (mihomo) proxy dict; 不支持
+    """单条 trojan/hysteria2/vless/ss URI -> Clash (mihomo) proxy dict; 不支持
     的 scheme/字段缺失返回 None (宁缺勿错)。字段映射按 mihomo 配置 schema:
 
     - trojan: password + sni/peer + allowInsecure -> skip-cert-verify
     - hysteria2: password(可含 auth 或 uri userinfo) + sni + insecure + mport -> ports
     - vless: uuid + sni + flow/fp/security -> reality-opts 仅当 pbk 参数在
+    - ss: SIP002 base64/明文 userinfo -> cipher/password, plugin -> plugin-opts
     """
     u = urllib.parse.urlsplit(uri.strip())
     scheme = (u.scheme or "").lower()
+    if scheme == "ss":
+        return _parse_ss_uri(uri)
     try:
         port = u.port
     except ValueError:

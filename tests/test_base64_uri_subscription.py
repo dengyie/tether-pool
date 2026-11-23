@@ -110,3 +110,45 @@ def test_malformed_uris_return_none_not_raise():
         "vless://u@h:443?encryption=not-none#enc-unsupported",
     ):
         assert sub._parse_uri_to_clash(bad) is None, bad
+
+
+# --- ss:// SIP002 (2026-11-23 SUB13 接入: subcdn.rtx.al 返回单节点 ss URI) ---
+
+def test_ss_sip002_base64_userinfo_and_plain():
+    b64cred = base64.b64encode(b"aes-128-gcm:pw-ss-1").decode().rstrip("=")
+    uri = f"ss://{b64cred}@47.74.128.123:52416#IEPL%20%7C%20%E6%96%B0%E5%8A%A0%E5%9D%A1"
+    p = sub._parse_uri_to_clash(uri)
+    assert p["type"] == "ss" and p["cipher"] == "aes-128-gcm"
+    assert p["password"] == "pw-ss-1"
+    assert p["server"] == "47.74.128.123" and p["port"] == 52416
+    assert p["name"] == "IEPL | 新加坡" and p["udp"] is True
+    # 明文 userinfo 变体
+    p2 = sub._parse_uri_to_clash("ss://chacha20-ietf-poly1305:pw2@example.com:8388#JP02")
+    assert p2["cipher"] == "chacha20-ietf-poly1305" and p2["password"] == "pw2"
+    # base64url 变体 (-_)
+    urlcred = base64.urlsafe_b64encode(b"aes-256-gcm:pw3").decode().rstrip("=")
+    p3 = sub._parse_uri_to_clash(f"ss://{urlcred}@example.com:443#P3")
+    assert p3["cipher"] == "aes-256-gcm" and p3["password"] == "pw3"
+
+
+def test_ss_obfs_and_v2ray_plugin_and_rejects():
+    b64cred = base64.b64encode(b"aes-128-gcm:pw").decode().rstrip("=")
+    # obfs-local plugin
+    p = sub._parse_uri_to_clash(
+        f"ss://{b64cred}@h.example.com:443?plugin=obfs-local%3Bobfs%3Dhttp%3Bobfs-host%3Dcdn.example.com#N1")
+    assert p["plugin"] == "obfs"
+    assert p["plugin-opts"] == {"mode": "http", "host": "cdn.example.com"}
+    # v2ray-plugin + tls
+    p2 = sub._parse_uri_to_clash(
+        f"ss://{b64cred}@h.example.com:443?plugin=v2ray-plugin%3Bmode%3Dwebsocket%3Btls#N2")
+    assert p2["plugin"] == "v2ray-plugin"
+    assert p2["plugin-opts"]["mode"] == "websocket" and p2["plugin-opts"]["tls"] is True
+    # 未知 plugin 拒绝
+    assert sub._parse_uri_to_clash(f"ss://{b64cred}@h:443?plugin=shadowsocks-2022#N3") is None
+    # 缺 fragment 名字 / 非 b64 且无冒号的 userinfo / 无 @ -> 拒绝
+    assert sub._parse_uri_to_clash(f"ss://{b64cred}@h:443") is None
+    assert sub._parse_uri_to_clash("ss://!!!@h:443#N4") is None
+    assert sub._parse_uri_to_clash("ss://h:443#N5") is None
+    # IPv6 hostport
+    p6 = sub._parse_uri_to_clash(f"ss://{b64cred}@[2001:db8::1]:9443#V6")
+    assert p6["server"] == "2001:db8::1" and p6["port"] == 9443
