@@ -41,7 +41,10 @@ def backup_with_rotation(backup_dir: Path, sources: Iterable[Path],
     stamp = time.strftime("%Y%m%d-%H%M%S")
     for src in sources:
         name = f"{src.name}.{stamp}{suffix}"
-        (backup_dir / name).write_bytes(src.read_bytes())
+        dst = backup_dir / name
+        dst.write_bytes(src.read_bytes())
+        # 2026-11-23 S1: 备份含代理凭据, 默认 0644 本机多用户可读 —— 收紧 0600
+        os.chmod(dst, 0o600)
     tag = f"{suffix}" if suffix else ""
     prefix = "*-" + tag if tag else ""
     # 用显式 fnmatch: sub(无后缀) 只收纯时间戳, 带后缀脚本只收自己那份

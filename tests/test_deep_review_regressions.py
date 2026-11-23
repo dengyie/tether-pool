@@ -615,3 +615,114 @@ def test_gateway_relay_budget_split_not_starved(storage, monkeypatch):
     # direct 拿一半预算, relay 腿拿到另一半且实际执行
     assert observed["direct_timeout"] <= gw.CONNECT_TIMEOUT / 2 + 0.01
     assert observed["relay_timeout"] >= gw.CONNECT_TIMEOUT / 2 - 0.01
+
+
+def test_exclusive_sweep_batch_mutex_digs_down_ladder(storage):
+    """2026-11-23 P1 回归锚 (core 审计发现 1): exclusive 服务无约束单元的
+    批内互斥必须传 extra_occupied 逐级应用 —— 旧版在 ladder 返回后才做
+    sweep_picked 后缀过滤, 顶级唯一空闲节点被第一个账号挑走后, 第二个账号
+    顶级候选被清空即直接 blocked, 跳过所有下级 rung (跨区/跨 tier 明明健康),
+    结构性钉死在死节点等下一轮 (CRC32 确定性挑选让第一账号再次抢占, 永久饥饿)。
+
+    场景: 2 个 zcode-hub 账号挂同一死节点; 同 region+egress+tier 顶级仅 1
+    空闲节点 + 下级 (跨 tier) 1 空闲节点 -> 两账号都必须迁出且不共占。
+    """
+    from core.router import Router, SERVICE_EXCLUSIVE_SERVICES
+    assert "zcode-hub" in SERVICE_EXCLUSIVE_SERVICES
+
+    def n(name, region="us-west", tier="standard", host="127.0.0.1"):
+        storage.upsert_node(ProxyNode(
+            name=name, host=host, port=1080, region=region,
+            egress_type="warp_ipv6", status=HealthStatus.HEALTHY.value,
+            tier=tier,
+        ))
+
+    # 注意: fault_domain 默认按 host 派生 —— 候选节点必须用独立 host, 否则
+    # 会被 domain_peers (同宿主兄弟, rehome 语义上正确地) 全部排除。
+    n("dead-x")                                       # 死节点 (待 rehome)
+    n("top-free-1", tier="premium", host="10.0.0.1")  # 顶级空闲 (同 region+egress+premium)
+    n("top-free-2", tier="premium", host="10.0.0.2")  # 顶级空闲 x2
+    n("lower-free", tier="standard", host="10.0.0.3")  # 下级 rung 空闲
+    storage.batch_save_allocations([
+        ("zcode-hub", "acc-1", "dead-x", "2026-11-20T00:00:00"),
+        ("zcode-hub", "acc-2", "dead-x", "2026-11-20T00:00:00"),
+    ])
+    storage.update_node_status("dead-x", HealthStatus.DEAD.value)
+
+    router = Router(storage)
+    result = router.rehome_leases_for_node("dead-x")
+    # 两账号都必须迁出: 旧代码 acc-2 被 blocked (rehomed=1), 新代码双双迁出。
+    # rehomed_count 计 leases 表, allocations_rehomed_count 计通用绑定表, 各自为 2。
+    assert result["allocations_rehomed_count"] == 2, (
+        f"exclusive batch mutex broken: {result}"
+    )
+    assert result["rehome_blocked_count"] == 0, (
+        f"no account should be blocked: {result}"
+    )
+    assert len({d["to_node"] for d in result["details"]}) == 2, (
+        f"accounts share nodes: {result['details']}"
+    )
+    # 不共占同一节点
+    occupied = {a["node_name"] for a in storage.list_allocations_by_service("zcode-hub")
+                if a["account_id"] in ("acc-1", "acc-2")}
+    assert len(occupied) == 2, f"accounts share nodes: {occupied}"
+
+
+def test_snapshot_sees_cross_connection_commit_within_ttl(storage):
+    """2026-11-23 C1 回归锚 (core 审计发现 3): 写路径失效钩子在事务提交前执行,
+    写窗口内读线程可能把旧数据以新鲜时间戳缓存满 TTL。护栏 = 读时校验
+    PRAGMA data_version (其它连接提交必 +1)。同 TTL 内另一连接提交后, 快照
+    必须反映新状态, 而不是等 TTL 过期。"""
+    _node(storage, "dv-a")
+    snap1 = storage.list_nodes_snapshot()
+    assert [n.name for n in snap1] == ["dv-a"]
+    # 另一连接提交一次写 (模拟写线程的事务窗口交错)
+    import sqlite3
+    other = sqlite3.connect(str(storage.db_path))
+    other.execute("UPDATE nodes SET status='dead' WHERE name='dv-a'")
+    other.commit()
+    other.close()
+    # 同 TTL 窗口内再取快照: data_version 已变 -> 必须重建, 看到 dead
+    snap2 = storage.list_nodes_snapshot()
+    assert [n.status for n in snap2] == ["dead"]
+
+
+def test_allocator_uses_snapshot_not_full_scans(storage, monkeypatch):
+    """2026-11-23 C2 回归锚 (core 审计发现 2): allocator 旧版每个 ladder rung
+    一次 list_nodes() 全表扫 (最坏 ~19 次) 全在 BINDING_WRITE_LOCK 内; 新版
+    必须只走一次 list_nodes_snapshot() + 内存过滤。"""
+    _node(storage, "alloc-snap-1")
+    from core.allocator import AllocationEngine
+    calls = {"plain": 0, "snap": 0}
+    orig_plain = storage.list_nodes
+    orig_snap = storage.list_nodes_snapshot
+
+    def spy_plain(*a, **kw):
+        calls["plain"] += 1
+        return orig_plain(*a, **kw)
+
+    def spy_snap(*a, **kw):
+        calls["snap"] += 1
+        return orig_snap(*a, **kw)
+
+    monkeypatch.setattr(storage, "list_nodes", spy_plain)
+    monkeypatch.setattr(storage, "list_nodes_snapshot", spy_snap)
+    eng = AllocationEngine(storage)
+    eng.acquire_single(service="t", account_id="a", egress_preference="warp_ipv6")
+    assert calls["snap"] >= 1, "allocator must use snapshot cache"
+    assert calls["plain"] <= 2, f"too many full-table scans in allocator: {calls}"
+
+
+def test_allocator_residential_excluded_from_ladder_not_fallback(storage):
+    """C2 同款护栏: residential 家宽在主阶梯 (egress_preference=None) 被排除,
+    但全池枯竭时 availability-first 兜底仍可用 (对齐 Router 最终兜底语义)。"""
+    storage.upsert_node(ProxyNode(
+        name="res-metered", host="10.0.0.9", port=1080, region="us-west",
+        egress_type="clash_proxy", status=HealthStatus.HEALTHY.value,
+        tags=["residential"],
+    ))
+    from core.allocator import AllocationEngine
+    eng = AllocationEngine(storage)
+    # 只有家宽节点 -> 主阶梯滤掉为空 -> 兜底级可用 (不过滤 residential)
+    item = eng.acquire_single(service="t", account_id="a", egress_preference=None)
+    assert item.node_name == "res-metered"

@@ -87,7 +87,15 @@ def gen_one(idx):
 
 def main():
     target = int(sys.argv[1]) if len(sys.argv) > 1 else 150
-    pool = json.load(open(POOL_FILE))
+    # 2026-11-23 S3: json.load 失败即中止 —— pool 文件半截/损坏时 open("w") 会把
+    # 现存 150+ 私钥全量 truncate 掉 (不可再生, 每个 identity 一次性注册)。
+    try:
+        with open(POOL_FILE) as f:
+            pool = json.load(f)
+    except (ValueError, OSError) as e:
+        print(f"FAIL: pool file unreadable/corrupt ({e}); refusing to truncate "
+              f"{POOL_FILE} — inspect it manually first", file=sys.stderr)
+        sys.exit(1)
     print("pool:", len(pool), "-> target:", target)
     fails = 0
     while len(pool) < target and fails < 10:
@@ -95,8 +103,17 @@ def main():
         try:
             info = gen_one(idx)
             pool.append(info)
-            with open(POOL_FILE, "w") as f:
-                json.dump(pool, f, indent=2)
+            # 2026-11-23 S3: 原子写 (tmp + os.replace) 替代 truncate-then-write,
+            # 崩溃不再留半截 json; POOL_FILE 含 WARP 私钥, 0600 收紧
+            import os
+            import tempfile
+            _fd, _tmp = tempfile.mkstemp(dir="/root/warp-pool", prefix="endpoints.json.")
+            with os.fdopen(_fd, "w") as _f:
+                json.dump(pool, _f, indent=2)
+                _f.flush()
+                os.fsync(_f.fileno())
+            os.chmod(_tmp, 0o600)
+            os.replace(_tmp, POOL_FILE)
             print(f"[+] #{idx}: {info['device_id'][:8]} v6={info['v6'][:28]}")
             fails = 0
             time.sleep(4)

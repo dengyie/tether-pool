@@ -165,16 +165,22 @@ def load_initial_nodes():
         print(f"[+] geo-fixed guard: {overridden} node(s) region taken from DB (probe is source of truth)")
     # tombstone 护栏 (janitor 2026-11-15): 连续 DEAD 7d 已被驱逐的节点不在
     # yaml 重载/自上报里复活 —— 否则驱逐会被每次重启撤销。
-    tombstones = storage.get_tombstones()
-    skipped_tombstoned = 0
-    if tombstones:
-        before = len(nodes_data)
-        nodes_data = [item for item in nodes_data if item.get("name") not in tombstones]
-        skipped_tombstoned = before - len(nodes_data)
-        if skipped_tombstoned:
-            print(f"[+] tombstone guard: {skipped_tombstoned} evicted node(s) skipped on reload "
-                  f"(POST /v1/nodes/{{name}}/revive to lift)")
-    for item in nodes_data:
+    # 2026-11-23 F3: 读取与 upsert 全 span 纳入 BINDING_WRITE_LOCK —— 旧版在锁外
+    # 读 tombstones, janitor 驱逐 (持此锁) 插进「读快照 → upsert」之间时节点仍会
+    # 复活 (TOCTOU)。janitor 侧 record_tombstone + delete_node 同持此锁, 锁内读
+    # 快照后驱逐要么先完成 (本函数看到 tombstone 跳过) 要么在后 (upsert 先落,
+    # janitor 照常删), 不再有交错复活窗口。
+    with BINDING_WRITE_LOCK:
+        tombstones = storage.get_tombstones()
+        skipped_tombstoned = 0
+        if tombstones:
+            before = len(nodes_data)
+            nodes_data = [item for item in nodes_data if item.get("name") not in tombstones]
+            skipped_tombstoned = before - len(nodes_data)
+            if skipped_tombstoned:
+                print(f"[+] tombstone guard: {skipped_tombstoned} evicted node(s) skipped on reload "
+                      f"(POST /v1/nodes/{{name}}/revive to lift)")
+        for item in nodes_data:
             configured_tier = item.get("tier")
             score, init_tier, _ = IPQualityEvaluator.evaluate_node(
                 tags=item.get("tags", []),
@@ -205,30 +211,31 @@ def load_initial_nodes():
                 quality_score=score
             )
             storage.upsert_node(node)
-    print(f"[+] Loaded/upserted {len(nodes_data)} nodes into storage.")
+        print(f"[+] Loaded/upserted {len(nodes_data)} nodes into storage.")
 
-    # Legacy `leases` rows without an allocation predate the universal layer; backfill
-    # them so capacity accounting, monitoring and re-homing share one source of truth.
-    migrated = storage.migrate_legacy_leases()
-    if migrated:
-        print(f"[+] Migrated {migrated} legacy lease(s) into account_allocations.")
+        # Legacy `leases` rows without an allocation predate the universal layer; backfill
+        # them so capacity accounting, monitoring and re-homing share one source of truth.
+        migrated = storage.migrate_legacy_leases()
+        if migrated:
+            print(f"[+] Migrated {migrated} legacy lease(s) into account_allocations.")
 
-    # Nodes absent from the authority config are marked DEAD so the existing self-healing
-    # path can re-home their bindings. Hard deletion is destructive (it cascades to
-    # account_allocations and leases) and therefore requires an explicit opt-in.
-    if len(nodes_data) >= MIN_CONFIG_NODES_FOR_PRUNE:
-        keep_names = [item["name"] for item in nodes_data]
-        if PRUNE_MISSING_NODES:
-            pruned = storage.prune_nodes_except(keep_names)
-            if pruned:
-                print(f"[!] Deleted {len(pruned)} nodes absent from {os.path.basename(CONFIG_FILE)} "
-                      f"(IP_POOL_PRUNE_MISSING_NODES=1)")
-        else:
-            stale = storage.mark_nodes_missing_as_dead(keep_names)
-            if stale:
-                print(f"[+] Marked {len(stale)} nodes absent from {os.path.basename(CONFIG_FILE)} as DEAD "
-                      f"(bindings preserved for self-healing)")
-    return len(nodes_data)
+        # Nodes absent from the authority config are marked DEAD so the existing self-healing
+        # path can re-home their bindings. Hard deletion is destructive (it cascades to
+        # account_allocations and leases) and therefore requires an explicit opt-in.
+        # F3: prune/mark-dead 与 tombstone 读取同锁 —— janitor 驱逐不与 reload 交错。
+        if len(nodes_data) >= MIN_CONFIG_NODES_FOR_PRUNE:
+            keep_names = [item["name"] for item in nodes_data]
+            if PRUNE_MISSING_NODES:
+                pruned = storage.prune_nodes_except(keep_names)
+                if pruned:
+                    print(f"[!] Deleted {len(pruned)} nodes absent from {os.path.basename(CONFIG_FILE)} "
+                          f"(IP_POOL_PRUNE_MISSING_NODES=1)")
+            else:
+                stale = storage.mark_nodes_missing_as_dead(keep_names)
+                if stale:
+                    print(f"[+] Marked {len(stale)} nodes absent from {os.path.basename(CONFIG_FILE)} as DEAD "
+                          f"(bindings preserved for self-healing)")
+        return len(nodes_data)
 
 
 async def _scheduled_probe_sweep():
@@ -299,36 +306,59 @@ def _remove_from_config(name: str) -> bool:
 
     三轮 review P0 修 (2026-11-15): 3426 条目的大文件绝不能 truncate-then-write
     —— 进程崩溃/并发 reload 读到半截文件, 若条目数 > MIN_CONFIG_NODES_FOR_PRUNE
-    还会触发毁灭性 prune。tmp + os.replace 原子落盘。"""
+    还会触发毁灭性 prune。tmp + os.replace 原子落盘。
+
+    2026-11-23 S4: 刷新脚本 (sub/skyward/teleapi/pigeonw) 持
+    /tmp/ip-pool-bridge-writer.lock 做整份 read-modify-write; 本函数若不持同一把
+    锁, 驱逐删除会插进刷新脚本读-旧全量→写-新全量之间被整份覆盖回去 (节点复活)。
+    flock 跨进程互斥, 阻塞获取 (驱逐低频, 等刷新完再删)。"""
+    import errno as _errno
+    import fcntl as _fcntl
     import tempfile as _tempfile
-    with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-        lines = f.readlines()
-    start = None
-    for i, line in enumerate(lines):
-        if line.rstrip("\n") == f"- name: {name}" or line.strip() == f"- name: {name}":
-            start = i
+    from scripts.atomic_yaml import BRIDGE_WRITER_LOCK
+    _wfd = open(BRIDGE_WRITER_LOCK, "w")
+    while True:
+        try:
+            _fcntl.flock(_wfd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
             break
-    if start is None:
-        return False
-    end = len(lines)
-    for j in range(start + 1, len(lines)):
-        if lines[j].startswith("- name:") or lines[j].strip() == "- name:":
-            end = j
-            break
-    with open(CONFIG_FILE + ".bak", "w", encoding="utf-8") as f:
-        f.writelines(lines)
-    del lines[start:end]
-    fd, tmp_path = _tempfile.mkstemp(dir=os.path.dirname(CONFIG_FILE) or ".",
-                                     prefix=".nodes.yaml.", suffix=".tmp")
+        except OSError as e:
+            if e.errno not in (_errno.EAGAIN, _errno.EACCES):
+                raise
+            time.sleep(1)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
+        with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+            lines = f.readlines()
+        start = None
+        for i, line in enumerate(lines):
+            if line.rstrip("\n") == f"- name: {name}" or line.strip() == f"- name: {name}":
+                start = i
+                break
+        if start is None:
+            return False
+        end = len(lines)
+        for j in range(start + 1, len(lines)):
+            if lines[j].startswith("- name:") or lines[j].strip() == "- name:":
+                end = j
+                break
+        with open(CONFIG_FILE + ".bak", "w", encoding="utf-8") as f:
             f.writelines(lines)
-        os.replace(tmp_path, CONFIG_FILE)  # 原子: 读者要么看旧全量要么看新全量
-    except Exception:
-        if os.path.exists(tmp_path):
-            os.unlink(tmp_path)
-        raise
-    return True
+        del lines[start:end]
+        fd, tmp_path = _tempfile.mkstemp(dir=os.path.dirname(CONFIG_FILE) or ".",
+                                         prefix=".nodes.yaml.", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.writelines(lines)
+            os.replace(tmp_path, CONFIG_FILE)  # 原子: 读者要么看旧全量要么看新全量
+        except Exception:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+            raise
+        return True
+    finally:
+        try:
+            _fcntl.flock(_wfd, _fcntl.LOCK_UN)
+        finally:
+            _wfd.close()
 
 
 def _node_lifecycle_janitor_sweep():
@@ -410,14 +440,20 @@ app = FastAPI(
 
 
 def _provided_token(request: Request) -> str:
-    """Token from the Authorization header, cookie, or query parameter."""
+    """Token from the Authorization header, cookie, or query parameter.
+
+    2026-11-23 F5: query `?token=` 只在 /dashboard 握手端点被接受 (换 cookie 后
+    302 剥离) —— 其余端点一律不再从 query 读凭据。裸 URL (Referer/访问日志/
+    浏览器历史) 泄漏面收敛到 dashboard 单端点, 且该端点成功即剥 query。"""
     auth_header = request.headers.get("authorization", "")
     if auth_header.startswith("Bearer "):
         return auth_header[len("Bearer "):].strip()
     cookie = request.cookies.get(AUTH_COOKIE_NAME, "")
     if cookie:
         return cookie
-    return request.query_params.get("token", "").strip()
+    if request.url.path == "/dashboard":
+        return request.query_params.get("token", "").strip()
+    return ""
 
 
 async def _request_service(request: Request) -> Optional[str]:
@@ -425,16 +461,28 @@ async def _request_service(request: Request) -> Optional[str]:
 
     支持通用 `service` 与反女巫/电池接口使用的 `target_service`；同时检查
     query 和 JSON body，避免额外参数遮蔽 handler 实际消费的业务作用域。
-    Starlette 会缓存窥视过的 body，端点仍可正常解析。"""
+    Starlette 会缓存窥视过的 body，端点仍可正常解析。
+
+    2026-11-23 F4: 鉴权中间件在验证 token 前就 await request.json() 读完整
+    body —— 未认证请求可借超大 body 耗尽解析内存。加 content-length 上限
+    (业务 body 只有几 KB 的 scope 声明; 超限视为无 body, 鉴权口径不受影响,
+    后续 handler 自己按 413/422 拒绝)。"""
     scopes = [
         value.strip()
         for key in ("service", "target_service")
         for value in request.query_params.getlist(key)
         if value and value.strip()
     ]
+    # 256KB 上限: scope 声明只需几字节; 巨型 body 不为鉴权而解析
+    _AUTH_PEEK_BODY_LIMIT = 256 * 1024
     if (request.headers.get("content-type", "") or "").startswith("application/json"):
         try:
-            body = await request.json()
+            if int(request.headers.get("content-length") or 0) <= _AUTH_PEEK_BODY_LIMIT:
+                body = await request.json()
+            else:
+                body = None
+        except (ValueError, TypeError):
+            body = None  # 缺失/非数值 content-length -> 流式 body, 不窥视 (保守放行鉴权)
         except Exception:
             body = None
         if isinstance(body, dict):

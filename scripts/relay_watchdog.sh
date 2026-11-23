@@ -40,7 +40,13 @@ if ! mkdir "$LOCKDIR" 2>/dev/null; then
   OLD_PID=$(cat "$LOCKDIR/pid" 2>/dev/null || echo "")
   STALE=$(find "$LOCKDIR" -maxdepth 0 -mmin +10 2>/dev/null)
   if [ -n "$STALE" ]; then
-    [ -n "$OLD_PID" ] && kill "$OLD_PID" 2>/dev/null
+    # 2026-11-23 review P3: 陈旧锁接管的 kill 必须验命令行 —— 与 flip_to 内
+    # 桥核 kill 同款 PID 复用防护: 旧 PID 可能已被复用成无关进程, 盲杀 = 误杀。
+    # 验证失败也要清锁 (陈旧锁本身要接管), 只是不 kill。
+    if [ -n "$OLD_PID" ] && kill -0 "$OLD_PID" 2>/dev/null \
+       && ps -p "$OLD_PID" -o args= 2>/dev/null | grep -q "relay_watchdog.sh"; then
+      kill "$OLD_PID" 2>/dev/null
+    fi
     rm -rf "$LOCKDIR"
     mkdir "$LOCKDIR" 2>/dev/null || exit 0
   else

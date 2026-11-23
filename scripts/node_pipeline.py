@@ -87,10 +87,26 @@ def load_manifest() -> dict:
 
 
 def atomic_write_text(path: Path, content: str):
-    """同目录 tmp + os.replace, 避免并发读者(Verge)读到半文件."""
-    tmp = Path(str(path) + ".tmp")
-    tmp.write_text(content, encoding="utf-8")
-    os.replace(tmp, path)
+    """同目录 tmp + os.replace, 避免并发读者(Verge)读到半文件.
+
+    2026-11-23 review P3: ①固定名 .tmp 并发实例互踩 -> mkstemp 唯一名;
+    ②replace 前 fsync —— 断电后 replace 已生效而页缓存未刷时可留空/短文件
+    (与 atomic_yaml.atomic_write_text 同一契约)。"""
+    import tempfile as _tf
+    fd, tmp_name = _tf.mkstemp(dir=str(path.parent), prefix=path.name + ".", suffix=".tmp")
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def save_manifest(m: dict):

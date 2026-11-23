@@ -95,11 +95,22 @@ def slot_key(idx):
 
 def main():
     import yaml
+    from atomic_yaml import acquire_bridge_writer_lock, release_bridge_writer_lock
+    # 2026-11-23 S4: 读-改-写 huawei-bridge.yaml/nodes.yaml 的 span 与其它刷新脚本
+    # 互斥 (sub/skyward/teleapi 已持此锁) —— 后写者整份覆盖先写者部署的丢更新竞态。
+    # 先拿自身重入锁 (非阻塞, 拿不到立即退出), 再等写锁 (带超时); 与 sub/
+    # skyward/teleapi 的顺序一致, 避免自锁已占时白等 600s 写锁。
     lock_fd = open(LOCK, "w")
     try:
         fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         print("[PIGEONW_REFRESH_SKIP] another refresh is running", file=sys.stderr)
+        return 0
+    bridge_wlock = acquire_bridge_writer_lock()
+    if bridge_wlock is None:
+        print("[PIGEONW_REFRESH_SKIP] bridge writer lock held by another refresher",
+              file=sys.stderr)
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
         return 0
     try:
         force_drop = False
@@ -356,6 +367,7 @@ def main():
         return 1
     finally:
         fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        release_bridge_writer_lock(bridge_wlock)  # 2026-11-23 S4: 全 span 互斥
 
 
 if __name__ == "__main__":

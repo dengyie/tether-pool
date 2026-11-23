@@ -36,11 +36,26 @@ class NodeStore:
     # SQLite 文件, 单值类级缓存会把 A 库的快照喂给 B 库 (test_gateway 串扰实证)
     _snapshots: Dict[str, List[ProxyNode]] = {}
     _snapshot_ts: Dict[str, float] = {}
+    _snapshot_data_version: Dict[str, int] = {}
     _snapshot_lock = threading.Lock()
 
     def _invalidate_node_cache(self):
         key = str(getattr(self, "db_path", "?"))
         type(self)._snapshots.pop(key, None)
+
+    def _current_data_version(self) -> int:
+        """SQLite 页库变更计数值 (本连接提交不变, 其它连接提交必 +1)。
+
+        2026-11-23 C1 根修消费端护栏: 写路径的失效钩子在【事务提交前】执行,
+        写窗口内读线程可能把旧数据以新鲜时间戳写入缓存存活满 TTL —— 入口
+        失效防不住这个交错 (根修需把 11 处失效全部移进 finally, 触碰面太大)。
+        读侧校验 data_version: 缓存命中且版本号与建缓存时不符 -> 视为失效。
+        其它进程 (gateway) 的写同样被本进程读到 -> 跨进程也能提前感知。"""
+        try:
+            with self._get_conn() as conn:
+                return conn.execute("PRAGMA data_version").fetchone()[0]
+        except Exception:
+            return -1  # 查不到 -> 不校验 (TTL 兜底)
 
     def list_nodes_snapshot(self) -> List[ProxyNode]:
         """全表快照 (缓存版): 排序与 list_nodes() 的 ORDER BY name 一致。
@@ -54,15 +69,25 @@ class NodeStore:
         now = _time.time()
         snap = cls._snapshots.get(key)
         if snap is not None and now - cls._snapshot_ts.get(key, 0.0) <= cls._SNAPSHOT_TTL:
-            return snap
+            # C1 护栏: 其它连接 (本进程写线程/跨进程) 在建缓存后提交过 -> 失效
+            dv = self._current_data_version()
+            if dv >= 0 and dv != cls._snapshot_data_version.get(key, dv):
+                cls._snapshots.pop(key, None)
+            else:
+                return snap
         with cls._snapshot_lock:
             now = _time.time()
             snap = cls._snapshots.get(key)
             if snap is not None and now - cls._snapshot_ts.get(key, 0.0) <= cls._SNAPSHOT_TTL:
-                return snap  # 双检: 等锁期间另一线程已加载
+                dv = self._current_data_version()
+                if dv >= 0 and dv != cls._snapshot_data_version.get(key, dv):
+                    cls._snapshots.pop(key, None)
+                else:
+                    return snap  # 双检: 等锁期间另一线程已加载
             snap = sorted(self.list_nodes(), key=lambda n: n.name)
             cls._snapshots[key] = snap
             cls._snapshot_ts[key] = now
+            cls._snapshot_data_version[key] = self._current_data_version()
             return snap
 
     def upsert_node(self, node: ProxyNode):

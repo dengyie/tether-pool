@@ -23,6 +23,7 @@ DB 节点名 clash-7xx-gen-XXXX 的 XXXX == NNNN (clash-701-gen-0001 = port 2100
 """
 import argparse
 import json
+import os
 import re
 import sqlite3
 import sys
@@ -159,12 +160,18 @@ def main():
     BACKUP_DIR.mkdir(exist_ok=True)
     stamp = time.strftime("%Y%m%d-%H%M%S")
     src = sqlite3.connect(str(DB))
-    dst = sqlite3.connect(str(BACKUP_DIR / ("ip_pool.genfix-%s.db" % stamp)))
+    _db_bk = BACKUP_DIR / ("ip_pool.genfix-%s.db" % stamp)
+    dst = sqlite3.connect(str(_db_bk))
     src.backup(dst)
     dst.close(); src.close()
+    os.chmod(_db_bk, 0o600)  # 2026-11-23 S1: 同款收紧
     print("DB backed up -> backups/ip_pool.genfix-%s.db" % stamp)
     if NODES_YAML.exists():
-        (BACKUP_DIR / ("nodes.yaml.genfix-%s" % stamp)).write_bytes(NODES_YAML.read_bytes())
+        _bk = BACKUP_DIR / ("nodes.yaml.genfix-%s" % stamp)
+        _bk.write_bytes(NODES_YAML.read_bytes())
+        # 2026-11-23 S1: 备份含凭据, 收紧 0600 (与 refresh_common.backup_with_rotation 同款)
+        import os
+        os.chmod(_bk, 0o600)
         print("nodes.yaml backed up -> backups/nodes.yaml.genfix-%s" % stamp)
 
     # ---- 执行 R1: storage.update_node 逐节点 (allowed_fields 含 region/tags/provider_region) ----

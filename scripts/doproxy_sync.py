@@ -120,12 +120,23 @@ def main() -> int:
         "proxies": proxies,
         "fetched_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
     }
-    tmp = OUT.with_suffix(".tmp")
-    tmp.write_text(yaml.dump(doc, allow_unicode=True, sort_keys=False, width=200),
-                   encoding="utf-8")
-    # 凭据可能随节点携带 (DoProxy 未来带 username/password): 600 与 secrets 惯例对齐
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, OUT)
+    # 2026-11-23 review P3: 固定名 .tmp 在两个 doproxy_sync 实例并发时互踩
+    # (A 写半截, B replace 走 A 的半截) —— mkstemp 唯一名 + 原子 replace。
+    import tempfile as _tf
+    _fd, _tmpname = _tf.mkstemp(dir=str(OUT.parent), prefix=OUT.name + ".", suffix=".tmp")
+    tmp = Path(_tmpname)
+    try:
+        with os.fdopen(_fd, "w", encoding="utf-8") as _f:
+            _f.write(yaml.dump(doc, allow_unicode=True, sort_keys=False, width=200))
+        # 凭据可能随节点携带 (DoProxy 未来带 username/password): 600 与 secrets 惯例对齐
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, OUT)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
     print(f"[DOPROXY_SYNC_OK] wrote {len(proxies)} proxies -> {OUT}")
     return 0
 

@@ -47,10 +47,17 @@ NODE
 }
 
 # pair 用 '|' 分隔 —— IPv6 地址含冒号, 不能用 ':' (首版实测踩坑)
-PAIRS=(
-  "Tokyo|mesh-aws|64d00fb5-4e94-4bd3-bf19-b03ec2dfe63e|aI98mXPCeEvsG3G-S1fks_XKLBLu589TCg2GFFIAGhk|7f10d18d86b1a80a"
-  "Oregon|mesh-oregon|2237658b-63c3-42d3-98f4-24cffe723cdf|wGDeu9By8n-XPFp_o8k-73fBukvC4tX4ZQ0TuLDzkXI|d5d8a2a36f37541b"
-)
+# 2026-11-23 S5: uuid/reality 公钥/short-id 是节点凭据, 不再硬编码进仓库脚本
+# (git ls-files 实锤在册) —— 迁到 ~/.config/ip-pool/aws-v6-fallback.env (0600,
+# git 外)。同款铁律: 订阅 URL 即凭据只进 /etc/ip-pool-secrets.env。
+ENV_FILE="$HOME/.config/ip-pool/aws-v6-fallback.env"
+if [ ! -f "$ENV_FILE" ]; then
+    echo "FAIL: $ENV_FILE not found (凭据已出库, 不再存于本脚本 — 参见脚本头注释)" >&2
+    exit 1
+fi
+# shellcheck disable=SC1090
+source "$ENV_FILE"
+PAIRS=("${AWS_V6_PAIRS[@]}")
 
 {
     echo "# AWS v6 兜底片段 (生成于 $(date '+%F %T'))"

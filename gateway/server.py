@@ -717,10 +717,14 @@ class ForwardProxyGateway:
             )
 
         reason_detail = "no_healthy_target" if rehome.get("reason") == "no_healthy_target" else "unavailable"
+        # 2026-11-23 G2 (gateway 审计 F2): last_err 含出口节点 host:port 与内部
+        # 拓扑细节, 不进客户端响应体 (X-TetherPool-Error 结构化头已够下游消费);
+        # 只落服务端日志供排障 —— 与 api 侧"配置异常串只落日志"同口径。
+        logger.error("no healthy target after %d attempt(s) for %s: %s: %s",
+                     attempts, account_id, reason_detail, last_err)
         raise UpstreamFailoverError(
             ERR_NO_HEALTHY_TARGET,
-            f"No healthy target available after {attempts} attempt(s): {reason_detail}. "
-            f"Last error: {last_err}",
+            f"No healthy target available after {attempts} attempt(s): {reason_detail}",
         )
 
     async def _relay_and_monitor(self, client_reader, client_writer, upstream_node,
@@ -776,10 +780,14 @@ class ForwardProxyGateway:
                 region_strict=route_ctx.region_strict,
                 bind_persist=route_ctx.bind_persist,
             )
-        except NoPoolNodesError as pool_err:
+        except NoPoolNodesError:
+            # 2026-11-23 G2: 死代码通道审计发现 —— NoPoolNodesError 全仓无 raise
+            # (池耗尽实际走 UpstreamFailoverError/ERR_POOL_EXHAUSTED), 保留 catch
+            # 但响应给稳定短语不再透传 {pool_err} (防未来触发时外泄内部串)。
             await self._write_and_close(client_writer, self._error_response(
                 "503 Service Unavailable",
-                f"X-TetherPool-Error: {ERR_POOL_EXHAUSTED}\r\nContent-Type: text/plain\r\n\r\n{pool_err}\r\n"))
+                f"X-TetherPool-Error: {ERR_POOL_EXHAUSTED}\r\nContent-Type: text/plain\r\n\r\n"
+                "No pool nodes available.\r\n"))
             return None
         except UpstreamFailoverError as failover_err:
             retry_hdr = f", retry={failover_err.retry}" if failover_err.retry else ""
@@ -789,9 +797,12 @@ class ForwardProxyGateway:
                 f"Content-Type: text/plain\r\n\r\n{failover_err.message}\r\n"))
             return None
         except Exception as conn_err:
+            # 2026-11-23 G2 (gateway 审计 F2): conn_err 含内部节点地址/握手细节,
+            # 不外泄给数据面客户端; 稳定短语 + X-TetherPool-Error 头, 原文落日志。
+            logger.error("upstream connect failed for %s: %s", route_ctx.account_id, conn_err)
             await self._write_and_close(client_writer, self._error_response(
                 "502 Bad Gateway",
-                f"Content-Type: text/plain\r\n\r\nFailed to connect upstream SOCKS5 node: {conn_err}\r\n"))
+                "Content-Type: text/plain\r\n\r\nFailed to connect upstream node.\r\n"))
             return None
 
     def _password_ok(self, auth_header: str) -> bool:

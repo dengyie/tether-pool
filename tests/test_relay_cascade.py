@@ -72,6 +72,8 @@ async def test_resolve_relay_hop_explicit_and_fallback(temp_storage, sample_node
     )
     temp_storage.upsert_node(unconfigured_node)
     fallback_hop = router.resolve_relay_hop(unconfigured_node)
+    # 2026-11-23 review P3: 兜底从固定 valid[0] 改为按节点名 crc32 散列稳定分摊
+    # —— 单候选时结果仍是该唯一 hub, 断言保持; 多候选分摊由 _weighted_deterministic_pick 保证。
     assert fallback_hop is not None
     assert fallback_hop.name == "clash-004-vless-azure-reality"
 

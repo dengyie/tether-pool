@@ -171,7 +171,9 @@ class MetricsCollector:
             lines.append("# HELP ip_pool_host_unreachable_seconds How long a host has been unreachable, per fault domain")
             lines.append("# TYPE ip_pool_host_unreachable_seconds gauge")
             for item in gauge_items:
-                labels = ",".join(f'{k}="{v}"' for k, v in sorted(item["labels"].items()))
+                # 2026-11-23 G1: gauge 标签同款转义 (审计 F1 —— counter 已修,
+                # gauge 漏网; host 来自管理面但统一走转义防不一致)
+                labels = ",".join(f'{k}="{_escape_label(v)}"' for k, v in sorted(item["labels"].items()))
                 lines.append(f'{gauge_name}{{{labels}}} {item["value"]:.3f}')
             lines.append("")
 
@@ -195,7 +197,9 @@ class MetricsCollector:
             lines.append("# HELP ip_pool_quarantine_active Currently quarantined (banned) nodes per service")
             lines.append("# TYPE ip_pool_quarantine_active gauge")
             for svc in sorted(per_service):
-                lines.append(f'ip_pool_quarantine_active{{service="{svc}"}} {len(per_service[svc])}')
+                # 2026-11-23 G1: service 来自客户端可控的 ban 上报 (BanReportRequest
+                # 仅 min_length 校验), 未转义可注入毒化 /metrics (审计 F1 实证路径)
+                lines.append(f'ip_pool_quarantine_active{{service="{_escape_label(svc)}"}} {len(per_service[svc])}')
             lines.append("")
 
         return lines

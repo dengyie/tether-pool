@@ -371,7 +371,11 @@ def main():
         backup_with_rotation()
 
         # 替换桥核 (sub 前缀条目)
-        is_sub = lambda name: bool(re.match(r"^s\d-", name or "") or "【机房】" in (name or "") or "【商宽】" in (name or ""))
+        # 2026-11-23 review P3: 谓词收窄为 sub 命名空间 (fetch_and_parse 统一加
+        # s<n>- 前缀)。生产实证 778 个 sub listener 的 proxy 100% 带 sN- 前缀,
+        # 中文标签只出现在 s1 命名空间 —— "【机房】/【商宽】" 裸匹配会误删其它
+        # 池将来引入同名标签的代理 (另两池是本桥核共写者)。
+        is_sub = lambda name: bool(re.match(r"^s\d-", name or ""))
         main["proxies"] = [p for p in main["proxies"] if not is_sub(p["name"])]
         main["listeners"] = [l for l in main["listeners"] if not str(l.get("name", "")).startswith("sub-bridge-")]
         new_proxies, new_listeners, new_nodes = [], [], []
@@ -444,8 +448,15 @@ def main():
             # 新状态已生效, 报 FAIL 会误导 —— 真回滚到部署前备份再重启。
             print("[SUB_REFRESH_FAIL] listeners missing: %d/%d up -> rolling back" % (
                 listening, len(new_listeners)), file=sys.stderr)
-            for suffix, dst in (("huawei-bridge.yaml.*", CFG), ("nodes.yaml.*", NODES)):
-                baks = sorted(glob.glob(str(BACKUP_DIR / suffix)))
+            # 2026-11-23 review P3: 回滚 glob 必须圈定 sub 命名空间 —— 旧版
+            # `huawei-bridge.yaml.*` 也匹配 -skyward/-teleapisub/-pigeonw 后缀
+            # 备份, 若它们的备份时间更新, sub 会把别家池的状态回滚进来。
+            # sub 自身备份无后缀 (纯时间戳), 排除任何带 "-" 后缀的文件
+            # (与 refresh_common.backup_with_rotation 的轮转过滤同一口径)。
+            _own_suffixes = ("-skyward", "-teleapisub", "-pigeonw", "-sub", "-genfix")
+            for pattern, dst in (("huawei-bridge.yaml.*", CFG), ("nodes.yaml.*", NODES)):
+                baks = [b for b in sorted(glob.glob(str(BACKUP_DIR / pattern)))
+                        if not any(b.endswith(s) for s in _own_suffixes)]
                 if baks:
                     subprocess.run(["cp", baks[-1], str(dst)], check=False, timeout=30)
             subprocess.run(["systemctl", "restart", "ip-pool-huawei-bridge.service",
@@ -498,6 +509,12 @@ def main():
                   f"(epoch advanced for {services or 'no services'})")
 
         print("deployed: %d sub nodes, bridge listeners=%d, nodes=%d, verified listening=%d" % (len(alive), len(main["listeners"]), len(nl), listening))
+        # 2026-11-23 S2: 部署成功后清理失败转储 (转储含全部订阅凭据, URL 即凭据
+        # 铁律 —— 只在排障窗口期保留, 成功即删; 上次失败后不再留凭据在 /tmp)
+        try:
+            os.unlink("/tmp/sub-refresh-failed-cfg.yaml")
+        except FileNotFoundError:
+            pass
         return 0
     except Exception as e:
         import traceback

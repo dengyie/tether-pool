@@ -970,13 +970,17 @@ class Router:
             elif svc_acc in SERVICE_EXCLUSIVE_SERVICES:
                 # Exclusive service 的无约束单元: 带服务互斥 + 批内已占重跑 ladder
                 # (单元数少, 不值得 hoist; 每单元重查保证批内互斥正确)。
+                # 2026-11-23 P1 根修: extra_occupied 必须传给 ladder 逐级应用 ——
+                # 旧版在返回后才做 sweep_picked 后缀过滤, 顶级唯一空闲节点被本批
+                # 第一个账号挑走后, 第二个账号顶级候选被清空即直接 blocked, 跳过
+                # 所有下级 rung (跨区/跨 tier 明明健康), 结构性钉死在死节点
+                # (红测试 test_exclusive_sweep_batch_mutex_digs_down_ladder)。
                 cands, blocked_region = self._find_rehome_candidates(
                     target_region, target_egress, target_tier,
                     exclude_names={broken_node_name} | domain_peers,
                     service=svc_acc,
+                    extra_occupied=sweep_picked.get(svc_acc),
                 ), None
-                if cands and sweep_picked.get(svc_acc):
-                    cands = [n for n in cands if n.name not in sweep_picked[svc_acc]]
             else:
                 # No promise on record: shared availability-first ladder.
                 cands, blocked_region = (base_candidates or None), None
@@ -1122,13 +1126,14 @@ class Router:
                     extra_occupied=sweep_picked.get(svc_acc),
                 )
             elif svc_acc in SERVICE_EXCLUSIVE_SERVICES:
+                # 同 _rehome_leases_for_node 2026-11-23 P1 根修: extra_occupied
+                # 进 ladder 逐级互斥, 后缀过滤会让候选清空的账号跳过下级 rung。
                 cands, blocked_region = self._find_rehome_candidates(
                     anchor.region, anchor.egress_type, anchor.tier,
                     exclude_names=broken_names,
                     service=svc_acc,
+                    extra_occupied=sweep_picked.get(svc_acc),
                 ), None
-                if cands and sweep_picked.get(svc_acc):
-                    cands = [n for n in cands if n.name not in sweep_picked[svc_acc]]
             else:
                 cands, blocked_region = (base_candidates or None), None
             if not cands:
@@ -1337,7 +1342,9 @@ class Router:
         # (10s TTL 缓存 —— 见 _hub_candidates; hop 只在直连拨号失败时才真正使用)
         valid = [h for h in self._hub_candidates() if h.name != node.name]
         if valid:
-            return valid[0]
+            # 2026-11-23 review P3: 固定取 valid[0] 把全部中继流量压到同一台 hub
+            # (hub 顺序由缓存快照决定) —— 按节点名散列稳定分摊到各 hub。
+            return self._weighted_deterministic_pick(valid, node.name)
 
         return None
 
@@ -1484,6 +1491,18 @@ class Router:
 
             # 1. Check account_allocations first
             alloc = self.storage.find_allocation_by_account(report.account_id, service=svc)
+            # 2026-11-23 C3 根修 (core 审计发现 6): 换电必须透传 alloc 上的
+            # bound_* 承诺。旧版只传节点属性 (region/egress/tier), premium_only
+            # 等 tier_policy 与 region_strict 承诺在换电中丢失 —— 回落默认
+            # STANDARD_FIRST, premium_only 账号可被换到 standard 节点, 且落库
+            # 时 _honoured_constraints 只记录实际满足的维度, policy 被写成空串,
+            # 原承诺被静默剥离 (后续 rehome 按空 policy 走可用性优先)。
+            bound_policy: Optional[str] = None
+            bound_region_strict = False
+            if alloc:
+                _c = self._constraints_from_alloc(alloc)
+                bound_policy = _c.get("tier_policy") or None
+                bound_region_strict = bool(_c.get("region_strict"))
             if alloc:
                 old_node = self.storage.get_node(alloc["node_name"])
                 if old_node:
@@ -1534,6 +1553,8 @@ class Router:
                 region=target_region,
                 egress_type=target_egress,
                 tier=target_tier,
+                tier_policy=bound_policy,
+                region_strict=bound_region_strict,
                 force_rebind=True,
                 service=svc,
                 # A swap that recomputes the same node is a no-op; exclude it.
@@ -1550,6 +1571,8 @@ class Router:
                     region=target_region,
                     egress_type=target_egress,
                     tier=target_tier,
+                    tier_policy=bound_policy,
+                    region_strict=bound_region_strict,
                     force_rebind=True,
                     service=svc,
                     exclude_node=previous_node_name,

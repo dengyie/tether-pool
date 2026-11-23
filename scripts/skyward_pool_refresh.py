@@ -38,7 +38,10 @@ DEATH_STATE = "/opt/ip-pool/data/refresh_death_fails.json"
 DEATH_KEY = "skyward"
 DEATH_AFTER = int(os.environ.get("SKYWARD_DEATH_AFTER", "3"))
 LISTENER_PREFIX = "skyward-bridge-"
-NODE_RE = re.compile(r"^clash-(3\d\d)-skyward-(\d+)$")
+# 2026-11-23 P1 根修: 旧正则 (3\d\d) 只匹配 3 位数字段, 而 slot_key 生成的是
+# clash-{3300+idx} (4 位) —— old_node_names 恒空, 每轮刷新整套追加, 生产
+# nodes.yaml 已实证同名单最多累积 8 份重复。改为匹配 slot_key 真实输出形态。
+NODE_RE = re.compile(r"^clash-3\d{3}-skyward-\d{2}$")
 
 # 订阅节点名 -> 池内 region 约定 (小写 ISO / 区域桶名, 与 sub 池 region_of 同语义)
 NAME_REGION = {

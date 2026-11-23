@@ -83,18 +83,40 @@ class AllocationEngine:
         """
         policy = tier_policy.lower() if tier_policy else (TierPolicy.PREMIUM_FIRST.value if tier == Tier.PREMIUM.value else TierPolicy.STANDARD_FIRST.value)
 
+        # 2026-11-23 C2 根修 (core 审计发现 2): 旧版每个 rung 一次 list_nodes()
+        # 全表扫 (healthy 2 tier×4 rung + degraded 2×3 + 兜底 3 ≈ 最坏 19 次),
+        # 全部发生在 BINDING_WRITE_LOCK 内 —— 与 Router 优化前同款串行化瓶颈
+        # (c353c19 已根除 Router 侧)。改快照一次加载 + 内存过滤, 语义等价。
+        # 同步补 residential 排除 (对齐 router.py:556-563): 主阶梯 egress_preference
+        # 为 None 时计费家宽不进候选; 最终兜底 (availability-first) 不滤, 与
+        # Router "阶梯最后的全池兜底也不受影响" 注释同语义。
+        snap = self.storage.list_nodes_snapshot()
+
+        def _matches(n: ProxyNode, p_region: Optional[str], p_egress: Optional[str],
+                     p_status: str, p_tier: Optional[str]) -> bool:
+            return (
+                n.status == p_status
+                and (p_region is None or n.region == p_region)
+                and (p_egress is None or n.egress_type == p_egress)
+                and (p_tier is None or n.tier == p_tier)
+            )
+
+        def _no_residential(cands: List[ProxyNode]) -> List[ProxyNode]:
+            if egress_preference is not None:
+                return cands  # 显式点名出口类型时由调用方自担
+            return [n for n in cands if "residential" not in (n.tags or [])]
+
         def find_nodes(p_tier: Optional[str], p_status: str) -> List[ProxyNode]:
+            # 旧版语义: region 给定时绝不落全球档 (无条件 return region 档结果,
+            # 空也空) —— region 承诺优先于可用性, tier 档下探后若 region 档
+            # 空则本轮空手而归。egress 同理独立短路。
             if region and egress_preference:
-                n = self.storage.list_nodes(region=region, egress_type=egress_preference, status=p_status, tier=p_tier)
-                if n:
-                    return n
+                return _no_residential([n for n in snap if _matches(n, region, egress_preference, p_status, p_tier)])
             if region:
-                return self.storage.list_nodes(region=region, status=p_status, tier=p_tier)
+                return _no_residential([n for n in snap if _matches(n, region, None, p_status, p_tier)])
             if egress_preference:
-                n = self.storage.list_nodes(egress_type=egress_preference, status=p_status, tier=p_tier)
-                if n:
-                    return n
-            return self.storage.list_nodes(status=p_status, tier=p_tier)
+                return _no_residential([n for n in snap if _matches(n, None, egress_preference, p_status, p_tier)])
+            return _no_residential([n for n in snap if _matches(n, None, None, p_status, p_tier)])
 
         if policy == TierPolicy.PREMIUM_ONLY.value:
             tiers_order = [Tier.PREMIUM.value]
@@ -123,15 +145,26 @@ class AllocationEngine:
                 if nodes or not allow_cross_tier:
                     break
 
-        # 3. Last fallback (must strictly exclude DEAD nodes)
+        # 3. Last fallback (must strictly exclude DEAD nodes) — 快照内存过滤;
+        #    availability-first 兜底不过滤 residential (对齐 Router 最终兜底语义)
         if not nodes and allow_cross_tier:
-            nodes = [n for n in self.storage.list_nodes(region=region, egress_type=egress_preference) if n.status not in (HealthStatus.DEAD.value, HealthStatus.DISABLED.value)]
+            nodes = [
+                n for n in snap
+                if _matches(n, region, egress_preference, n.status, None)
+                and n.status not in (HealthStatus.DEAD.value, HealthStatus.DISABLED.value)
+            ]
             if not nodes and region:
-                # 2026-11-15 review #4: region-only 中间档 (对齐 Router 阶梯:
-                # region+egress -> region -> 全球), 旧逻辑直接跳全球池
-                nodes = [n for n in self.storage.list_nodes(region=region) if n.status not in (HealthStatus.DEAD.value, HealthStatus.DISABLED.value)]
+                # region-only 中间档 (对齐 Router: region+egress -> region -> 全球)
+                nodes = [
+                    n for n in snap if n.region == region
+                    and n.status not in (HealthStatus.DEAD.value, HealthStatus.DISABLED.value)
+                ]
             if not nodes:
-                nodes = [n for n in self.storage.list_nodes() if n.status not in (HealthStatus.DEAD.value, HealthStatus.DISABLED.value)]
+                # 全球池兜底 (strict 由下面 region_strict 过滤丢弃外区节点)
+                nodes = [
+                    n for n in snap
+                    if n.status not in (HealthStatus.DEAD.value, HealthStatus.DISABLED.value)
+                ]
 
         # region_strict: 丢弃第三级跨区兜底带来的外区节点 (region 是硬承诺,
         # 候选剔空 -> 调用方 503, 与 Router region_strict 同语义)。

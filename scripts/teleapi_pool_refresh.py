@@ -30,8 +30,11 @@ NODES = Path("/opt/ip-pool/config/nodes.yaml")
 DB = Path("/opt/ip-pool/data/ip_pool.db")
 LOCK = Path("/tmp/teleapisub_pool_refresh.lock")
 BACKUP_DIR = Path("/opt/ip-pool/config/backups")
-BASE_PORT = 25701         # teleapisub 端段 25701+ (sub 25001-25099 / skyward 25501-25699 之外;
-MAX_PORT = 26699          # watchdog 正则 25[05]xx 不含 257xx+, 部署时同步扩 25[5-7]xx -> 用 2[56]xx 通配)
+BASE_PORT = 29701         # 2026-11-23 P1 根修: 旧段 25701-26699 与 sub 段 25947-26999 重叠
+MAX_PORT = 30699          # 753 端口 (生产实证 71 个端口双池争抢, mihomo 静默跳过冲突)。
+                          # 搬 29701+ (实测 ss 全空闲, 现有最高 29668), 与 sub/skyward/
+                          # s8isp(27xxx)/gen(21-24xxx) 全隔离。消费方按节点名钉, 端口
+                          # 换段随全量替换机制天然生效, 无需单独迁移。
 PROBE_POOL = 39401        # 临时探活监听段 (四个既有段之外)
 PROBE_DIR = "/tmp/mihomo-probe-teleapisub"
 KEEP_BACKUPS = 7
@@ -142,10 +145,17 @@ def write_config_pair(cfg_text, nodes_text, cfg_path=CFG, nodes_path=NODES):
 
 
 def restore_config_pair(cfg_before, nodes_before, cfg_path=CFG, nodes_path=NODES):
+    """2026-11-23 review P3: 回滚自身失败不得吞掉 —— 旧版静默 except 会让
+    调用方以为已恢复旧状态, 实际配置仍是未验证新态。失败必须上抛落日志。"""
     from atomic_yaml import atomic_write_text
 
-    atomic_write_text(cfg_path, cfg_before.decode("utf-8"))
-    atomic_write_text(nodes_path, nodes_before.decode("utf-8"))
+    try:
+        atomic_write_text(cfg_path, cfg_before.decode("utf-8"))
+        atomic_write_text(nodes_path, nodes_before.decode("utf-8"))
+    except Exception as e:
+        print("[TELEAPISUB_ROLLBACK_FAIL] restore_config_pair failed: %r — config may be "
+              "left in unverified new state, inspect %s" % (e, cfg_path), file=sys.stderr)
+        raise
 
 
 def backup_with_rotation():
