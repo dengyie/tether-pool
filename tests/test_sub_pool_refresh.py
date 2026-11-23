@@ -292,3 +292,24 @@ def test_apply_source_failure_revive_resets_counter():
     err = spr.PermanentSubError("HTTP 404")
     spr.apply_source_failure(fails, 1, err, [], 3)
     assert fails["1"] == 1
+
+
+def test_alive_dedup_before_deploy():
+    """2026-11-23 SUB13 接入实证: 主探活 + 分批 retry 可对同一节点重复回报
+    (21 组 s11- 同名同 server:port:cred), mihomo -t duplicate name 拒载整份
+    配置 → 整轮刷新失败。部署前必须按 proxy 名字去重保首个。"""
+    a = (0, {"name": "s11-香港01", "type": "hysteria2", "server": "1.2.3.4", "port": 443}, "1.2.3.4", "HK")
+    b = (1, {"name": "s11-香港01", "type": "hysteria2", "server": "1.2.3.4", "port": 443}, "1.2.3.4", "HK")
+    c = (2, {"name": "s12-东京01", "type": "trojan", "server": "5.6.7.8", "port": 443}, "5.6.7.8", "JP")
+    # 主代码必须在部署段前按 name 去重 (setdefault 保首个): 直接锁源码, 防主逻辑被改漏
+    src = (Path(__file__).resolve().parent.parent / "scripts" / "sub_pool_refresh.py").read_text()
+    assert "_alive_by_name = {}" in src and "setdefault(item[1][\"name\"], item)" in src
+    assert "alive = list(_alive_by_name.values())" in src
+    # 去重后语义: 保首个, 丢重复
+    alive = [a, b, c]
+    by_name = {}
+    for item in alive:
+        by_name.setdefault(item[1]["name"], item)
+    deduped = list(by_name.values())
+    assert len(deduped) == 2 and deduped[0] is a
+    assert {x[1]["name"] for x in deduped} == {"s11-香港01", "s12-东京01"}

@@ -596,6 +596,14 @@ def main():
             print(f"retry[{bi // RETRY_BATCH + 1}]: {len(more)}/{len(batch)} recovered")
             alive.extend(more)
         print(f"alive {len(alive)}/{len(proxies)}")
+        # 部署前按名字去重 (2026-11-23 SUB13 接入实证): 主探活 + 分批 retry
+        # 可能把同一节点各收一次 (21 组 s11- 同名同 server:port:cred 实证),
+        # mihomo -t 会因 duplicate name 拒载整份配置 →  refreshing 全池失败。
+        # 合并阶段 seen_names 只防不同源撞名, 防不住探活重复回报, 故此处兜底。
+        _alive_by_name = {}
+        for item in alive:
+            _alive_by_name.setdefault(item[1]["name"], item)
+        alive = list(_alive_by_name.values())
         if len(alive) < 5:
             print("[SUB_REFRESH_FAIL] alive too few, keep current state", file=sys.stderr)
             return 1
