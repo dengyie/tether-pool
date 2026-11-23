@@ -18,6 +18,9 @@ from core.ban import (
     ip_in_excluded_nets,
     collect_ban_exclusions,
 )
+from core.region_guard import (
+    SERVICE_CN_EXCLUDED_SERVICES, filter_cn_for_service, is_cn_region,
+)
 from core.storage import Storage
 from core.locks import BINDING_WRITE_LOCK
 
@@ -404,6 +407,10 @@ class Router:
                 return True
             candidates = [c for c in candidates if _ban_filtered(c)]
 
+        # CN 区域红线 (2026-11-23): 登记服务的候选绝不落 region=cn 节点
+        # (muse2api 用国内 IP 即封号)。硬过滤, 剔空宁可 503 不放松。
+        candidates = filter_cn_for_service(svc, candidates)
+
         # 一号一节点硬互斥 (service-exclusive 2026-11-21 迭代): 与控制面
         # exclusive=true 同语义。注意只过滤「新绑」候选 —— 本账号粘性绑定
         # 节点已在上方 fast path 提前返回，走到这里必是新选节点。
@@ -667,7 +674,8 @@ class Router:
         target_tier: Optional[str],
         exclude_names: set,
         service: Optional[str] = None,
-        extra_occupied: Optional[set] = None
+        extra_occupied: Optional[set] = None,
+        cn_guard: bool = False
     ) -> List[ProxyNode]:
         """
         Narrows the pool for a rebind the same way the allocation ladder does, from the
@@ -710,7 +718,14 @@ class Router:
                 and (tier is None or n.tier == tier)
             ]
             cands = [c for c in cands if c.name not in exclude_names]
-            if service in SERVICE_EXCLUSIVE_SERVICES and cands:
+            # CN 区域红线 (2026-11-23): rehome 无约束账号也不得迁往 CN。
+            # cn_guard 由调用方按目标 unit 的 service 登记状态传入 —— base
+            # ladder 是服务无关共享集, 不能以 service=None 跳过; 过滤在每级
+            # rung 上做, 剔空继续下沉更宽 rung (与 exclusive P1 同款教训:
+            # 空集提前返回会跳过下级 rung)。
+            if cn_guard:
+                cands = [c for c in cands if not is_cn_region(c.region)]
+            if cands and service in SERVICE_EXCLUSIVE_SERVICES:
                 occupied = self.storage.count_allocations_per_node(service)
                 if extra_occupied:
                     occupied = {**occupied}
@@ -768,6 +783,9 @@ class Router:
             # 无谓缩容 (与 acquire 路径 router:408 的 svc 条件不一致)。
             if not cands:
                 return cands
+            # CN 区域红线 (2026-11-23): 约束感知 rehome 的三条路径均经此
+            # helper, 统一过滤确保账号不迁往国内出口。
+            cands = filter_cn_for_service(svc, cands)
             if svc in SERVICE_EXCLUSIVE_SERVICES:
                 occupied = self.storage.count_allocations_per_node(svc)
                 # extra_occupied: 同一 sweep 批内已分配的节点 — sweep 是攒齐一
@@ -981,6 +999,17 @@ class Router:
                     service=svc_acc,
                     extra_occupied=sweep_picked.get(svc_acc),
                 ), None
+            elif svc_acc in SERVICE_CN_EXCLUDED_SERVICES:
+                # CN 区域红线 (2026-11-23): base ladder 服务无关共享, 本服务
+                # 登记红线时带 cn_guard 重跑 —— 不能事后过滤, 窄 rung 可能
+                # 拿纯 CN 集提前返回 (ladder 下沉必须感知红线)。
+                cands, blocked_region = self._find_rehome_candidates(
+                    target_region, target_egress, target_tier,
+                    exclude_names={broken_node_name} | domain_peers,
+                    service=svc_acc,
+                    extra_occupied=sweep_picked.get(svc_acc),
+                    cn_guard=True,
+                ), None
             else:
                 # No promise on record: shared availability-first ladder.
                 cands, blocked_region = (base_candidates or None), None
@@ -1133,6 +1162,16 @@ class Router:
                     exclude_names=broken_names,
                     service=svc_acc,
                     extra_occupied=sweep_picked.get(svc_acc),
+                ), None
+            elif svc_acc in SERVICE_CN_EXCLUDED_SERVICES:
+                # CN 区域红线 (2026-11-23): 带 cn_guard 重跑 ladder (同节点级
+                # sweep —— 事后过滤会撞窄 rung 提前返回)。
+                cands, blocked_region = self._find_rehome_candidates(
+                    anchor.region, anchor.egress_type, anchor.tier,
+                    exclude_names=broken_names,
+                    service=svc_acc,
+                    extra_occupied=sweep_picked.get(svc_acc),
+                    cn_guard=True,
                 ), None
             else:
                 cands, blocked_region = (base_candidates or None), None

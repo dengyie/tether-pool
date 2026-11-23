@@ -20,6 +20,7 @@ from core.models import (
 from core.storage import Storage
 from core.locks import BINDING_WRITE_LOCK
 from core.ban import node_isp, ip_in_excluded_nets, collect_ban_exclusions
+from core.region_guard import filter_cn_for_service
 from adapters.tetherpool_client import gateway_password
 
 
@@ -529,6 +530,8 @@ class AllocationEngine:
         # 封禁感知硬过滤 (需求 §5.2/§5.3): 被封节点名、同 /24、同 ISP 剔除。
         if ban_node_names or ban_excluded_nets or (avoid_same_isp and ban_excluded_isps):
             nodes = [n for n in nodes if _ban_node_ok(n)]
+        # CN 区域红线 (2026-11-23): 登记服务的控制面分配同样不得落国内出口。
+        nodes = filter_cn_for_service(service, nodes)
         # 一号一节点硬互斥 (exclusive 2026-11-21): 本 service 其它账号现占节点
         # 剔除。占满 -> RuntimeError(503), 绝不放松硬塞 —— 与 avoid_banned 同级
         # 硬约束语义; 非 exclusive 路径保持 least-loaded 共占兜底 (grok2api 等
