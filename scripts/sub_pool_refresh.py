@@ -12,7 +12,7 @@ s<n>- 前缀 (is_sub 识别依赖); 某源拉取失败时沿用该源上一轮�
 - 失败非零退出 + 明确 stderr 标记 [SUB_REFRESH_FAIL], 日志可 grep 告警
 - 备份带时间戳并保留最近 7 份, 不再覆盖固定名
 """
-import fcntl, json, re, socket, subprocess, sys, time, urllib.request, urllib.error, os, glob
+import base64, fcntl, json, re, socket, subprocess, sys, time, urllib.request, urllib.error, urllib.parse, os, glob
 from pathlib import Path
 
 # 订阅侧拒绝的分层 (2026-11-19 review): 410/404 = 链接冻结/失效, 重试只会
@@ -95,6 +95,150 @@ def _classify_http_error(e):
     return e, 2  # 瞬时错误: 保持原 3 次全量重试
 
 
+def _b64_decode_loose(s: str) -> bytes:
+    """宽松 Base64 解码: 允许末尾无 padding / 夹带换行空白。生产订阅是纯
+    b64 字符串, 但测试样本与部分机场会在 JSON 里插 \\n, 统一归一化。"""
+    s = "".join(s.split())
+    pad = "=" * (-len(s) % 4)
+    try:
+        return base64.b64decode(s + pad, validate=True)
+    except Exception:
+        # 有非 b64 杂字符 (极少数机场塞注释): 退到忽略非字母表字符
+        return base64.b64decode("".join(c for c in s if c in _B64_CHARS) + pad)
+
+
+def _looks_like_base64_uri_list(raw: str) -> bool:
+    """识别 Base64 编码的 URI 订阅 (2026-11-23 SUB11/12 接入): 整体可解码且
+    解码后含 <scheme>:// 行。机场按 UA 返回不同格式——clash-verge UA 有时仍
+    给 base64 URI 列表而非 Clash yaml。"""
+    s = "".join(raw.split())
+    if not s or any(c not in _B64_CHARS for c in s):
+        return False
+    try:
+        decoded = _b64_decode_loose(s).decode("utf-8", "replace")
+    except Exception:
+        return False
+    return bool(re.search(r"^\s*\w+://", decoded, re.M))
+
+
+_B64_CHARS = set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=")
+
+# 信息条目 (剩余流量/套餐到期/官网广告) 常伪装成 trojan 节点: 全部指向同一
+# server:port 且名字含信息词。按名字过滤, 与 normalize_source_proxies 的
+# 伪节点剔除互补。
+_INFO_ENTRY_RE = re.compile(
+    r"剩余流量|套餐到期|官网|放丢失|建议|到期时间|重置|订阅|流量：|过期")
+
+
+def _parse_uri_to_clash(uri: str):
+    """单条 trojan/hysteria2/vless URI -> Clash (mihomo) proxy dict; 不支持
+    的 scheme/字段缺失返回 None (宁缺勿错)。字段映射按 mihomo 配置 schema:
+
+    - trojan: password + sni/peer + allowInsecure -> skip-cert-verify
+    - hysteria2: password(可含 auth 或 uri userinfo) + sni + insecure + mport -> ports
+    - vless: uuid + sni + flow/fp/security -> reality-opts 仅当 pbk 参数在
+    """
+    u = urllib.parse.urlsplit(uri.strip())
+    scheme = (u.scheme or "").lower()
+    try:
+        port = u.port
+    except ValueError:
+        return None
+    if not u.hostname or not port or port <= 1:
+        return None
+    q = urllib.parse.parse_qs(u.query, keep_blank_values=True)
+    q1 = {k: v[0] for k, v in q.items()}
+    name = urllib.parse.unquote(u.fragment or "").strip()
+    server = u.hostname
+    userinfo = urllib.parse.unquote(u.username or "")
+
+    insecure = (q1.get("allowInsecure") or q1.get("insecure") or "") in ("1", "true")
+    sni = q1.get("sni") or q1.get("peer") or ""
+
+    if scheme == "trojan":
+        if not userinfo or not name:
+            return None
+        p = {"name": name, "type": "trojan", "server": server, "port": port,
+             "password": userinfo, "udp": True}
+        if sni:
+            p["sni"] = sni
+        if insecure:
+            p["skip-cert-verify"] = True
+        net = q1.get("type") or ""
+        if net and net != "tcp":
+            p["network"] = net  # grpc/ws 等; tcp 是默认省略
+        return p
+
+    if scheme == "hysteria2":
+        if not userinfo:
+            return None
+        p = {"name": name, "type": "hysteria2", "server": server, "port": port,
+             "password": userinfo}
+        if sni:
+            p["sni"] = sni
+        if insecure:
+            p["skip-cert-verify"] = True
+        if q1.get("mport"):
+            p["ports"] = q1["mport"]
+        return p
+
+    if scheme == "vless":
+        if not userinfo or (q1.get("encryption") or "none") != "none":
+            return None
+        p = {"name": name, "type": "vless", "server": server, "port": port,
+             "uuid": userinfo, "udp": True}
+        flow = q1.get("flow") or ""
+        if flow:
+            p["flow"] = flow
+        fp = q1.get("fp") or ""
+        if fp:
+            p["client-fingerprint"] = fp
+        security = (q1.get("security") or "").lower()
+        if security == "tls":
+            p["tls"] = True
+            if sni:
+                p["servername"] = sni
+            if insecure:
+                p["skip-cert-verify"] = True
+        elif security == "reality":
+            pbk = q1.get("pbk") or ""
+            if not pbk:
+                return None  # reality 必须有 public-key
+            p["tls"] = True
+            if sni:
+                p["servername"] = sni
+            p["reality-opts"] = {"public-key": pbk}
+            if q1.get("sid"):
+                p["reality-opts"]["short-id"] = q1["sid"]
+        net = (q1.get("type") or "").lower()
+        if net and net != "tcp":
+            p["network"] = net
+            if q1.get("serviceName"):
+                p["grpc-opts"] = {"grpc-service-name": q1["serviceName"]}
+            if q1.get("path"):
+                p["ws-opts"] = {"path": q1["path"]}
+        return p
+    return None
+
+
+def _decode_base64_uri_subscription(raw: str):
+    """Base64 URI 订阅整包解析: 返回 Clash proxies 列表 (过滤信息条目与
+    伪节点已由 normalize_source_proxies 兜底)。"""
+    decoded = _b64_decode_loose(raw).decode("utf-8", "replace")
+    out = []
+    for line in decoded.splitlines():
+        line = line.strip()
+        if not line or "://" not in line:
+            continue
+        name_part = urllib.parse.unquote(line.split("#", 1)[1]) if "#" in line else ""
+        if _INFO_ENTRY_RE.search(name_part):
+            continue
+        p = _parse_uri_to_clash(line)
+        if p:
+            out.append(p)
+    return out
+
+
 def fetch_and_parse(url):
     import yaml
     # 部分机场订阅拒默认 python-urllib UA (403): 与 pigeonw 刷新同款 curl 身份;
@@ -106,6 +250,11 @@ def fetch_and_parse(url):
             req = urllib.request.Request(url, headers={
                 "User-Agent": "clash-verge/1.6.6", "Accept": "*/*"})
             raw = urllib.request.urlopen(req, timeout=30).read().decode("utf-8", "replace")
+            # 2026-11-23 SUB11/12: 机场按 UA 也可能返回 Base64 URI 列表 (实测
+            # clash-verge UA 仍给 base64) —— yaml 解析前先嗅探, URI 格式走专用
+            # 解析器 (trojan/hysteria2/vless -> Clash proxies)。
+            if _looks_like_base64_uri_list(raw):
+                return _unbool_proxies(_decode_base64_uri_subscription(raw))
             d = yaml.safe_load(raw) or {}
             return _unbool_proxies(d.get("proxies") or [])
         except urllib.error.HTTPError as e:
