@@ -68,3 +68,37 @@ def sub_url(env_name: str, fail_tag: str) -> str:
               file=sys.stderr)
         sys.exit(1)
     return url
+
+
+def restart_services():
+    """2026-11-28 P0: 容器 (tebi, PID1 非 systemd) 无 systemctl/ss —— 硬编码
+    调用让 04:30 刷新链自迁移起每轮 FAIL 在部署验证段。容器走 supervisorctl,
+    有 systemd 的主机走 systemctl。"""
+    import subprocess
+    if os.path.isdir("/run/systemd/system"):
+        subprocess.run(["systemctl", "restart", "ip-pool-huawei-bridge.service",
+                        "ip-pool-api.service", "ip-pool-gateway.service"],
+                       check=False, timeout=120)
+    else:
+        subprocess.run(["supervisorctl", "restart", "ip-pool-huawei-bridge",
+                        "ip-pool-api", "ip-pool-gateway"],
+                       check=False, timeout=120)
+
+
+def count_listeners(ports) -> int:
+    """/proc/net/tcp{,6} 直读数 listener (容器无 iproute2 的 ss)。
+    第 2 列十六进制端口, 第 4 列 st=0A 即 LISTEN。"""
+    listening = set()
+    for f in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            lines = Path(f).read_text().splitlines()[1:]
+        except OSError:
+            continue
+        for ln in lines:
+            parts = ln.split()
+            if len(parts) > 3 and parts[3] == "0A":
+                try:
+                    listening.add(int(parts[1].split(":")[1], 16))
+                except (IndexError, ValueError):
+                    continue
+    return sum(1 for p in ports if p in listening)

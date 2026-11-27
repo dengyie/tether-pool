@@ -304,19 +304,18 @@ def main():
             return 1
         atomic_write_text(NODES, yaml.safe_dump(nodes_d, allow_unicode=True, sort_keys=False))
 
-        subprocess.run(["systemctl", "restart", "ip-pool-huawei-bridge.service"], check=False, timeout=120)
-        subprocess.run(["systemctl", "restart", "ip-pool-api.service", "ip-pool-gateway.service"], check=False, timeout=120)
+        # 2026-11-28 P0: systemctl/ss 硬编码在 tebi 容器必炸, 走 refresh_common
+        from refresh_common import restart_services, count_listeners
+        restart_services()
         time.sleep(6)
-        r = subprocess.run(["ss", "-tln"], capture_output=True, text=True, timeout=30)
-        listening = sum(1 for idx in assign if str(":%d " % slot_key(idx)["port"]) in r.stdout)
+        listening = count_listeners([slot_key(idx)["port"] for idx in assign])
         if listening < len(assign) - 2:
             print("[SKYWARD_REFRESH_FAIL] listeners missing: %d/%d up -> rolling back" % (
                 listening, len(assign)), file=sys.stderr)
             for latest, dst in ((sorted(glob.glob(str(BACKUP_DIR / "huawei-bridge.yaml.*-skyward")))[-1], CFG),
                                 (sorted(glob.glob(str(BACKUP_DIR / "nodes.yaml.*-skyward")))[-1], NODES)):
                 subprocess.run(["cp", latest, str(dst)], check=False, timeout=30)
-            subprocess.run(["systemctl", "restart", "ip-pool-huawei-bridge.service",
-                            "ip-pool-api.service", "ip-pool-gateway.service"], check=False, timeout=120)
+            restart_services()
             time.sleep(6)
             print("[SKYWARD_REFRESH_ROLLBACK] restored pre-refresh state", file=sys.stderr)
             return 1

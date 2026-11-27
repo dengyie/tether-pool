@@ -339,17 +339,16 @@ def main():
             restore_config_pair(cfg_before, nodes_before)
             return 1
 
-        subprocess.run(["systemctl", "restart", "ip-pool-huawei-bridge.service"], check=False, timeout=120)
-        subprocess.run(["systemctl", "restart", "ip-pool-api.service", "ip-pool-gateway.service"], check=False, timeout=120)
+        # 2026-11-28 P0: systemctl/ss 硬编码在 tebi 容器必炸, 走 refresh_common
+        from refresh_common import restart_services, count_listeners
+        restart_services()
         time.sleep(8)
-        r = subprocess.run(["ss", "-tln"], capture_output=True, text=True, timeout=30)
-        listening = sum(1 for l in new_listeners if str(":%d " % l["port"]) in r.stdout)
+        listening = count_listeners([l["port"] for l in new_listeners])
         if listening < len(new_listeners) - 5:
             print("[TELEAPISUB_REFRESH_FAIL] listeners missing: %d/%d up -> rolling back" % (
                 listening, len(new_listeners)), file=sys.stderr)
             restore_config_pair(cfg_before, nodes_before)
-            subprocess.run(["systemctl", "restart", "ip-pool-huawei-bridge.service",
-                            "ip-pool-api.service", "ip-pool-gateway.service"], check=False, timeout=120)
+            restart_services()
             time.sleep(8)
             print("[TELEAPISUB_REFRESH_ROLLBACK] restored pre-refresh state", file=sys.stderr)
             return 1

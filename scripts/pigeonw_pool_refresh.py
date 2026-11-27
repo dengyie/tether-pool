@@ -298,11 +298,18 @@ def main():
             return 1
         atomic_write_text(NODES, yaml.safe_dump(nodes_d, allow_unicode=True, sort_keys=False))
 
-        subprocess.run(["systemctl", "restart", "pigeonw-bridge.service"], check=False, timeout=120)
-        subprocess.run(["systemctl", "restart", "ip-pool-api.service", "ip-pool-gateway.service"], check=False, timeout=120)
+        # 2026-11-28 P0: systemctl/ss 硬编码在 tebi 容器必炸, 走 refresh_common。
+        # pigeonw 桥核拓扑 (tebi 实证): 无独立 pigeonw-bridge 进程, 其 slots 由
+        # huawei-bridge 主桥核承载 —— 容器侧只重启共用 api/gateway。
+        from refresh_common import count_listeners, restart_services
+        import subprocess as _sp, os as _os
+        if _os.path.isdir("/run/systemd/system"):
+            _sp.run(["systemctl", "restart", "pigeonw-bridge.service"], check=False, timeout=120)
+            restart_services()
+        else:
+            restart_services()
         time.sleep(6)
-        r = subprocess.run(["ss", "-tln"], capture_output=True, text=True, timeout=30)
-        listening = sum(1 for idx in assign if str(":%d " % slot_key(idx)["port"]) in r.stdout)
+        listening = count_listeners([slot_key(idx)["port"] for idx in assign])
         if listening < len(assign) - 2:
             # 新状态已生效, 报 FAIL 会误导 (以为旧状态还在) —— 真回滚到部署前备份再重启。
             print("[PIGEONW_REFRESH_FAIL] listeners missing: %d/%d up -> rolling back" % (
@@ -310,11 +317,13 @@ def main():
             for latest, dst in ((sorted(glob.glob(str(BACKUP_DIR / "pigeonw-bridge.yaml.*-pigeonw")))[-1], CFG),
                                 (sorted(glob.glob(str(BACKUP_DIR / "nodes.yaml.*-pigeonw")))[-1], NODES)):
                 subprocess.run(["cp", latest, str(dst)], check=False, timeout=30)
-            subprocess.run(["systemctl", "restart", "pigeonw-bridge.service",
-                            "ip-pool-api.service", "ip-pool-gateway.service"], check=False, timeout=120)
+            if _os.path.isdir("/run/systemd/system"):
+                _sp.run(["systemctl", "restart", "pigeonw-bridge.service"], check=False, timeout=120)
+                restart_services()
+            else:
+                restart_services()
             time.sleep(6)
-            r2 = subprocess.run(["ss", "-tln"], capture_output=True, text=True, timeout=30)
-            listening2 = sum(1 for idx in assign if str(":%d " % slot_key(idx)["port"]) in r2.stdout)
+            listening2 = count_listeners([slot_key(idx)["port"] for idx in assign])
             print("[PIGEONW_REFRESH_ROLLBACK] restored pre-refresh state, listeners=%d/%d" % (
                 listening2, len(assign)), file=sys.stderr)
             return 1

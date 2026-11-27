@@ -66,6 +66,16 @@ def backup_with_rotation():
     from refresh_common import backup_with_rotation as _bwr
     _bwr(BACKUP_DIR, (CFG, NODES), KEEP_BACKUPS)
 
+def _restart_services():
+    # 2026-11-28 P0: 统一走 refresh_common (容器 supervisorctl / 主机 systemctl)
+    from refresh_common import restart_services
+    restart_services()
+
+def _count_listeners(ports):
+    # 2026-11-28 P0: /proc 直读代替 ss 命令 (容器无 iproute2), 统一实现
+    from refresh_common import count_listeners
+    return count_listeners(ports)
+
 def _unbool_proxies(proxies):
     from refresh_common import unbool_proxies
     return unbool_proxies(proxies)
@@ -303,7 +313,12 @@ def _parse_uri_to_clash(uri: str):
             if q1.get("serviceName"):
                 p["grpc-opts"] = {"grpc-service-name": q1["serviceName"]}
             if q1.get("path"):
-                p["ws-opts"] = {"path": q1["path"]}
+                # xhttp 的 path 走 xhttp-opts (mihomo schema); 塞进 ws-opts 会
+                # 让内核按 ws transport 拨号, 对 xhttp 上游握手必失败
+                if net == "xhttp":
+                    p["xhttp-opts"] = {"path": q1["path"], "method": "GET"}
+                else:
+                    p["ws-opts"] = {"path": q1["path"]}
         return p
     return None
 
@@ -682,12 +697,10 @@ def main():
             return 1
         atomic_write_text(NODES, yaml.safe_dump(nodes_d, allow_unicode=True, sort_keys=False))
 
-        subprocess.run(["systemctl", "restart", "ip-pool-huawei-bridge.service"], check=False, timeout=120)
-        subprocess.run(["systemctl", "restart", "ip-pool-api.service", "ip-pool-gateway.service"], check=False, timeout=120)
+        _restart_services()
         # 部署后验证: 桥核 listener 实际在位数 (mihomo 静默跳过冲突端口教训)
         time.sleep(6)
-        r = subprocess.run(["ss", "-tln"], capture_output=True, text=True, timeout=30)
-        listening = sum(1 for l in new_listeners if str(":%d " % l["port"]) in r.stdout)
+        listening = _count_listeners([l["port"] for l in new_listeners])
         if listening < len(new_listeners) - 2:
             # 新状态已生效, 报 FAIL 会误导 —— 真回滚到部署前备份再重启。
             print("[SUB_REFRESH_FAIL] listeners missing: %d/%d up -> rolling back" % (
@@ -703,11 +716,9 @@ def main():
                         if not any(b.endswith(s) for s in _own_suffixes)]
                 if baks:
                     subprocess.run(["cp", baks[-1], str(dst)], check=False, timeout=30)
-            subprocess.run(["systemctl", "restart", "ip-pool-huawei-bridge.service",
-                            "ip-pool-api.service", "ip-pool-gateway.service"], check=False, timeout=120)
+            _restart_services()
             time.sleep(6)
-            r2 = subprocess.run(["ss", "-tln"], capture_output=True, text=True, timeout=30)
-            listening2 = sum(1 for l in new_listeners if str(":%d " % l["port"]) in r2.stdout)
+            listening2 = _count_listeners([l["port"] for l in new_listeners])
             print("[SUB_REFRESH_ROLLBACK] restored pre-refresh state, listeners=%d/%d" % (
                 listening2, len(new_listeners)), file=sys.stderr)
             return 1
