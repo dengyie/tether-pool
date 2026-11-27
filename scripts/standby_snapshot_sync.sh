@@ -23,13 +23,19 @@ if ! flock -n 9; then
 fi
 
 [ -f "$SRC" ] || { log "SRC missing: $SRC"; exit 1; }
+# 2026-11-28: cron 环境 PATH 极简 (06:00 槽位实锤 "easytier-cli: command not found"),
+# 命令一律绝对路径。
+ETCLI=/usr/local/bin/easytier-cli
+SQLITE=/usr/bin/sqlite3
+[ -x "$ETCLI" ] || ETCLI=$(command -v easytier-cli || true)
+[ -x "$SQLITE" ] || SQLITE=$(command -v sqlite3 || true)
 # SSH 中转不可达时重建 port_forward (幂等: list 里已有则跳过)
-if ! easytier-cli port-forward list 2>/dev/null | grep -q "127.0.0.1:2229"; then
-  easytier-cli port-forward add tcp 127.0.0.1:2229 10.144.144.9:22 >> "$LOG" 2>&1 || true
+if ! "$ETCLI" port-forward list 2>/dev/null | grep -q "127.0.0.1:2229"; then
+  "$ETCLI" port-forward add tcp 127.0.0.1:2229 10.144.144.9:22 >> "$LOG" 2>&1 || true
 fi
 # VACUUM INTO: 在线读一致性快照, 不阻塞主库写入 (550MB 级, 约 5-15s)
 rm -f "$TMP"
-sqlite3 "$SRC" "VACUUM INTO '$TMP';" >> "$LOG" 2>&1 || { log "VACUUM INTO failed"; exit 1; }
+"$SQLITE" "$SRC" "VACUUM INTO '$TMP';" >> "$LOG" 2>&1 || { log "VACUUM INTO failed"; exit 1; }
 # 传输: 先落到 hv 临时文件再原子 rename (避免半文件).
 # timeout 900s: 500MB @ mesh ~1MB/s ≈ 8.5min, 留足冗余; 死链不再无限挂起.
 # ServerAliveInterval 让链路物理中断时快速失败而非等 TCP 超时.
