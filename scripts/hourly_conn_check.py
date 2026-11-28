@@ -23,6 +23,10 @@ RESTART_LOCK = "/tmp/hourly_conn_restart.lock"
 # JSONDecodeError / ip-api 限流) —— 只有前者才值得重启整个桥核服务
 LISTENER_LEVEL = ("connectionrefused", "timeout", "handshake", "oserror", "connectionreset")
 POOL_SERVICE = {"pigeonw": "pigeonw-bridge"}  # 其余池都挂在 huawei-bridge
+# 2026-11-28: tebi 容器 (PID1 非 systemd) 无 systemctl/ss —— 统一走
+# refresh_common.restart_services (supervisorctl), 且容器内无独立 pigeonw-bridge
+# 进程 (slots 由 huawei-bridge 承载), pigeonw 重启同样落在三程序组。
+_IN_CONTAINER = not os.path.isdir("/run/systemd/system")
 DEFAULT_BRIDGE = "ip-pool-huawei-bridge"
 SAMPLES_PER_POOL = 5        # 每池抽样数; api 内部探活已 4min 全覆盖, 这里求独立验证
 GATEWAY_N = 3
@@ -206,11 +210,21 @@ def main():
                 try:
                     print(f"[CONN_RESTART] {stamp} restarting {service} for pool={pool} "
                           f"(listener-level failure {listener_lvl}/{len(fails)})", file=sys.stderr)
-                    subprocess.run(["systemctl", "restart", service], check=False)
-                    time.sleep(10)
-                    # 复验: 服务 active + 该池抽样 3 个节点握手
-                    active = subprocess.run(["systemctl", "is-active", service],
-                                            capture_output=True, text=True).stdout.strip()
+                    if _IN_CONTAINER:
+                        # supervisorctl 不存在 per-service pigeonw-bridge, 直接整组重启
+                        from refresh_common import restart_services
+                        restart_services()
+                        time.sleep(10)
+                        # 复验: supervisor 状态 + 该池抽样 3 个节点握手
+                        active = subprocess.run(["supervisorctl", "status", "ip-pool-huawei-bridge"],
+                                                capture_output=True, text=True).stdout.strip()
+                        active = "active" if "RUNNING" in active else active
+                    else:
+                        subprocess.run(["systemctl", "restart", service], check=False)
+                        time.sleep(10)
+                        # 复验: 服务 active + 该池抽样 3 个节点握手
+                        active = subprocess.run(["systemctl", "is-active", service],
+                                                capture_output=True, text=True).stdout.strip()
                     re_rows = cur.execute(
                         f"SELECT port FROM nodes WHERE status='healthy' AND host='127.0.0.1' "
                         f"AND {dict(POOLS)[pool]} ORDER BY RANDOM() LIMIT 3").fetchall()
