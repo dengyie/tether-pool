@@ -5,6 +5,7 @@ core/prober.py - Asynchronous dual-stack health prober with Circuit Breaker Inte
 import asyncio
 import collections
 import datetime
+import ssl
 import time
 import httpx
 import threading
@@ -21,6 +22,25 @@ PROBE_URL_CF_TRACE = "https://cloudflare.com/cdn-cgi/trace"
 # 被驱逐 client 的 aclose task 引用集 (create_task 裸返回会被 GC 中途回收)。
 # 模块级: 测试可直接 gather 排空; done callback 自动清位。
 _EVICT_CLOSE_TASKS: "set[asyncio.Task]" = set()
+
+# 共享 SSL context (2026-12-04 OOM 根修): httpx 每 AsyncClient 默认
+# create_default_context() 一个私有 context, 实测 RSS ~1272KB/个 (OpenSSL 加载
+# CA bundle 的 C 内存, tracemalloc 不可见)。池上限 512 × 1.27MB ≈ 636MB, api 与
+# gateway 双进程各吃一份 —— 23:20 起每 4-5 分钟 OOM 击杀一轮的内存主力。
+# verify=<SSLContext 实例> 时 httpx 直接复用不重建 (create_ssl_context else 分支),
+# 实测共享后 ~5KB/client (512 池 ≈ 3MB)。context 本身线程安全 (OpenSSL SSL_CTX
+# 引用计数), 我们不定制 verify/cert, 全进程唯一。
+_SHARED_SSL_CONTEXT: Optional[ssl.SSLContext] = None
+_SSL_CTX_GUARD = threading.Lock()
+
+
+def _shared_ssl_context() -> ssl.SSLContext:
+    global _SHARED_SSL_CONTEXT
+    if _SHARED_SSL_CONTEXT is None:
+        with _SSL_CTX_GUARD:
+            if _SHARED_SSL_CONTEXT is None:
+                _SHARED_SSL_CONTEXT = ssl.create_default_context()
+    return _SHARED_SSL_CONTEXT
 
 
 async def _aclose_quietly(client: httpx.AsyncClient) -> None:
@@ -100,7 +120,7 @@ class Prober:
                 return client
             if client is not None:
                 self._clients.pop(key, None)  # 已关闭 -> 重建
-            client = httpx.AsyncClient(proxy=proxy_url, **kwargs)
+            client = httpx.AsyncClient(proxy=proxy_url, verify=_shared_ssl_context(), **kwargs)
             self._clients[key] = client
             while len(self._clients) > self._CLIENT_POOL_MAX:
                 _, stale = self._clients.popitem(last=False)
