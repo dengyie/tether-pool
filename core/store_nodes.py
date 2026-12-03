@@ -490,11 +490,10 @@ class NodeStore:
             patch_fields["latency_ms"] = res.latency_ms
             patch_fields.update(
                 exit_ip=res.exit_ip,
-                # patch 走 model_copy(update=) 不做 pydantic 校验 —— 必须给模型
-                # 表示 (list) 而非 UPDATE 参数的 DB 表示 (json 字符串)。曾传
-                # json.dumps 串: 快照 node.tags 变 str, node_isp 的 for-tag-in
-                # 逐字符迭代, avoid_same_isp 硬过滤静默失效 (2026-12-03 review
-                # 端到端复现)。
+                # patch 走 _patch_snapshot_node 的 model_validate 前置校验 (行
+                # 78 防线): 错型不再静默产坏模型, 而是保守全量失效回 DB 真值。
+                # 仍须传模型表示 (list) 而非 UPDATE 参数的 DB 表示 (json 字符
+                # 串) —— 否则每次探活都会击穿快照。曾传 json.dumps 串: 快照
                 tags=list(new_tags) if isinstance(new_tags, list) else new_tags,
                 region=new_region,
                 provider_region=new_provider_region,

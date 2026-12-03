@@ -79,12 +79,15 @@ def test_patch_validated_path_still_fast(storage):
     node = next(n for n in snap if n.name == "t1")
     assert node.latency_ms == 88.0 and node.exit_ip == "5.6.7.8"
     assert isinstance(node.tags, list)
-    """失败落 DEAD: 快照 dead_since 打锚; 成功复活: 清锚。"""
+
+
+def test_patch_dead_since_anchor_and_revive(storage):
+    """失败落 DEAD: 快照 dead_since 打锚; 成功复活 (rise=2): 清锚。"""
     _mk_healthy(storage)
     storage.list_nodes_snapshot()
     # 连败到 DEAD (threshold 见 circuit.py; 稳妥直接多探几次)
     for _ in range(12):
-        res, ev = storage.update_probe_result(
+        storage.update_probe_result(
             ProbeResult(node_name="t1", success=False, latency_ms=0.0, error="timeout")
         )
     node = next(n for n in storage.list_nodes_snapshot() if n.name == "t1")
@@ -101,3 +104,47 @@ def test_patch_validated_path_still_fast(storage):
     node = next(n for n in storage.list_nodes_snapshot() if n.name == "t1")
     assert node.status == "healthy"
     assert node.dead_since is None, "复活未清锚"
+
+
+# ------------------------------------------------------------- 采样行为 (F-1)
+
+def test_sample_rate_zero_skips_steady_state_success(storage, monkeypatch):
+    """rate=0 时稳态成功 (已 healthy 且连胜>=2) 的探活不落 probe_history;
+    同一节点随后失败一轮仍全记 (circuit.py host 抖动查询只看 success=0)。"""
+    monkeypatch.setattr(Storage, "PROBE_HISTORY_SAMPLE_RATE", 0.0)
+    _mk_healthy(storage, name="s0")
+    storage.update_probe_result(
+        ProbeResult(node_name="s0", success=True, exit_ip="5.6.7.8", latency_ms=10.0)
+    )  # 此轮前连胜>=5 且 healthy? 初始 consecutive_successes=5 -> 稳态, 采样跳写
+    with storage._get_conn() as conn:
+        n = conn.execute(
+            "SELECT COUNT(*) FROM probe_history WHERE node_name='s0' AND success=1"
+        ).fetchone()[0]
+    assert n == 0, "稳态成功轮未被采样跳写"
+    # 失败轮不受采样影响
+    storage.update_probe_result(
+        ProbeResult(node_name="s0", success=False, latency_ms=0.0, error="timeout")
+    )
+    with storage._get_conn() as conn:
+        n = conn.execute(
+            "SELECT COUNT(*) FROM probe_history WHERE node_name='s0' AND success=0"
+        ).fetchone()[0]
+    assert n == 1, "失败轮必须全记"
+
+
+def test_sample_rate_zero_records_transition_success(storage, monkeypatch):
+    """翻转轮 (非稳态, 如首胜/连胜<2) 的成功探活不受采样影响 —— rise=2 恢复
+    证据与 DEAD->HALF_OPEN 复活证据必须全记。"""
+    monkeypatch.setattr(Storage, "PROBE_HISTORY_SAMPLE_RATE", 0.0)
+    storage.upsert_node(ProxyNode(
+        name="fresh", host="1.2.3.4", port=1, region="us-west",
+        egress_type="clash_proxy", status="degraded",
+    ))
+    storage.update_probe_result(
+        ProbeResult(node_name="fresh", success=True, exit_ip="5.6.7.8", latency_ms=10.0)
+    )
+    with storage._get_conn() as conn:
+        n = conn.execute(
+            "SELECT COUNT(*) FROM probe_history WHERE node_name='fresh' AND success=1"
+        ).fetchone()[0]
+    assert n == 1, "翻转轮成功被误采样丢弃, rise 恢复证据缺失"
