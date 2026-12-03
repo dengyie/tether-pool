@@ -18,6 +18,17 @@ DEFAULT_TIMEOUT = 12.0
 PROBE_URL_V4 = "https://api.ipify.org"
 PROBE_URL_CF_TRACE = "https://cloudflare.com/cdn-cgi/trace"
 
+# 被驱逐 client 的 aclose task 引用集 (create_task 裸返回会被 GC 中途回收)。
+# 模块级: 测试可直接 gather 排空; done callback 自动清位。
+_EVICT_CLOSE_TASKS: "set[asyncio.Task]" = set()
+
+
+async def _aclose_quietly(client: httpx.AsyncClient) -> None:
+    try:
+        await client.aclose()
+    except Exception:
+        pass
+
 
 def parse_cf_trace(text: str) -> dict:
     data = {}
@@ -93,11 +104,25 @@ class Prober:
             self._clients[key] = client
             while len(self._clients) > self._CLIENT_POOL_MAX:
                 _, stale = self._clients.popitem(last=False)
-                try:
-                    stale.close()
-                except Exception:
-                    pass
+                self._evict_client(stale)
             return client
+
+    def _evict_client(self, stale: httpx.AsyncClient) -> None:
+        """真正关闭被驱逐的 client。
+
+        httpx 0.28 的 AsyncClient 没有 sync close() (只有 aclose())——旧实现
+        stale.close() 恒 AttributeError 被 except 吞掉, 驱逐等于裸丢弃: 每个
+        驱逐 client 携带未关 transport/SSL 上下文等 GC 收尸 (生产 1711 唯一
+        proxy_url > 池上限 512, 每 sweep ~1200 次驱逐 → RSS 抬升主力)。
+        事件环内 create_task 异步 aclose; 无环上下文 (同步测试) 放弃关闭,
+        由进程退出 / close_clients 兜底。"""
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        task = loop.create_task(_aclose_quietly(stale))
+        _EVICT_CLOSE_TASKS.add(task)
+        task.add_done_callback(_EVICT_CLOSE_TASKS.discard)
 
     async def close_clients(self):
         """关停全部缓存 client (server shutdown / 测试 teardown 调用)。"""
