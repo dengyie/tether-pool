@@ -229,7 +229,10 @@ def test_compute_cooldown_does_not_overflow_after_long_outage():
 
 # ------------------------------------------------------------ retention/prune
 
-def test_prune_probe_history_bounds_growth(storage):
+def test_prune_probe_history_bounds_growth(storage, monkeypatch):
+    # 2026-12-03 采样写入: 稳态成功按 PROBE_HISTORY_SAMPLE_RATE 采样落表,
+    # prune 边界语义与行数解耦 -> 测试固定采样率 1.0 (全量) 验证 prune 本身。
+    monkeypatch.setattr(Storage, "PROBE_HISTORY_SAMPLE_RATE", 1.0)
     storage.upsert_node(_node("hist-node", exit_ip="198.51.100.1"))
     for _ in range(20):
         storage.update_probe_result(ProbeResult(
@@ -245,10 +248,12 @@ def test_prune_probe_history_bounds_growth(storage):
     assert remaining == 0
 
 
-def test_chunked_prune_crosses_chunk_boundary(storage):
+def test_chunked_prune_crosses_chunk_boundary(storage, monkeypatch):
     """2026-11-15 review storage#7: 分块 DELETE —— 行数超过单块上限时必须
     跨多个 BEGIN IMMEDIATE 事务累计删除, 总数正确且表被清空 (否则 retention
-    清扫一个事务删百万行, WAL 尖峰阻塞探活写入)。"""
+    清扫一个事务删百万行, WAL 尖峰阻塞探活写入)。
+    2026-12-03 采样写入: 固定采样率 1.0 保证 25 次探活 = 25 行。"""
+    monkeypatch.setattr(Storage, "PROBE_HISTORY_SAMPLE_RATE", 1.0)
     storage.upsert_node(_node("chunk-node", exit_ip="198.51.100.4"))
     from core.models import ProbeResult as PR
     for _ in range(25):

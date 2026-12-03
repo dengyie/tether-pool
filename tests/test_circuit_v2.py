@@ -244,6 +244,8 @@ def test_overlapping_probes_commit_in_start_order(temp_env, monkeypatch):
     calls = 0
 
     class FakeClient:
+        is_closed = False
+
         async def __aenter__(self):
             return self
 

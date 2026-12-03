@@ -6,6 +6,7 @@ import sqlite3
 import json
 import os
 import logging
+import random
 import threading
 from typing import List, Optional, Dict, Tuple, Any
 from datetime import datetime, timedelta
@@ -32,6 +33,9 @@ class NodeStore:
     # 失效 (见各写方法末尾 _invalidate_node_cache); api/gateway 各进程各持一份,
     # 跨进程写依赖 TTL 兜底 (与 router._hub_candidates 同口径)。
     _SNAPSHOT_TTL = float(os.environ.get("IP_POOL_NODE_SNAPSHOT_TTL", "10"))
+    # 稳态成功探活的 history 采样率 (2026-12-03): 失败/翻转轮全记, 仅 healthy
+    # 稳态续命轮按 1/N 概率落 probe_history。0<d<=1; 设 1.0 恢复全量记录。
+    PROBE_HISTORY_SAMPLE_RATE = float(os.environ.get("IP_POOL_PROBE_HISTORY_SAMPLE", "0.1"))
     # 按 db_path 分桶: 类是 mixin 全局唯一, 测试里多 Storage 实例指向不同
     # SQLite 文件, 单值类级缓存会把 A 库的快照喂给 B 库 (test_gateway 串扰实证)
     _snapshots: Dict[str, List[ProxyNode]] = {}
@@ -42,6 +46,43 @@ class NodeStore:
     def _invalidate_node_cache(self):
         key = str(getattr(self, "db_path", "?"))
         type(self)._snapshots.pop(key, None)
+
+    def _patch_snapshot_node(self, name: str, **fields) -> None:
+        """探活写路径的快照原位更新 (2026-12-03 性能根修)。
+
+        update_probe_result 每 5 分钟 sweep 调 ~3400 次, 原来每次都
+        _invalidate_node_cache() 全量击穿 —— sweep 的 ~14 分钟窗口内几乎每个
+        acquire 都在 BINDING_WRITE_LOCK 内重建全表快照 (锁内耗时 = 全服务
+        串行化天花板)。改为在已有快照上原位替换该节点对象并同步 data_version,
+        快照存活期间 acquire 保持 O(1) 命中; 字段集覆盖探活写会改的全部列
+        (status/latency/exit_ip/circuit/计次/tier/quality/tags/region/dead_since
+        /next_probe_allowed_at/last_probed_at/last_probe_error)。节点不在快照
+        (尚未建缓存/刚增删) 时退回全量失效, 语义与旧路径一致。
+
+        正确性边界: 写路径钩子仍在【事务提交前】执行 (与全量失效同窗口),
+        data_version 读侧校验兜底交错; 跨进程写的失效由 data_version 或 TTL
+        兜底 —— 本方法只在提交本进程自己的探活写时同步版本, 不会掩盖他人写。
+        """
+        key = str(getattr(self, "db_path", "?"))
+        cls = type(self)
+        snap = cls._snapshots.get(key)
+        if snap is None:
+            return  # 无缓存可 patch (懒建语义, 下一读自然全量加载)
+        dv = self._current_data_version()
+        if dv < 0:
+            cls._snapshots.pop(key, None)
+            return
+        for i, node in enumerate(snap):
+            if node.name == name:
+                try:
+                    patched = node.model_copy(update=fields)
+                except AttributeError:  # pydantic v1 兼容
+                    patched = node.copy(update=fields)
+                snap[i] = patched
+                cls._snapshot_data_version[key] = dv
+                return
+        # 快照里没有该节点 (新节点 upsert 后立即探活等) -> 保守全量失效
+        cls._snapshots.pop(key, None)
 
     def _current_data_version(self) -> int:
         """SQLite 页库变更计数值 (本连接提交不变, 其它连接提交必 +1)。
@@ -79,6 +120,9 @@ class NodeStore:
             now = _time.time()
             snap = cls._snapshots.get(key)
             if snap is not None and now - cls._snapshot_ts.get(key, 0.0) <= cls._SNAPSHOT_TTL:
+                # 2026-11-28 review P2: data_version 查询移出锁外做不了 (双检语义
+                # 需要), 但与第一分支同样只做一次 DB roundtrip, 锁上排队仅在此处
+                # —— 保持原样, 不再嵌套二次查询。
                 dv = self._current_data_version()
                 if dv >= 0 and dv != cls._snapshot_data_version.get(key, dv):
                     cls._snapshots.pop(key, None)
@@ -194,8 +238,11 @@ class NodeStore:
         """
         Records probe history and evaluates circuit breaker transition.
         Returns: (res, optional_circuit_event_if_transitioned)
-        """
-        self._invalidate_node_cache()  # 写路径失效节点快照缓存
+
+        2026-12-03 性能根修: 探活写不再全量击穿快照 (sweep ~3400 次/轮 × 每次
+        全表重建 = acquire 在写锁内反复 O(n) 重建)。事务提交后用 _patch_snapshot_node
+        原位更新该节点, 字段集见该方法 docstring; 提交前仍先记录快照存在性,
+        提交失败则维持旧快照 (数据未被改写, 不需要失效)。"""
         now_str = datetime.now().isoformat()
         transition_event: Optional[CircuitEvent] = None
         drift_labels: Optional[Dict[str, str]] = None
@@ -206,19 +253,49 @@ class NodeStore:
             # 前写 (熔断计数丢失 / DEAD 状态回退 / mass-guard 用陈旧比率)。
             # BEGIN IMMEDIATE 在事务头抓写锁, 以下 SELECT/UPDATE 全在同一快照。
             with self._immediate_txn(conn):
-                # 1. Record probe history
-                conn.execute("""
-                    INSERT INTO probe_history (node_name, success, exit_ip, latency_ms, error, probed_at)
-                    VALUES (?, ?, ?, ?, ?, ?)
-                """, (res.node_name, 1 if res.success else 0, res.exit_ip, res.latency_ms, res.error, now_str))
+                # 1. Record probe history — 采样写入 (2026-12-03 性能根修)。
+                # 原状: 每节点每轮一条, ~3400 节点 × 每 5 分钟 = ~100 万行/天,
+                # 7 天窗常驻 ~700 万行 (DB 552MB 里 probe_history+索引占 ~220MB)。
+                # 语义消费方核对 (采样不得破坏):
+                #   * circuit.py host 抖动查询只看 success=0 -> 失败必须全记;
+                #   * 状态翻转 (circuit transition) 的成功探活决定 rise=2 恢复
+                #     与 DEAD->HALF_OPEN 复活证据 -> 翻转轮全记;
+                #   * 其余 (healthy/degraded 稳态续命轮) 仅审计用途 -> 按
+                #     IP_POOL_PROBE_HISTORY_SAMPLE 概率采样 (默认 1/10)。
+                # 稳态成功是绝对多数 (healthy ~2400/3400), 采样即把日增行数
+                # 压到 ~1/3; 表尺寸随后由 prune 自然收敛。
+                if res.success:
+                    # 先读当前状态决定采样: 稳态 (已 healthy 且连胜≥2) 才采样,
+                    # 翻转轮 (degraded/dead→healthy 等 rise 恢复证据) 全记
+                    row = conn.execute("SELECT * FROM nodes WHERE name = ?", (res.node_name,)).fetchone()
+                    if not row:
+                        return res, None
+                    node = self._row_to_node(row)
+                    old_state = node.status
+                    prev_stable = (old_state == HealthStatus.HEALTHY.value
+                                   and node.consecutive_successes >= 2)
+                    if prev_stable and random.random() >= self.PROBE_HISTORY_SAMPLE_RATE:
+                        _sampled_out = True
+                    else:
+                        _sampled_out = False
+                    if not _sampled_out:
+                        conn.execute("""
+                            INSERT INTO probe_history (node_name, success, exit_ip, latency_ms, error, probed_at)
+                            VALUES (?, ?, ?, ?, ?, ?)
+                        """, (res.node_name, 1, res.exit_ip, res.latency_ms, res.error, now_str))
+                else:
+                    # 失败全记 (host 抖动窗口查询 + 熔断审计依赖)
+                    conn.execute("""
+                        INSERT INTO probe_history (node_name, success, exit_ip, latency_ms, error, probed_at)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                    """, (res.node_name, 0, res.exit_ip, res.latency_ms, res.error, now_str))
+                    row = conn.execute("SELECT * FROM nodes WHERE name = ?", (res.node_name,)).fetchone()
+                    if not row:
+                        return res, None
+                    node = self._row_to_node(row)
+                    old_state = node.status
 
-                # 2. Get current node state
-                row = conn.execute("SELECT * FROM nodes WHERE name = ?", (res.node_name,)).fetchone()
-                if not row:
-                    return res, None
-
-                node = self._row_to_node(row)
-                old_state = node.status
+                # 2. Get current node state (两个分支都已在 INSERT 决策时读过)
 
                 # 管理态防护 (2026-11-15 review P1): DISABLED 是管理员显式禁用,
                 # 探活不碰、永不自动恢复。全量轮 3400 节点耗时 ~14min, 轮内
@@ -381,6 +458,43 @@ class NodeStore:
 
         if drift_labels:
             self.incr_metric("ip_pool_region_drift_fixed_total", drift_labels)
+
+        # 快照 patch 补齐失败分支未赋值的变量 (两分支 UPDATE 语义对齐):
+        #   * tags: 失败分支 UPDATE 不写 tags 列 -> patch 不动 tags (传 None 跳过)
+        #   * dead_since: 失败分支已算 dead_since_val; 成功 = 清锚 NULL
+        #   * region/provider_region: 失败分支不写 -> 不动
+        # 早退分支 (DISABLED/frozen/无行) 到不了这里。
+        ds_patch = None if res.success else dead_since_val
+
+        patch_fields = dict(
+            status=new_state,
+            circuit_state=new_state,
+            latency_ms=res.latency_ms if res.success else node.latency_ms,
+            fail_count=0 if res.success else node.fail_count + 1,
+            consecutive_failures=new_fails,
+            consecutive_successes=new_succs,
+            next_probe_allowed_at=next_allowed_str,
+            last_probed_at=now_str,
+            tier=q_tier,
+            quality_score=q_score,
+            last_probe_error=(res.error or "")[:120] or None,
+        )
+        if res.success:
+            patch_fields.update(
+                exit_ip=res.exit_ip,
+                tags=json.dumps(new_tags, ensure_ascii=False) if isinstance(new_tags, list) else new_tags,
+                region=new_region,
+                provider_region=new_provider_region,
+                dead_since=None,
+            )
+        else:
+            patch_fields.update(
+                dead_since=ds_patch,
+                last_probe_error=(res.error or "")[:120] or None,
+            )
+
+        # 事务已提交: 快照原位 patch (字段集 = 本函数 UPDATE 会写的全部列)
+        self._patch_snapshot_node(res.node_name, **patch_fields)
 
         return res, transition_event
 

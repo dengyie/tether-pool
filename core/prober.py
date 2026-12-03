@@ -3,6 +3,7 @@ core/prober.py - Asynchronous dual-stack health prober with Circuit Breaker Inte
 """
 
 import asyncio
+import collections
 import datetime
 import time
 import httpx
@@ -53,12 +54,64 @@ def enforce_exit_contract(node: ProxyNode, exit_ip: str):
 
 
 class Prober:
+    # 每 (host, port) 复用一个 httpx.AsyncClient (2026-12-03 性能根修):
+    # 原状 sweep 每次探测 async with 新建 client -> ~3400 次/轮完整 SOCKS
+    # TCP+TLS 握手, TIME_WAIT 堆积 + fd/CPU churn, 是 sweep 14 分钟的主因之一。
+    # 同节点探测间隔 5min >> keepalive expiry, 复用省的是 client 对象与池构建,
+    # 旧连接已被动关闭时 client 内部零成本重连; 键用 proxy_url(=endpoint)，
+    # 同宿主多端口天然分开。上限 LRU 防节点集漂移后条目无限累积。
+    _CLIENT_POOL_MAX = 512
+
     def __init__(self, storage: Storage, router: Optional[Any] = None, timeout: float = DEFAULT_TIMEOUT):
         self.storage = storage
         self.router = router
         self.timeout = timeout
         self._node_locks: dict[str, asyncio.Lock] = {}
         self._node_locks_guard = threading.Lock()
+        self._clients: "collections.OrderedDict[tuple, httpx.AsyncClient]" = collections.OrderedDict()
+        self._clients_guard = threading.Lock()
+
+    def _get_client(self, proxy_url: str, **kwargs) -> httpx.AsyncClient:
+        """按 (proxy_url, kwargs) 取缓存的 AsyncClient; miss 时新建并 LRU 驱逐。
+
+        httpx.AsyncClient 官方支持跨 task 共享 (内部连接池自带锁);
+        close 由 close_clients()/LRU 驱逐负责, 不再 async with 每次关闭。"""
+        key = (proxy_url, tuple(sorted(kwargs.items())))
+        guard = getattr(self, "_clients_guard", None)
+        if guard is None:  # Keep lightweight __new__-constructed test probers valid.
+            guard = threading.Lock()
+            self._clients_guard = guard
+            self._clients = collections.OrderedDict()
+        with guard:
+            client = self._clients.get(key)
+            if client is not None and not client.is_closed:
+                self._clients.move_to_end(key)
+                return client
+            if client is not None:
+                self._clients.pop(key, None)  # 已关闭 -> 重建
+            client = httpx.AsyncClient(proxy=proxy_url, **kwargs)
+            self._clients[key] = client
+            while len(self._clients) > self._CLIENT_POOL_MAX:
+                _, stale = self._clients.popitem(last=False)
+                try:
+                    stale.close()
+                except Exception:
+                    pass
+            return client
+
+    async def close_clients(self):
+        """关停全部缓存 client (server shutdown / 测试 teardown 调用)。"""
+        guard = getattr(self, "_clients_guard", None)
+        if guard is None:
+            return
+        with guard:
+            clients = list(self._clients.values())
+            self._clients.clear()
+        for c in clients:
+            try:
+                await c.aclose()
+            except Exception:
+                pass
 
     def _node_lock(self, node_name: str) -> asyncio.Lock:
         # asyncio.Lock is loop-bound; probe_all and direct API calls share this
@@ -70,6 +123,15 @@ class Prober:
             self._node_locks = {}
         with guard:
             return self._node_locks.setdefault(node_name, asyncio.Lock())
+
+    def forget_node_lock(self, node_name: str) -> None:
+        """节点被驱逐时清理其 probe 锁条目 (2026-11-28 review P2: 否则按节点名
+        无限累积 —— 被逐节点残留条目是缓慢泄漏)。"""
+        guard = getattr(self, "_node_locks_guard", None)
+        if guard is None:
+            return
+        with guard:
+            self._node_locks.pop(node_name, None)
 
     async def probe_node(self, node: ProxyNode, retries: int = 1, force: bool = False) -> ProbeResult:
         async with self._node_lock(node.name):
@@ -139,8 +201,8 @@ class Prober:
             start_t = time.perf_counter()
             try:
                 async def _req():
-                    async with httpx.AsyncClient(proxy=proxy_url, timeout=self.timeout) as client:
-                        return await client.get(target_url)
+                    client = self._get_client(proxy_url, timeout=self.timeout)
+                    return await client.get(target_url)
 
                 resp = await asyncio.wait_for(_req(), timeout=self.timeout + 1.0)
                 latency = round((time.perf_counter() - start_t) * 1000, 1)
@@ -248,44 +310,44 @@ class Prober:
         proxy_url = f"socks5h://{node.host}:{node.port}"
         start_t = time.perf_counter()
         try:
-            async with httpx.AsyncClient(proxy=proxy_url, timeout=self.timeout, follow_redirects=False) as client:
-                resp = await client.get(
-                    target_url,
-                    headers={
-                        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
-                    }
-                )
-                latency = round((time.perf_counter() - start_t) * 1000, 1)
+            client = self._get_client(proxy_url, timeout=self.timeout, follow_redirects=False)
+            resp = await client.get(
+                target_url,
+                headers={
+                    "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
+                }
+            )
+            latency = round((time.perf_counter() - start_t) * 1000, 1)
 
-                if resp.is_redirect or resp.is_permanent_redirect:
-                    return ProbeResult(
-                        node_name=node.name,
-                        success=False,
-                        latency_ms=latency,
-                        error="Target returned redirect (redirects are not followed)",
-                    )
-
-                # Check for Cloudflare / Anti-Bot blockages
-                if resp.status_code in (403, 503) and ("challenge-running" in resp.text or "Just a moment" in resp.text or "cf-mitigated" in resp.headers):
-                    return ProbeResult(
-                        node_name=node.name,
-                        success=False,
-                        latency_ms=latency,
-                        error=f"Blocked by Cloudflare/WAF (HTTP {resp.status_code})"
-                    )
-                if resp.status_code >= 400 and resp.status_code not in (404, 401):
-                    return ProbeResult(
-                        node_name=node.name,
-                        success=False,
-                        latency_ms=latency,
-                        error=f"Target returned HTTP {resp.status_code}"
-                    )
+            if resp.is_redirect or resp.is_permanent_redirect:
                 return ProbeResult(
                     node_name=node.name,
-                    success=True,
-                    exit_ip=node.exit_ip,
-                    latency_ms=latency
+                    success=False,
+                    latency_ms=latency,
+                    error="Target returned redirect (redirects are not followed)",
                 )
+
+            # Check for Cloudflare / Anti-bot blockages
+            if resp.status_code in (403, 503) and ("challenge-running" in resp.text or "Just a moment" in resp.text or "cf-mitigated" in resp.headers):
+                return ProbeResult(
+                    node_name=node.name,
+                    success=False,
+                    latency_ms=latency,
+                    error=f"Blocked by Cloudflare/WAF (HTTP {resp.status_code})"
+                )
+            if resp.status_code >= 400 and resp.status_code not in (404, 401):
+                return ProbeResult(
+                    node_name=node.name,
+                    success=False,
+                    latency_ms=latency,
+                    error=f"Target returned HTTP {resp.status_code}"
+                )
+            return ProbeResult(
+                node_name=node.name,
+                success=True,
+                exit_ip=node.exit_ip,
+                latency_ms=latency
+            )
         except Exception as e:
             latency = round((time.perf_counter() - start_t) * 1000, 1)
             return ProbeResult(

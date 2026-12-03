@@ -429,6 +429,8 @@ async def lifespan(app: FastAPI):
     sick_task.cancel()
     janitor_task.cancel()
     await asyncio.gather(probe_task, sick_task, janitor_task, return_exceptions=True)
+    # 2026-12-03 client 池: 关停复用的 httpx.AsyncClient (SOCKS 连接池)
+    await prober.close_clients()
 
 
 app = FastAPI(

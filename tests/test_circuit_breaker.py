@@ -190,6 +190,8 @@ async def test_half_open_canary_skips_retry(temp_env, monkeypatch):
     attempts = []
 
     class _FailClient:
+
+        is_closed = False
         def __init__(self, *a, **k):
             pass
 
@@ -235,6 +237,8 @@ async def test_healthy_node_keeps_retries(temp_env, monkeypatch):
     attempts = []
 
     class _FailOnceClient:
+
+        is_closed = False
         def __init__(self, *a, **k):
             pass
 
@@ -285,6 +289,8 @@ async def test_force_probe_of_half_open_keeps_retries(temp_env, monkeypatch):
     attempts = []
 
     class _FailThenOkClient:
+
+        is_closed = False
         def __init__(self, *a, **k):
             pass
 
