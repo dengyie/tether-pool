@@ -482,7 +482,12 @@ class NodeStore:
         if res.success:
             patch_fields.update(
                 exit_ip=res.exit_ip,
-                tags=json.dumps(new_tags, ensure_ascii=False) if isinstance(new_tags, list) else new_tags,
+                # patch 走 model_copy(update=) 不做 pydantic 校验 —— 必须给模型
+                # 表示 (list) 而非 UPDATE 参数的 DB 表示 (json 字符串)。曾传
+                # json.dumps 串: 快照 node.tags 变 str, node_isp 的 for-tag-in
+                # 逐字符迭代, avoid_same_isp 硬过滤静默失效 (2026-12-03 review
+                # 端到端复现)。
+                tags=list(new_tags) if isinstance(new_tags, list) else new_tags,
                 region=new_region,
                 provider_region=new_provider_region,
                 dead_since=None,
