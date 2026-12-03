@@ -1171,6 +1171,73 @@ def export_grok2api(
     return {"count": len(egress_nodes), "nodes": egress_nodes}
 
 
+# Clash 客户端订阅导出 (2026-12-03, mihomo-suite ip-pool-import.py 消费):
+# 每次拉取都应得到同一批"最优节点"的稳定视图, 因此排序必须确定性 ——
+# score 降序为主键, name 升序做同分 tie-break。默认上限 _EXPORT_CLASH_DEFAULT_LIMIT
+# 控制注入 clash 站的节点规模; 0 节点是正常的池级状态 (如刷新轮探活失败),
+# 上游空载荷语义由调用方 (HTTP 200 + count=0) 自行处理, 不视为服务端错误。
+_EXPORT_CLASH_DEFAULT_LIMIT = 30
+_EXPORT_CLASH_MAX_LIMIT = 100
+_EXPORT_CLASH_DEFAULT_MIN_SCORE = 70
+
+
+@app.get("/v1/export/clash")
+def export_clash(
+    limit: int = Query(_EXPORT_CLASH_DEFAULT_LIMIT, ge=1, le=_EXPORT_CLASH_MAX_LIMIT,
+                       description="Max nodes returned (best-score first)"),
+    min_score: int = Query(_EXPORT_CLASH_DEFAULT_MIN_SCORE, ge=0, le=100,
+                           description="Minimum quality_score for a node to be exported"),
+    region: Optional[str] = Query(None, description="Optional exact region filter"),
+):
+    """Export the best healthy pool nodes as Clash socks5 proxies.
+
+    Consumers (mihomo-suite ip-pool-import.py) poll this to mirror a bounded,
+    deduplicated set of top-quality nodes into their Clash configs. Only
+    `healthy` nodes at or above `min_score` are considered; ties break by name
+    so the output is stable across polls. Hosts are EasyTier mesh IPs
+    (10.144.144.0/24) — reachability from the Clash host is the consumer's
+    concern (mesh 内机器消费, 公网不可达是预期).
+    """
+    nodes = storage.list_nodes(status="healthy")
+    if region:
+        nodes = [n for n in nodes if n.region == region]
+    # 去重: 同一 (host, port) 端点只导出一次 (score 最高的那条代表它)。
+    # 池内存在多 listener 共享端点的登记形态, 直接展开会给 clash 站灌重复代理。
+    best_by_endpoint: Dict[tuple, ProxyNode] = {}
+    for n in nodes:
+        if n.quality_score < min_score:
+            continue
+        key = (n.host, n.port)
+        prev = best_by_endpoint.get(key)
+        if prev is None or (n.quality_score, n.name) > (prev.quality_score, prev.name):
+            best_by_endpoint[key] = n
+    ranked = sorted(
+        best_by_endpoint.values(),
+        key=lambda n: (-n.quality_score, n.name),
+    )
+    selected = ranked[:limit]
+    proxies = []
+    for n in selected:
+        proxies.append({
+            "name": n.name,
+            "type": "socks5",
+            "server": n.host,
+            "port": n.port,
+            "udp": True,
+            "score": n.quality_score,
+            "region": n.region,
+            "tier": n.tier,
+        })
+    return {
+        "count": len(proxies),
+        "truncated": len(ranked) > len(selected),
+        "total_qualified": len(ranked),
+        "min_score": min_score,
+        "limit": limit,
+        "proxies": proxies,
+    }
+
+
 def _binding_reason_breakdown(changes) -> Dict[str, int]:
     breakdown: Dict[str, int] = {}
     for change in changes:
