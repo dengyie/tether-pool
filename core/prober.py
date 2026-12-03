@@ -226,7 +226,10 @@ class Prober:
             start_t = time.perf_counter()
             try:
                 async def _req():
-                    client = self._get_client(proxy_url, timeout=self.timeout)
+                    # follow_redirects 显式对齐 probe_target_service (默认 True):
+                    # kwargs 参与池键, 不写显式值会让同节点占两个池槽 (2026-12-03
+                    # review P3 根修)。
+                    client = self._get_client(proxy_url, timeout=self.timeout, follow_redirects=True)
                     return await client.get(target_url)
 
                 resp = await asyncio.wait_for(_req(), timeout=self.timeout + 1.0)

@@ -48,7 +48,37 @@ def test_patch_keeps_tags_as_list_in_snapshot(storage):
     assert isps == ["isp=pigeonw"]
 
 
-def test_patch_dead_since_anchor_semantics(storage):
+def test_patch_bad_type_conservative_invalidation(storage):
+    """根因防线 (2026-12-03 tags 事故): patch 字段类型错误时必须保守全量失效,
+    绝不让坏模型驻留快照。model_copy(update=) 不校验 -> 现在走 model_validate
+    前置校验, 失败即 pop 快照, 下一读者从 DB 全量重建 (真值)。"""
+    _mk_healthy(storage)
+    storage.list_nodes_snapshot()
+    key = str(storage.db_path)
+    from core.store_nodes import NodeStore
+    assert NodeStore._snapshots.get(key) is not None
+    # 直接喂错型 (生产事故的原始形态: json 字符串喂 List[str] 字段)
+    storage._patch_snapshot_node("t1", tags='["clash","isp=pigeonw"]')
+    assert NodeStore._snapshots.get(key) is None, "坏型 patch 未触发保守失效, 坏模型驻留快照"
+    # 下一读者全量重建, 拿 DB 真值
+    node = next(n for n in storage.list_nodes_snapshot() if n.name == "t1")
+    assert isinstance(node.tags, list)
+
+
+def test_patch_validated_path_still_fast(storage):
+    """正路回归: 合法字段照常原位 patch (不因加校验退化为全量失效)。"""
+    _mk_healthy(storage)
+    storage.list_nodes_snapshot()
+    key = str(storage.db_path)
+    from core.store_nodes import NodeStore
+    storage.update_probe_result(
+        ProbeResult(node_name="t1", success=True, exit_ip="5.6.7.8", latency_ms=88.0)
+    )
+    snap = NodeStore._snapshots.get(key)
+    assert snap is not None, "合法 patch 不应击穿快照"
+    node = next(n for n in snap if n.name == "t1")
+    assert node.latency_ms == 88.0 and node.exit_ip == "5.6.7.8"
+    assert isinstance(node.tags, list)
     """失败落 DEAD: 快照 dead_since 打锚; 成功复活: 清锚。"""
     _mk_healthy(storage)
     storage.list_nodes_snapshot()

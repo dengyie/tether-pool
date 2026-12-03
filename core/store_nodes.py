@@ -75,10 +75,16 @@ class NodeStore:
         for i, node in enumerate(snap):
             if node.name == name:
                 try:
-                    patched = node.model_copy(update=fields)
-                except AttributeError:  # pydantic v1 兼容
-                    patched = node.copy(update=fields)
-                snap[i] = patched
+                    # 🔒 根因防线 (2026-12-03 tags 事故): model_copy(update=) 跳过
+                    # pydantic 校验, 喂错型不报错只产出坏模型 (tags 传 json 串 ->
+                    # node_isp 逐字符迭代, avoid_same_isp 静默失效)。patch 前先按
+                    # 目标类型校验一遍, 失败即保守全量失效回 DB 真值 —— 宁可击穿
+                    # 也不让坏模型驻留快照。
+                    validated = ProxyNode.model_validate({**node.model_dump(), **fields})
+                except Exception:
+                    cls._snapshots.pop(key, None)
+                    return
+                snap[i] = validated
                 cls._snapshot_data_version[key] = dv
                 return
         # 快照里没有该节点 (新节点 upsert 后立即探活等) -> 保守全量失效
@@ -469,7 +475,6 @@ class NodeStore:
         patch_fields = dict(
             status=new_state,
             circuit_state=new_state,
-            latency_ms=res.latency_ms if res.success else node.latency_ms,
             fail_count=0 if res.success else node.fail_count + 1,
             consecutive_failures=new_fails,
             consecutive_successes=new_succs,
@@ -480,6 +485,9 @@ class NodeStore:
             last_probe_error=(res.error or "")[:120] or None,
         )
         if res.success:
+            # latency_ms 只在成功分支 patch —— 与 UPDATE 列集严格对齐 (失败分支
+            # UPDATE 不写 latency 列, patch 传它属于键集超集噪声, 未来语义分歧点)。
+            patch_fields["latency_ms"] = res.latency_ms
             patch_fields.update(
                 exit_ip=res.exit_ip,
                 # patch 走 model_copy(update=) 不做 pydantic 校验 —— 必须给模型
