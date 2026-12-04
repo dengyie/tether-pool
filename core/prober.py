@@ -120,7 +120,10 @@ class Prober:
                 return client
             if client is not None:
                 self._clients.pop(key, None)  # 已关闭 -> 重建
-            client = httpx.AsyncClient(proxy=proxy_url, verify=_shared_ssl_context(), **kwargs)
+            # 显式 verify 由调用方负责 (走独立池键槽位); 未指定才上共享单例。
+            # 🔵 不可 **kwargs 里再带 verify -> TypeError duplicate kwarg。
+            kwargs.setdefault("verify", _shared_ssl_context())
+            client = httpx.AsyncClient(proxy=proxy_url, **kwargs)
             self._clients[key] = client
             while len(self._clients) > self._CLIENT_POOL_MAX:
                 _, stale = self._clients.popitem(last=False)

@@ -19,7 +19,8 @@ from core.models import (
     RegistrationLease, IpCooldownRecord, BatteryEventReport,
     BatchAllocationRequest, BatchAllocationResponse, AccountAllocationItem,
     AllocationOverviewResponse, NodeCreateRequest, NodeUpdateRequest,
-    HealthStatus, BanReportRequest, BanReportResponse, BanRecord, BanReason
+    HealthStatus, BanReportRequest, BanReportResponse, BanReason, BanRecord,
+    lease_from_node
 )
 from core.storage import Storage
 from core.prober import Prober
@@ -30,6 +31,7 @@ from core.allocator import AllocationEngine
 from core.quality import IPQualityEvaluator
 from core.target_health import validate_probe_target
 from core.locks import BINDING_WRITE_LOCK
+from core.auth_utils import secret_eq
 
 CONFIG_FILE = os.environ.get("IP_POOL_CONFIG", os.path.join(os.path.dirname(os.path.dirname(__file__)), "config", "nodes.yaml"))
 DASHBOARD_HTML = os.path.join(os.path.dirname(os.path.dirname(__file__)), "web", "templates", "dashboard.html")
@@ -317,6 +319,11 @@ def _remove_from_config(name: str) -> bool:
     import tempfile as _tempfile
     from scripts.atomic_yaml import BRIDGE_WRITER_LOCK
     _wfd = open(BRIDGE_WRITER_LOCK, "w")
+    # 2026-11-28 review P1: 加重试上限 (~120s)。刷新脚本崩溃不释放锁时,
+    # 无限等待会经 asyncio.to_thread 永久占死 janitor 线程池线程 —— 本函数由
+    # _node_lifecycle_janitor_sweep 调用, janitor 循环会无声停摆。
+    # 超时后记日志放弃本轮驱逐 (节点仍在 DB, 下轮 sweep 重试), 不阻塞监控循环。
+    _lock_wait_deadline = time.monotonic() + 120
     while True:
         try:
             _fcntl.flock(_wfd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
@@ -324,6 +331,11 @@ def _remove_from_config(name: str) -> bool:
         except OSError as e:
             if e.errno not in (_errno.EAGAIN, _errno.EACCES):
                 raise
+            if time.monotonic() > _lock_wait_deadline:
+                print(f"[!] eviction of '{name}': bridge-writer lock busy >120s, "
+                      f"skipping this sweep round (will retry next sweep)")
+                _wfd.close()
+                return False
             time.sleep(1)
     try:
         with open(CONFIG_FILE, "r", encoding="utf-8") as f:
@@ -386,8 +398,22 @@ def _node_lifecycle_janitor_sweep():
                                                 "circuit_state": HealthStatus.DEAD.value})
                 router.rehome_leases_for_node(node.name)
                 storage.delete_node(node.name, prune_bindings=True)
-            _remove_from_config(node.name)
-            evicted.append(node.name)
+            # 2026-12-02 review F1: 返回 False = yaml 删除被跳过 (bridge-writer
+            # 锁忙 >120s / 配置块缺失)。DB 已删但 yaml 残留时不得记入 evicted
+            # (汇总行宣称 "DB + tombstone + yaml" 会失真), 单独留痕 —— yaml 残留
+            # 块在下次 import/刷新持锁时会原样跳过 (name 不在 DB), 无行为危害。
+            if _remove_from_config(node.name):
+                evicted.append(node.name)
+            else:
+                print(f"[!] Janitor evict {node.name}: DB/tombstone done but "
+                      f"yaml removal skipped (lock busy or block missing)")
+            # 2026-11-28 review P2: 驱逐路径清本进程 prober 锁条目 (无界 dict,
+            # 驱逐后残留即缓慢泄漏)。gateway 进程的 _midstream_eof 由 gateway
+            # 侧反馈路径自清理 (跨进程不可直调)。
+            try:
+                prober.forget_node_lock(node.name)
+            except Exception:
+                pass
         except Exception as e:
             print(f"[-] Janitor evict {node.name} failed: {e}")
     # ---- 冻结层 (24h): 只处理未冻结的 (idempotent) ----
@@ -417,7 +443,9 @@ async def background_node_janitor_loop():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    load_initial_nodes()
+    # 2026-11-28 review P1: load_initial_nodes 是 800+ 节点 × 逐条 sqlite 事务的
+    # 同步操作, 直接在事件环上跑会阻塞所有启动期请求 —— 移到线程池。
+    await asyncio.to_thread(load_initial_nodes)
     # Initial probe in background on startup
     probe_task = asyncio.create_task(background_probe_loop())
     sick_task = asyncio.create_task(background_sick_probe_loop())
@@ -516,10 +544,9 @@ async def bearer_auth_middleware(request: Request, call_next):
             )
 
             def _tok_eq(a: Optional[str], b: Optional[str]) -> bool:
-                # 时序安全 + bytes 比较 (与网关 _password_ok 同源; str 比较对非 ASCII 也会抛)
-                if not a or not b:
-                    return False
-                return hmac.compare_digest(a.encode("utf-8", "replace"), b.encode("utf-8"))
+                # 时序安全 + bytes 比较 —— 共享实现 core/auth_utils.secret_eq
+                # (2026-11-28 review P2: 与网关 _password_ok 同源不同名, 收敛单处)
+                return secret_eq(a, b)
 
             if API_TOKEN and _tok_eq(token, API_TOKEN):
                 authorized = True
@@ -848,6 +875,11 @@ def delete_node(
             rehome_result = router.rehome_leases_for_node(name)
 
         deleted = storage.delete_node(name, prune_bindings=True)
+        # 2026-11-28 review P2: 管理端删除同样清 prober 锁条目 (无界 dict 泄漏)。
+        try:
+            prober.forget_node_lock(name)
+        except Exception:
+            pass
         return {
             "deleted": deleted,
             "node_name": name,
@@ -879,16 +911,7 @@ def _lease_from_allocation(account_id: str, alloc: dict, st: Optional[Storage] =
     node = target_storage.get_node(alloc["node_name"])
     if not node:
         return None
-    return LeaseInfo(
-        account_id=account_id,
-        node_name=node.name,
-        proxy_url=node.proxy_url,
-        exit_ip=node.exit_ip,
-        region=node.region,
-        egress_type=node.egress_type,
-        assigned_at=alloc["allocated_at"],
-        tier=node.tier
-    )
+    return lease_from_node(node, account_id, alloc["allocated_at"])
 
 
 @app.get("/v1/acquire", response_model=LeaseInfo)
@@ -1178,9 +1201,24 @@ def export_grok2api(
 # score 降序为主键, name 升序做同分 tie-break。默认上限 _EXPORT_CLASH_DEFAULT_LIMIT
 # 控制注入 clash 站的节点规模; 0 节点是正常的池级状态 (如刷新轮探活失败),
 # 上游空载荷语义由调用方 (HTTP 200 + count=0) 自行处理, 不视为服务端错误。
+# 🔴 2026-12-04 口径裁定 (用户): 导出排序不用 provenance —— 自建/原生节点用户
+# 自行维护, clash 订阅只看 延迟+稳定性+出口验真-欺诈 (归一化 0-100, 见
+# IPQualityEvaluator.export_score)。池内 quality_score (含 provenance) 仅供
+# 分池/绑定消费, 两套分数严禁混用。
 _EXPORT_CLASH_DEFAULT_LIMIT = 30
 _EXPORT_CLASH_MAX_LIMIT = 100
 _EXPORT_CLASH_DEFAULT_MIN_SCORE = 70
+
+
+def _clash_export_key(n: ProxyNode) -> int:
+    """消费侧评分: 无 provenance, 单源 IPQualityEvaluator.export_score。"""
+    from core.quality import IPQualityEvaluator
+    return IPQualityEvaluator.export_score(
+        latency_ms=n.latency_ms,
+        status=n.status,
+        consecutive_failures=n.consecutive_failures,
+        exit_ip=n.exit_ip,
+    )
 
 
 @app.get("/v1/export/clash")
@@ -1188,14 +1226,15 @@ def export_clash(
     limit: int = Query(_EXPORT_CLASH_DEFAULT_LIMIT, ge=1, le=_EXPORT_CLASH_MAX_LIMIT,
                        description="Max nodes returned (best-score first)"),
     min_score: int = Query(_EXPORT_CLASH_DEFAULT_MIN_SCORE, ge=0, le=100,
-                           description="Minimum quality_score for a node to be exported"),
+                           description="Minimum export_score (provenance-free) to be exported"),
     region: Optional[str] = Query(None, description="Optional exact region filter"),
 ):
     """Export the best healthy pool nodes as Clash socks5 proxies.
 
     Consumers (mihomo-suite ip-pool-import.py) poll this to mirror a bounded,
     deduplicated set of top-quality nodes into their Clash configs. Only
-    `healthy` nodes at or above `min_score` are considered; ties break by name
+    `healthy` nodes at or above `min_score` (provenance-free export_score:
+    latency + stability + exit_ip - fraud) are considered; ties break by name
     so the output is stable across polls. Hosts are EasyTier mesh IPs
     (10.144.144.0/24) — reachability from the Clash host is the consumer's
     concern (mesh 内机器消费, 公网不可达是预期).
@@ -1207,15 +1246,16 @@ def export_clash(
     # 池内存在多 listener 共享端点的登记形态, 直接展开会给 clash 站灌重复代理。
     best_by_endpoint: Dict[tuple, ProxyNode] = {}
     for n in nodes:
-        if n.quality_score < min_score:
+        escore = _clash_export_key(n)
+        if escore < min_score:
             continue
         key = (n.host, n.port)
         prev = best_by_endpoint.get(key)
-        if prev is None or (n.quality_score, n.name) > (prev.quality_score, prev.name):
+        if prev is None or (escore, n.name) > (_clash_export_key(prev), prev.name):
             best_by_endpoint[key] = n
     ranked = sorted(
         best_by_endpoint.values(),
-        key=lambda n: (-n.quality_score, n.name),
+        key=lambda n: (-_clash_export_key(n), n.name),
     )
     selected = ranked[:limit]
     proxies = []
@@ -1226,7 +1266,7 @@ def export_clash(
             "server": n.host,
             "port": n.port,
             "udp": True,
-            "score": n.quality_score,
+            "score": _clash_export_key(n),
             "region": n.region,
             "tier": n.tier,
         })
@@ -1616,6 +1656,32 @@ def list_service_allocations(
     """
     allocs = storage.list_allocations_by_service(service)
     return allocs[:limit] if limit else allocs
+
+
+@app.get("/v1/allocation/node-tiers")
+def list_service_node_tiers(
+    service: str = Query(..., description="Service identifier"),
+):
+    """
+    Node tier snapshot scoped to the caller's own allocations.
+
+    2026-11-30: /v1/nodes 是 admin-only（service token 按 2026-11-28 鉴权
+    review 设计禁止踏上 admin 路径），但消费方需要**自己 allocation 所占节点**
+    的 tier 做 tier 契约巡检（TetherPool tier 固化守护：acquire 忘带 tier /
+    standard_first 兜底 / 手工改绑 = 机房 standard 节点打 claim 风控高危）。
+    Scope = 仅本 service 当前 allocation 的节点名 → tier；全量节点清单仍
+    admin-only。zcode-hub tier 巡检 8/8 次 401 静默失败的根修端点。
+    """
+    allocs = storage.list_allocations_by_service(service)
+    tiers: dict[str, str] = {}
+    for alloc in allocs:
+        node_name = (alloc.get("node_name") or "").strip()
+        if not node_name:
+            continue
+        node = storage.get_node(node_name)
+        if node is not None:
+            tiers[node_name] = getattr(node, "tier", "") or ""
+    return tiers
 
 
 @app.post("/v1/allocation/release")

@@ -62,48 +62,27 @@ class IPQualityEvaluator:
         # 2026-11-21 放宽: 跨国探测 RTT 普遍 0.9-6s (生产 pigeonw/skyward 实测),
         # 旧档 >=700ms 一律 0 分 + 动态晋级卡 <350ms, 导致动态 premium 恒为空集。
         # 业务语义: 5s 内可用即给分, 超过 5s 才视为高延迟零分。
-        if latency_ms is None or latency_ms <= 0:
-            latency_score = 10  # unprobed baseline
-            latency_desc = "unprobed"
-        elif latency_ms < 150:
-            latency_score = 30
-            latency_desc = "ultra_low"
-        elif latency_ms < 350:
-            latency_score = 25
-            latency_desc = "low"
-        elif latency_ms < 700:
-            latency_score = 20
-            latency_desc = "moderate"
-        elif latency_ms < 5000:
-            latency_score = 10
-            latency_desc = "acceptable"
-        else:
-            latency_score = 0
-            latency_desc = "high_latency"
+        latency_score = cls._latency_score(latency_ms)
+        latency_desc = {
+            10: "acceptable" if (latency_ms or 0) > 0 else "unprobed",
+            30: "ultra_low", 25: "low", 20: "moderate", 0: "high_latency",
+        }[latency_score] if latency_score != 10 or not (latency_ms and latency_ms > 0) else "acceptable"
         factors["latency"] = {"score": latency_score, "rtt_ms": latency_ms, "rating": latency_desc}
 
         # 3. Stability & Circuit State (max 20 pts)
         status_lower = (status or "").lower()
-        if status_lower == "healthy" and consecutive_failures == 0:
-            stability_score = 20
-        elif status_lower == "degraded" or consecutive_failures == 1:
-            stability_score = 5
-        elif status_lower == "dead" or consecutive_failures >= 2:
-            stability_score = -20
-        else:
-            stability_score = 10
+        stability_score = cls._stability_score(status, consecutive_failures)
         factors["stability"] = {"score": stability_score, "status": status, "failures": consecutive_failures}
 
         # 4. Exit IP Authenticity (max 10 pts)
         has_exit_ip = bool(exit_ip and exit_ip.strip())
-        exit_score = 10 if has_exit_ip else 0
+        exit_score = cls._exit_score(exit_ip)
         factors["exit_ip"] = {"score": exit_score, "verified": has_exit_ip}
 
         # 5. External Threat/Fraud Score penalty (if provided)
-        fraud_penalty = 0
+        fraud_penalty = cls._fraud_penalty(external_fraud_score)
         if external_fraud_score is not None:
             # 0-100 fraud score (Scamalytics / IPQS)
-            fraud_penalty = int(min(100, max(0, external_fraud_score)) * 0.3)
             factors["fraud_penalty"] = {"penalty": fraud_penalty, "raw_score": external_fraud_score}
 
         total_score = max(0, min(100, provenance_score + latency_score + stability_score + exit_score - fraud_penalty))
@@ -127,3 +106,59 @@ class IPQualityEvaluator:
                 tier = QualityTier.STANDARD
 
         return total_score, tier, factors
+
+    @classmethod
+    def export_score(
+        cls,
+        latency_ms: Optional[float] = None,
+        status: Optional[str] = None,
+        consecutive_failures: int = 0,
+        exit_ip: Optional[str] = None,
+        external_fraud_score: Optional[int] = None,
+    ) -> int:
+        """Provenance-free score (0-100) for consumer-side export ranking.
+
+        2026-12-04 clash 订阅导出口径 (用户裁定): 自建/原生节点用户自己维护,
+        导出排序不应偏向来源 —— 只看 延迟 + 稳定性 + 出口验真 - 欺诈分,
+        归一化到 0-100 (原始满分 60) 使 min_score 门槛语义不变。
+        与 evaluate_node 的延迟/稳定性/验真/欺诈档位严格一致, 改档位两处同步。
+        """
+        raw = cls._latency_score(latency_ms) + cls._stability_score(status, consecutive_failures) \
+            + cls._exit_score(exit_ip) - cls._fraud_penalty(external_fraud_score)
+        return max(0, min(100, round(raw / 60 * 100)))
+
+    # --- 档位单源 (evaluate_node 与 export_score 共用, 严禁两处漂移) ---
+    @classmethod
+    def _latency_score(cls, latency_ms: Optional[float]) -> int:
+        if latency_ms is None or latency_ms <= 0:
+            return 10  # unprobed baseline
+        if latency_ms < 150:
+            return 30
+        if latency_ms < 350:
+            return 25
+        if latency_ms < 700:
+            return 20
+        if latency_ms < 5000:
+            return 10
+        return 0
+
+    @classmethod
+    def _stability_score(cls, status: Optional[str], consecutive_failures: int) -> int:
+        status_lower = (status or "").lower()
+        if status_lower == "healthy" and consecutive_failures == 0:
+            return 20
+        if status_lower == "degraded" or consecutive_failures == 1:
+            return 5
+        if status_lower == "dead" or consecutive_failures >= 2:
+            return -20
+        return 10
+
+    @classmethod
+    def _exit_score(cls, exit_ip: Optional[str]) -> int:
+        return 10 if bool(exit_ip and exit_ip.strip()) else 0
+
+    @classmethod
+    def _fraud_penalty(cls, external_fraud_score: Optional[int]) -> int:
+        if external_fraud_score is None:
+            return 0
+        return int(min(100, max(0, external_fraud_score)) * 0.3)
