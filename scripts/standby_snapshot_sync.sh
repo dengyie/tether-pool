@@ -3,7 +3,10 @@
 # 注意: tebi 是 no_tun 容器无法直达 mesh IP, 使用 127.0.0.1:2229 -> 10.144.144.9:22 中转.
 # 目标: /opt/ip-pool/data/ip_pool.standby.db (暖备拉起前需 rename 为 ip_pool.db).
 # 2026-11-27 加固: flock 互斥(防多轮堆叠) + scp 整体超时(防死链挂起); 快照备份 .bak-optim-20261127.
-set -eu
+# 2026-12-06 加固: 校验前置 —— integrity_check 对远端 .tmp 执行(3 次重试, 间隔 2s),
+#   通过才 mv; 旧版 mv 后才校验, 坏 tmp 已顶掉旧快照, 最后一份一致备份被破坏。
+#   校验失败删 tmp 保留旧件, 打 [STANDBY_SYNC_FAIL] 标记, exit 1。
+set -euo pipefail
 SRC=/opt/ip-pool/data/ip_pool.db
 TMP=/opt/ip-pool/data/standby-snapshots/ip_pool.snapshot.db
 REMOTE_HOST=127.0.0.1
@@ -43,21 +46,28 @@ timeout 900 scp -q -o BatchMode=yes -o ConnectTimeout=15 \
   -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -P "$REMOTE_PORT" "$TMP" \
   "root@${REMOTE_HOST}:${REMOTE_PATH}.tmp" || { log "scp failed/timeout"; exit 1; }
 # 校验用 python3 内置 sqlite3 模块 (huawei-vps 无 sqlite3 CLI, 原脚本据此必败 "remote rename/integrity failed" 并被反复重试).
-# mv 与校验拆成两步: mv 成功即数据落定, 只读校验给 2 次重试, 避免 mesh 瞬断造成假失败并触发外部重试风暴.
+# 2026-12-06 校验前置: 对远端 .tmp 先 integrity_check (3 次重试, 间隔 2s, 覆盖 mesh 瞬断假失败),
+# 通过才 mv —— 坏 tmp 永远不会顶掉旧快照; 失败删 tmp 保留旧件。
 SSH_OPTS="-o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -p $REMOTE_PORT"
-if ! ssh $SSH_OPTS root@"$REMOTE_HOST" "mv -f ${REMOTE_PATH}.tmp ${REMOTE_PATH}"; then
-  log "remote rename failed"; exit 1
-fi
 INTEGRITY_OK=0
 for attempt in 1 2 3; do
   if ssh $SSH_OPTS root@"$REMOTE_HOST" \
-    "python3 -c \"import sqlite3; assert sqlite3.connect('${REMOTE_PATH}').execute('PRAGMA integrity_check').fetchone()[0]=='ok'\""; then
+    "python3 -c \"import sqlite3; assert sqlite3.connect('${REMOTE_PATH}.tmp').execute('PRAGMA integrity_check').fetchone()[0]=='ok'\""; then
     INTEGRITY_OK=1
     break
   fi
-  [ "$attempt" -lt 3 ] && sleep 5
+  [ "$attempt" -lt 3 ] && sleep 2
 done
-[ "$INTEGRITY_OK" -eq 1 ] || { log "remote integrity check failed after 3 tries"; exit 1; }
+if [ "$INTEGRITY_OK" -ne 1 ]; then
+  ssh $SSH_OPTS root@"$REMOTE_HOST" \
+    "rm -f ${REMOTE_PATH}.tmp ${REMOTE_PATH}.tmp-wal ${REMOTE_PATH}.tmp-shm" || true
+  log "[STANDBY_SYNC_FAIL] remote integrity check failed after 3 tries — tmp removed, old snapshot kept: ${REMOTE_PATH}"
+  exit 1
+fi
+if ! ssh $SSH_OPTS root@"$REMOTE_HOST" "mv -f ${REMOTE_PATH}.tmp ${REMOTE_PATH}"; then
+  log "[STANDBY_SYNC_FAIL] remote rename failed — old snapshot kept"
+  exit 1
+fi
 SZ=$(stat -c %s "$TMP")
 rm -f "$TMP"
 log "OK bytes=$SZ -> hv:${REMOTE_PATH}"

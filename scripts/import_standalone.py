@@ -14,6 +14,10 @@
   # 阶段 2: start.sh restart 拉起桥核后, 探活回写 realized_map + import_audit
   import_standalone.py realize --group NAME [--workers 10]
 
+realize 探活为三级阶梯 (node_pipeline.LIVENESS_LADDER, 2026-12-06 落实 §92):
+cf_trace 解析 ip= → ip-api → ipify, 任一级探得合法 IPv4/IPv6 即判活,
+全部失败 (含格式非法) 视为死端口。
+
 桥核生命周期: start.sh (keeper 守护) 自动接管 config/<group>-bridge.yaml。
 """
 import argparse

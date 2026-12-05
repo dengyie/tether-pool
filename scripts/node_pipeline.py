@@ -28,6 +28,7 @@ from __future__ import annotations
 import argparse
 import base64
 import concurrent.futures
+import ipaddress
 import json
 import os
 import re
@@ -62,6 +63,19 @@ BLOCK_END = "// <<< NODE-PIPELINE:{group}:v1"
 MAIN_BEGIN = "// >>> NODE-PIPELINE:main-call:v1"
 MAIN_END = "// <<< NODE-PIPELINE:main-call:v1"
 PROBE_URL = "https://api.ipify.org"
+# ---- 三级判活阶梯 (§92 文档承诺落实, 2026-12-06) ----
+# 任一级探得合法出口 IP 即判「活」; 上一级失败 (网络不通 / 返回格式非法) 才降级:
+#   (a) cf_trace — https://cloudflare.com/cdn-cgi/trace, 解析 ip= 行
+#   (b) ip_api   — http://ip-api.com/line/?fields=query (纯文本 IP 行)
+#   (c) ipify    — https://api64.ipify.org (v4/v6 双栈纯文本)
+# 返回 IP 一律经 ipaddress 模块格式校验 (IPv4/IPv6), 非法视为该级失败。
+# 超时: 每级 LIVENESS_TIMEOUT, 与既有 probe_* 默认值 (18s) 对齐。
+LIVENESS_TIMEOUT = 18
+LIVENESS_LADDER = (
+    ("cf_trace", "https://cloudflare.com/cdn-cgi/trace"),
+    ("ip_api", "http://ip-api.com/line/?fields=query"),
+    ("ipify", "https://api64.ipify.org"),
+)
 # 注入 mihomo 的白名单字段(其余 manifest 内部字段如 idx/exit_ip 不得外泄到运行时配置)
 PROXY_FIELDS = ("name", "type", "server", "port", "username", "password", "udp")
 TARGETS = [
@@ -160,14 +174,56 @@ def fetch_subscription(source: str) -> dict:
         return yaml.safe_load(f)
 
 
-def curl_proxy_exit(proxy_args: list[str], timeout: int = 18) -> str:
-    """经指定代理参数测出口 IP (返回空串=失败)."""
+def curl_proxy_exit(proxy_args: list[str], timeout: int = 18, url: str = PROBE_URL) -> str:
+    """经指定代理参数 curl 指定 URL (返回 stdout 文本, 空串=失败)."""
     try:
-        r = subprocess.run(["curl", "-s", PROBE_URL, "--max-time", str(timeout)] + proxy_args,
+        r = subprocess.run(["curl", "-s", url, "--max-time", str(timeout)] + proxy_args,
                            capture_output=True, text=True, timeout=timeout + 5)
-        return r.stdout.strip() if r.returncode == 0 else ""
+        return r.stdout if r.returncode == 0 else ""
     except Exception:  # noqa: BLE001
         return ""
+
+
+def valid_exit_ip(text: str) -> str:
+    """出口 IP 格式校验: 合法 IPv4/IPv6 原样返回 (strip 后), 否则空串."""
+    t = (text or "").strip()
+    if not t:
+        return ""
+    try:
+        ipaddress.ip_address(t)
+    except ValueError:
+        return ""
+    return t
+
+
+def _ladder_fetch(url: str, proxy_args: list[str], timeout: int) -> str:
+    """单级阶梯的网络调用 (curl 经代理; 失败返回空串).
+
+    独立薄封装: 测试 monkeypatch 此函数即可注入三级 fake, 不必 mock subprocess。
+    curl 隔离惯例与既有 probe_* 一致 (--socks5-hostname / -x 由 proxy_args 传入)。
+    """
+    return curl_proxy_exit(proxy_args, timeout, url)
+
+
+def probe_exit_ip_ladder(proxy_args: list[str], timeout: int = LIVENESS_TIMEOUT) -> str:
+    """三级判活阶梯 (LIVENESS_LADDER): 返回首个合法出口 IP, 全部失败返回空串。
+
+    调用方契约与旧单级探活一致: 空串=死, 非空=活 (且必为合法 IPv4/IPv6)。
+    每级独立超时; 上一级探得 IP 但格式非法同样视为失败并降级。
+    """
+    for kind, url in LIVENESS_LADDER:
+        text = _ladder_fetch(url, proxy_args, timeout)
+        if not text:
+            continue
+        if kind == "cf_trace":
+            m = re.search(r"^ip=(\S+)\s*$", text, re.M)
+            ip = valid_exit_ip(m.group(1)) if m else ""
+        else:  # "line": 纯文本 IP (ip-api /line/ 与 ipify)
+            lines = [l for l in text.strip().splitlines() if l.strip()]
+            ip = valid_exit_ip(lines[0]) if lines else ""
+        if ip:
+            return ip
+    return ""
 
 
 def probe_vendor_exit(node: dict, timeout: int = 18) -> str:
@@ -175,18 +231,19 @@ def probe_vendor_exit(node: dict, timeout: int = 18) -> str:
 
     凭据不进 URL 也不进 argv (`-U user:pass` 会出现在 `ps` 输出, 2026-11-28
     review P2 收敛); 无认证代理 (IP 白名单型) 自动省略认证头。
+    判活经三级阶梯 (cf_trace → ip_api → ipify), 见 probe_exit_ip_ladder。
     """
     proxy_args = ["-x", f"{node['server']}:{node['port']}"]
     if node.get("username") or node.get("password"):
         cred = f"{node.get('username', '')}:{node.get('password', '')}"
         tok = base64.b64encode(cred.encode()).decode()
         proxy_args += ["-H", f"Proxy-Authorization: Basic {tok}"]
-    return curl_proxy_exit(proxy_args, timeout)
+    return probe_exit_ip_ladder(proxy_args, timeout)
 
 
 def probe_bridge_exit(port: int, timeout: int = 18) -> str:
-    """经本地 mihomo socks 桥测出口 IP."""
-    return curl_proxy_exit(["--socks5-hostname", f"127.0.0.1:{port}"], timeout)
+    """经本地 mihomo socks 桥测出口 IP (三级判活阶梯, 空串=死)."""
+    return probe_exit_ip_ladder(["--socks5-hostname", f"127.0.0.1:{port}"], timeout)
 
 
 def curl_code(url: str, proxy_args: list[str], timeout: int = 18) -> str:

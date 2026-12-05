@@ -8,7 +8,9 @@
 语义（与 Mac 版逐条对齐，不自造新变体）：
 - ``VACUUM INTO`` 在线安全快照（WAL 兼容，不锁生产连接）
 - 产物 ``data/snapshots/daily/ip_pool-YYYYMMDD-HHMMSS.db`` 权限 0600
-- ``PRAGMA quick_check`` 快检 —— 损坏的备份等于没备份
+- ``PRAGMA quick_check`` 快检 —— 损坏的备份等于没备份; 非 ok (含查询本身
+  抛异常) 记 ``[BACKUP_FAIL]`` 日志并 **return 1** (systemd timer 据失败
+  退出码告警), 不轮转不 checkpoint (保住既有恢复点)
 - 轮转保留最近 KEEP 份（默认 7，Mac 实例同值），只删本命名空间的旧快照
 - 备份后 ``PRAGMA wal_checkpoint(TRUNCATE)`` 收敛 WAL（busy 时静默放弃）
 
@@ -90,7 +92,10 @@ def main() -> int:
     if chk == "ok":
         log("[+] backup ok: %s (%.0f MB, quick_check=ok)" % (out, size_mb), log_path)
     else:
-        log("[!] backup written but quick_check=%s — inspect %s" % (chk, out), log_path)
+        # 坏快照=没备份: 带 [BACKUP_FAIL] 标记 (运维 grep 告警) 并以非零退出,
+        # 让 systemd timer 的失败可告警。坏件保留现场供排查, 不轮转旧恢复点。
+        log("[BACKUP_FAIL] backup written but quick_check=%s — inspect %s" % (chk, out), log_path)
+        return 1
 
     # 轮转：只删 daily/ 下本命名空间的旧快照，保留最近 KEEP 份
     snaps = sorted(snap_dir.glob("ip_pool-*.db"), key=lambda p: p.stat().st_mtime, reverse=True)
