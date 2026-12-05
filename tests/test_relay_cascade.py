@@ -35,9 +35,12 @@ def sample_nodes(temp_storage):
         exit_ip="104.208.65.233"
     )
     # Target node in Tokyo (configured with fallback relay)
+    # 2026-12-06: host 用非 mesh 地址 —— mesh host (10.144.144.0/24) 在
+    # connect_upstream_adaptive 走本地 chain 网关短路 (:648), 不再进 direct/
+    # relay 腿; 本文件测的是 G2 预算切分, mesh 短路行为测试在 test_gateway.py
     tokyo_node = ProxyNode(
         name="aws-tokyo-warp-01",
-        host="10.144.144.3",
+        host="203.0.113.10",
         port=10881,
         region="tokyo",
         egress_type=EgressType.WARP_IPV6.value,

@@ -39,6 +39,10 @@ config/tethepool-bridge/
 
 # 订阅 URL 总登记 (URL 即凭据)
 config/subscriptions.local.yaml
+# 2026-12-06 review 泛化: 凭据防线从逐文件枚举改为模式兜底 —— *.env 与
+# config/*.local.yaml 一律不入库 (防新增环境变量文件/本地凭据漏列)
+*.env
+config/*.local.yaml
 # 单节点入池源 yaml (import_standalone.py --group 的凭据源, 0600 仅存本地;
 # 2026-12-02 review 惯例固化: arlong/bunny/phoenix/bringyour/cocd 同型, 模式匹配防新增漏列)
 config/standalone/*.yaml

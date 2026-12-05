@@ -21,6 +21,76 @@ from core.storage_base import region_from_country
 from core.quality import IPQualityEvaluator
 
 
+# 节点 upsert 单源 SQL (2026-12-05 可用性 review): 抽成模块常量供
+# upsert_node (单条) 与 upsert_nodes (批量单事务) 共用 —— 两处各写一份
+# ON CONFLICT 语义迟早漂移, 而这里的分支直接决定 yaml 重载会不会覆盖
+# 探活事实 (status/tier/quality_score/dead_since)。
+_UPSERT_NODE_SQL = """
+    INSERT INTO nodes (
+        name, host, port, protocol, region, egress_type, tags, weight,
+        exit_ip, latency_ms, status, fail_count, last_probed_at,
+        circuit_state, consecutive_failures, consecutive_successes, next_probe_allowed_at,
+        relay_mode, relay_hop_node, tier, configured_tier, quality_score,
+        fault_domain, provider_region, probe_url, self_reported_at, dead_since
+    )
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(name) DO UPDATE SET
+        host=excluded.host,
+        port=excluded.port,
+        protocol=excluded.protocol,
+        region=excluded.region,
+        egress_type=excluded.egress_type,
+        -- 2026-12-05: frozen 是 janitor 判定 (探活降频), 不是 yaml 配置项。
+        -- 实测每日刷新 reload 的 tags=excluded.tags 无条件覆盖会把冻结标签抹掉
+        -- (冻结 04:25 -> 04:30 load 后消失), 冻结形同虚设。与 dead_since /
+        -- next_probe_allowed_at 的既有保护同口径: 既有行的 frozen 不被 yaml 清掉。
+        tags=CASE
+            WHEN nodes.tags LIKE '%"frozen"%' AND excluded.tags NOT LIKE '%"frozen"%'
+            THEN json_insert(excluded.tags, '$[#]', 'frozen')
+            ELSE excluded.tags END,
+        weight=excluded.weight,
+        relay_mode=excluded.relay_mode,
+        relay_hop_node=excluded.relay_hop_node,
+        configured_tier=COALESCE(excluded.configured_tier, nodes.configured_tier),
+        tier=CASE WHEN nodes.status != 'unprobed' AND excluded.status = 'unprobed' THEN nodes.tier ELSE excluded.tier END,
+        quality_score=CASE WHEN nodes.status != 'unprobed' AND excluded.status = 'unprobed' THEN nodes.quality_score ELSE excluded.quality_score END,
+        status=CASE WHEN nodes.status = 'disabled' THEN nodes.status
+                    WHEN excluded.status != 'unprobed' THEN excluded.status
+                    ELSE nodes.status END,
+        circuit_state=CASE WHEN nodes.status = 'disabled' THEN nodes.status
+                           WHEN excluded.circuit_state != 'unprobed' THEN excluded.circuit_state
+                           ELSE nodes.circuit_state END,
+        consecutive_failures=CASE WHEN excluded.status != 'unprobed' THEN excluded.consecutive_failures ELSE nodes.consecutive_failures END,
+        consecutive_successes=CASE WHEN excluded.status != 'unprobed' THEN excluded.consecutive_successes ELSE nodes.consecutive_successes END,
+        next_probe_allowed_at=CASE WHEN excluded.status != 'unprobed' THEN excluded.next_probe_allowed_at ELSE nodes.next_probe_allowed_at END,
+        fault_domain=CASE WHEN excluded.fault_domain != '' THEN excluded.fault_domain ELSE nodes.fault_domain END,
+        provider_region=CASE WHEN excluded.provider_region != '' THEN excluded.provider_region ELSE nodes.provider_region END,
+        -- probe_url: 节点级探活覆盖 (mesh CN 节点绕 GFW Cloudflare 段拦
+        -- 截)。无条件写入 —— yaml/DTO 为权威源, 移除字段即回默认阶梯
+        -- (review 根修: 非空覆盖会让已移除的探活目标永驻 DB 且 check 不报)。
+        probe_url=excluded.probe_url,
+        self_reported_at=COALESCE(excluded.self_reported_at, nodes.self_reported_at),
+        -- janitor 锚点: upsert 不得清掉既有 DEAD 倒计时 (探活恢复由
+        -- update_probe_result 清); 新节点携带的种子值也照写
+        dead_since=COALESCE(excluded.dead_since, nodes.dead_since)
+"""
+
+
+def _node_upsert_params(node: ProxyNode) -> tuple:
+    return (
+        node.name, node.host, node.port, node.protocol, node.region,
+        node.egress_type, json.dumps(node.tags), node.weight,
+        node.exit_ip, node.latency_ms, node.status, node.fail_count, node.last_probed_at,
+        node.circuit_state or node.status, node.consecutive_failures,
+        node.consecutive_successes, node.next_probe_allowed_at,
+        node.relay_mode, node.relay_hop_node,
+        node.tier or Tier.STANDARD.value, node.configured_tier, node.quality_score or 50,
+        node.fault_domain or "", node.provider_region or "", node.probe_url or "",
+        node.self_reported_at,
+        node.dead_since
+    )
+
+
 class NodeStore:
     """节点域: CRUD / 探活结果 / 断路计数 / 冻结与墓碑 / 域隔离 / 剪枝。"""
 
@@ -143,59 +213,23 @@ class NodeStore:
     def upsert_node(self, node: ProxyNode):
         self._invalidate_node_cache()  # 写路径失效节点快照缓存
         with self._get_conn() as conn:
-            conn.execute("""
-                INSERT INTO nodes (
-                    name, host, port, protocol, region, egress_type, tags, weight,
-                    exit_ip, latency_ms, status, fail_count, last_probed_at,
-                    circuit_state, consecutive_failures, consecutive_successes, next_probe_allowed_at,
-                    relay_mode, relay_hop_node, tier, configured_tier, quality_score,
-                    fault_domain, provider_region, probe_url, self_reported_at, dead_since
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(name) DO UPDATE SET
-                    host=excluded.host,
-                    port=excluded.port,
-                    protocol=excluded.protocol,
-                    region=excluded.region,
-                    egress_type=excluded.egress_type,
-                    tags=excluded.tags,
-                    weight=excluded.weight,
-                    relay_mode=excluded.relay_mode,
-                    relay_hop_node=excluded.relay_hop_node,
-                    configured_tier=COALESCE(excluded.configured_tier, nodes.configured_tier),
-                    tier=CASE WHEN nodes.status != 'unprobed' AND excluded.status = 'unprobed' THEN nodes.tier ELSE excluded.tier END,
-                    quality_score=CASE WHEN nodes.status != 'unprobed' AND excluded.status = 'unprobed' THEN nodes.quality_score ELSE excluded.quality_score END,
-                    status=CASE WHEN nodes.status = 'disabled' THEN nodes.status
-                                WHEN excluded.status != 'unprobed' THEN excluded.status
-                                ELSE nodes.status END,
-                    circuit_state=CASE WHEN nodes.status = 'disabled' THEN nodes.status
-                                       WHEN excluded.circuit_state != 'unprobed' THEN excluded.circuit_state
-                                       ELSE nodes.circuit_state END,
-                    consecutive_failures=CASE WHEN excluded.status != 'unprobed' THEN excluded.consecutive_failures ELSE nodes.consecutive_failures END,
-                    consecutive_successes=CASE WHEN excluded.status != 'unprobed' THEN excluded.consecutive_successes ELSE nodes.consecutive_successes END,
-                    next_probe_allowed_at=CASE WHEN excluded.status != 'unprobed' THEN excluded.next_probe_allowed_at ELSE nodes.next_probe_allowed_at END,
-                    fault_domain=CASE WHEN excluded.fault_domain != '' THEN excluded.fault_domain ELSE nodes.fault_domain END,
-                    provider_region=CASE WHEN excluded.provider_region != '' THEN excluded.provider_region ELSE nodes.provider_region END,
-                    -- probe_url: 节点级探活覆盖 (mesh CN 节点绕 GFW Cloudflare 段拦
-                    -- 截)。无条件写入 —— yaml/DTO 为权威源, 移除字段即回默认阶梯
-                    -- (review 根修: 非空覆盖会让已移除的探活目标永驻 DB 且 check 不报)。
-                    probe_url=excluded.probe_url,
-                    self_reported_at=COALESCE(excluded.self_reported_at, nodes.self_reported_at),
-                    -- janitor 锚点: upsert 不得清掉既有 DEAD 倒计时 (探活恢复由
-                    -- update_probe_result 清); 新节点携带的种子值也照写
-                    dead_since=COALESCE(excluded.dead_since, nodes.dead_since)
-            """, (
-                node.name, node.host, node.port, node.protocol, node.region,
-                node.egress_type, json.dumps(node.tags), node.weight,
-                node.exit_ip, node.latency_ms, node.status, node.fail_count, node.last_probed_at,
-                node.circuit_state or node.status, node.consecutive_failures,
-                node.consecutive_successes, node.next_probe_allowed_at,
-                node.relay_mode, node.relay_hop_node,
-                node.tier or Tier.STANDARD.value, node.configured_tier, node.quality_score or 50,
-                node.fault_domain or "", node.provider_region or "", node.probe_url or "",
-                node.self_reported_at,
-                node.dead_since
-            ))
+            conn.execute(_UPSERT_NODE_SQL, _node_upsert_params(node))
+
+    def upsert_nodes(self, nodes: List[ProxyNode]) -> int:
+        """批量 upsert —— **单连接单事务** (启动加载路径专用)。
+
+        2026-12-05 可用性 review: upsert_node 每条一次 commit (fsync), 启动
+        加载 1683 个 yaml 节点 = 1683 次提交, 实测 api 启动期 `:9100` 有
+        **~35s 端口未监听窗口** (supervisor 早已报 RUNNING, 监控误判为健康)。
+        executemany 后同一份数据只付一次 fsync; SQL 与参数序列化与单条路径
+        共用 `_UPSERT_NODE_SQL/_node_upsert_params`, 语义逐字一致。
+        """
+        if not nodes:
+            return 0
+        self._invalidate_node_cache()
+        with self._get_conn() as conn:
+            conn.executemany(_UPSERT_NODE_SQL, [_node_upsert_params(n) for n in nodes])
+        return len(nodes)
 
     def update_node_status(self, node_name: str, status: str):
         self._invalidate_node_cache()  # 写路径失效节点快照缓存
@@ -572,7 +606,10 @@ class NodeStore:
                 "AND dead_since <= ? ORDER BY dead_since ASC", (iso_cutoff,)).fetchall()
             return [self._row_to_node(r) for r in rows]
 
-    def freeze_node(self, node_name: str) -> bool:
+    # 2026-12-05: thaw_seconds 给定时同时写入解冻复核时刻 (next_probe_allowed_at),
+    # janitor 到期解冻后由下一次全量轮真正探一次 —— 比例冻结 (见 api/server.py
+    # JANITOR_RATIO_*) 用; 不传则维持原语义 (永久冻结, 等人工 revive)。
+    def freeze_node(self, node_name: str, thaw_seconds: Optional[float] = None) -> bool:
         """冻结: tags 加 frozen + status 保持 dead (探活降频由 prober 按标签识别,
         分配本就排除 DEAD)。幂等。
         2026-11-15 review P2: 快照与写入之间节点可能被 revive/enable 成
@@ -593,15 +630,72 @@ class NodeStore:
                 newly_frozen = "frozen" not in tags
                 if newly_frozen:
                     tags.append("frozen")
-                cur = conn.execute(
-                    "UPDATE nodes SET tags = ?, circuit_state = ? WHERE name = ? AND status = ?",
-                    (json.dumps(tags), HealthStatus.DEAD.value,
-                     node_name, HealthStatus.DEAD.value))
+                thaw_at = None
+                if thaw_seconds is not None:
+                    thaw_at = (datetime.now() + timedelta(seconds=float(thaw_seconds))).isoformat()
+                if thaw_at is not None:
+                    cur = conn.execute(
+                        "UPDATE nodes SET tags = ?, circuit_state = ?, next_probe_allowed_at = ? "
+                        "WHERE name = ? AND status = ?",
+                        (json.dumps(tags), HealthStatus.DEAD.value, thaw_at,
+                         node_name, HealthStatus.DEAD.value))
+                else:
+                    cur = conn.execute(
+                        "UPDATE nodes SET tags = ?, circuit_state = ? WHERE name = ? AND status = ?",
+                        (json.dumps(tags), HealthStatus.DEAD.value,
+                         node_name, HealthStatus.DEAD.value))
                 if cur.rowcount == 0:
                     return False
         if newly_frozen:
             self.record_circuit_event(node_name, "dead", "dead", "janitor_frozen_dead_24h")
         return True
+
+    def unfreeze_node(self, node_name: str) -> bool:
+        '''解冻复核: 去掉 frozen 标签 + 清退避锚点, 让下一次全量轮真正探一次。
+        状态保持 dead —— 失败由断路器重新冷却, 成功则 update_probe_result 正常
+        转健康。幂等 (无 frozen 标签返回 False)。'''
+        self._invalidate_node_cache()
+        with self._get_conn() as conn:
+            with self._immediate_txn(conn):
+                row = conn.execute("SELECT tags FROM nodes WHERE name = ?",
+                                   (node_name,)).fetchone()
+                if not row:
+                    return False
+                tags = json.loads(row["tags"] or "[]")
+                if "frozen" not in tags:
+                    return False
+                conn.execute(
+                    "UPDATE nodes SET tags = ?, next_probe_allowed_at = NULL WHERE name = ?",
+                    (json.dumps([t for t in tags if t != "frozen"]), node_name))
+        self.record_circuit_event(node_name, "dead", "dead", "janitor_thaw_recheck")
+        return True
+
+    def list_frozen_due(self) -> List[str]:
+        '''冻结到期需解冻复核的节点 (freeze_node(thaw_seconds=...) 写入时刻)。'''
+        now_str = datetime.now().isoformat()
+        with self._get_conn() as conn:
+            rows = conn.execute(
+                "SELECT name FROM nodes WHERE tags LIKE ? "
+                "AND next_probe_allowed_at IS NOT NULL AND next_probe_allowed_at <= ?",
+                ('%"frozen"%', now_str)).fetchall()
+        return [r["name"] for r in rows]
+
+    def list_chronic_failed(self, window_days: int = 7, min_probes: int = 200,
+                            max_ok_ratio: float = 0.30) -> List[str]:
+        '''历史成功率判据 (2026-12-05 补 janitor 锚点失效): dead_since 会被单次
+        成功清零, 抖动节点永远到不了 24h 冻结 / 7d 驱逐 (实测 frozen=0、墓碑表
+        未建)。探活事实必须与"连续 dead 时长"解耦, 故按 probe_history 近
+        window_days 的逐节点成功率兜底。'''
+        cutoff = (datetime.now() - timedelta(days=window_days)).isoformat()
+        with self._get_conn() as conn:
+            rows = conn.execute(
+                "SELECT node_name, COUNT(*) AS n, "
+                "SUM(CASE WHEN success = 1 THEN 1 ELSE 0 END) AS ok "
+                "FROM probe_history WHERE probed_at >= ? "
+                "GROUP BY node_name HAVING n >= ?",
+                (cutoff, min_probes)).fetchall()
+        return [r["node_name"] for r in rows
+                if (r["ok"] or 0) * 1.0 / r["n"] < max_ok_ratio]
 
     def get_stats(self) -> PoolStats:
         with self._get_conn() as conn:

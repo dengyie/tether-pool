@@ -46,8 +46,12 @@ def test_tracker_bad_entry_expires():
     t = TargetHealthTracker(bad_streak=2, bad_ttl_seconds=300)
     t.record("n1", "google", False)
     t.record("n1", "google", False)
-    # TTL 过后 (探活循环若崩溃) 排除不得永久化
-    later = __import__("time").time() + 301
+    # §91 hold_until 语义: 退避重检期间 (RECHECK_BASE=900s) 判决保持, 不探测
+    # 也继续排除 —— TTL 过但 hold 未过仍判坏 (防"暂停探活 = 放行坏节点")
+    mid = __import__("time").time() + 400
+    assert t.is_bad("n1", "google", now=mid)
+    # hold 也过后 (探活循环若崩溃) 排除不得永久化
+    later = __import__("time").time() + 901
     assert not t.is_bad("n1", "google", now=later)
     assert t.bad_nodes("google", now=later) == set()
 
