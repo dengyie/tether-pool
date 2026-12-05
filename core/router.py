@@ -34,6 +34,24 @@ from core.locks import BINDING_WRITE_LOCK
 SERVICE_EXCLUSIVE_SERVICES = {"zcode-hub"}
 
 
+class CapacityExhaustedError(RuntimeError):
+    """容量类耗尽 (2026-12-06 异常归一): 「池没货」是预期业务态, 必须与真实
+    bug 区分 —— api/server.py 只对 isinstance 本类的异常回 503 +
+    X-Exhausted-Reason: mutex_exhausted, 其余异常 re-raise 走 500 通道,
+    不再让普通内部错误伪装成容量 503 (旧 catch-all 一律 503 的语义漂移)。
+
+    定义在 core 层 (而非 api) 是为了 core 组件无需反向 import api 即可抛出;
+    继承 RuntimeError 兼容既有
+    ``pytest.raises(RuntimeError, match="exclusive exhausted")`` 契约
+    (tests/test_deep_review_regressions.py)。
+
+    迁移注记: 现役抛出点 core/allocator.py:538 (acquire_single 互斥占满)
+    仍 raise RuntimeError(str), 本次改动白名单未覆盖该文件 —— server 侧
+    保留按短语识别的兼容桥, allocator 切换到 raise CapacityExhaustedError
+    后桥即可删除。
+    """
+
+
 class Router:
     def __init__(self, storage: Storage):
         self.storage = storage
@@ -443,20 +461,9 @@ class Router:
         #    call's binding canonical, so the selected node IS persisted (with reason
         #    `constraint_rebind`). A persistence failure never fails the request — the
         #    caller still gets its egress.
-        ephemeral_lease = LeaseInfo(
-            account_id=account_id,
-            node_name=selected_node.name,
-            proxy_url=selected_node.proxy_url,
-            exit_ip=selected_node.exit_ip,
-            region=selected_node.region,
-            egress_type=selected_node.egress_type,
-            assigned_at=now_str,
-            tier=selected_node.tier,
-            host=selected_node.host,
-            port=selected_node.port,
-            relay_mode=selected_node.relay_mode,
-            relay_hop_node=selected_node.relay_hop_node
-        )
+        # 2026-12-06: 手动构造的 lease dict 收敛到 lease_from_node 工厂 (1aea76f
+        # 引入的唯一出口) —— LeaseInfo 新增拨号类字段时此路径自动携带, 不再掉队。
+        ephemeral_lease = lease_from_node(selected_node, account_id, now_str)
         if account_id.startswith("anon_"):
             return ephemeral_lease
 

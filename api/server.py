@@ -25,7 +25,7 @@ from core.models import (
 )
 from core.storage import Storage
 from core.prober import Prober
-from core.router import Router
+from core.router import Router, CapacityExhaustedError
 from core.ban import node_isp
 from core.metrics import MetricsCollector
 from core.allocator import AllocationEngine
@@ -57,13 +57,40 @@ for _pair in os.environ.get("IP_POOL_SERVICE_TOKENS", "").split(","):
         _svc, _tok = _pair.split("=", 1)
         if _svc.strip() and _tok.strip():
             SERVICE_TOKENS[_svc.strip()] = _tok.strip()
-# 2026-11-19 review P0: 两类令牌都未设时鉴权中间件整体旁路, 破坏性端点
+# admin 路径前缀集合 (2026-12-06 收口): ADMIN_TOKEN 只对这些管理路径生效。
+# 无尾斜杠条目按「精确匹配或子路径」语义 (与旧 6 段 or 条件逐字等价 ——
+# /v1/nodesfoo 不会因 startswith('/v1/nodes') 被误判为管理路径);
+# 尾斜杠条目按 startswith 前缀语义。
+ADMIN_PATH_PREFIXES = ("/v1/nodes", "/v1/config/", "/v1/probe", "/v1/circuit/")
+
+
+def _is_admin_path(path: str) -> bool:
+    """bearer_auth_middleware 的管理路径判定 (原 6 段 or 条件的单一来源)。"""
+    for entry in ADMIN_PATH_PREFIXES:
+        if entry.endswith("/"):
+            if path.startswith(entry):
+                return True
+        elif path == entry or path.startswith(entry + "/"):
+            return True
+    return False
+
+
+# 2026-11-19 review P0: 令牌全未设时鉴权中间件整体旁路, 破坏性端点
 # (DELETE 节点 / bulk-disable / config reload / release) 全靠网络层隔离。
 # 不能在这里 fail-closed (会把未配令牌的消费方全部打断), 但必须告警可见。
-if not API_TOKEN and not SERVICE_TOKENS:
-    print("[auth] ⚠️ IP_POOL_API_TOKEN / IP_POOL_SERVICE_TOKENS 均未设置: "
+# 2026-12-06: ADMIN_TOKEN 纳入 guard —— 旧条件漏了它, 「仅 ADMIN_TOKEN」
+# 是死配置 (中间件整体旁路, 管理令牌形同虚设)。启动文案区分三种情形:
+# 全未设 / 仅 ADMIN_TOKEN / 业务令牌至少其一 (正常, 不告警)。
+if not API_TOKEN and not SERVICE_TOKENS and not ADMIN_TOKEN:
+    print("[auth] ⚠️ IP_POOL_API_TOKEN / IP_POOL_SERVICE_TOKENS / IP_POOL_ADMIN_TOKEN 均未设置: "
           "全部端点 (含 DELETE/bulk-disable/config reload 等破坏性写) 仅靠 mesh 网络隔离保护; "
           "生产部署请至少配置其一")
+elif not API_TOKEN and not SERVICE_TOKENS:
+    print("[auth] ⚠️ 仅设置 IP_POOL_ADMIN_TOKEN: 只有管理路径 "
+          f"({', '.join(ADMIN_PATH_PREFIXES)}) 有鉴权; 全局/业务 token 缺失 —— "
+          "其余业务端点读路径维持 mesh 内网 fail-open、写路径 fail-closed (401), "
+          "/metrics 等公开读不受影响; 需要业务消费方鉴权请补配 "
+          "IP_POOL_SERVICE_TOKENS 或 IP_POOL_API_TOKEN")
 AUTH_COOKIE_NAME = "ip_pool_token"
 
 PROBE_INTERVAL_SECONDS = int(os.environ.get("IP_POOL_PROBE_INTERVAL", "300"))
@@ -288,10 +315,13 @@ async def _scheduled_probe_sweep():
             # 静默降级护栏 (2026-12-05 review): 池过半不健时健康率本身就不可信,
             # 打印占比便于事后比对数轮趋势 —— target 探活那次全灭若发生在这里,
             # 会在 n 轮日志里以低于 50% 的占比连续出现, 不再无痕。
+            # 2026-12-06 修正: 旧条件 `healthy and ...` 在 0 健康时反而不告警 ——
+            # 巡检全灭是最严重的静默降级。改为「有结果且健康率 <50%」即告警
+            # (含 0/N); results 为空仍不告警, 不把空池误报成降级。
             ratio = (healthy / len(results)) * 100 if results else 0.0
             print(f"[+] Scheduled probe finished: {healthy}/{len(results)} nodes healthy "
                   f"({ratio:.1f}%) in {elapsed:.0f}s.")
-            if healthy and healthy / len(results) < 0.5:
+            if results and healthy / len(results) < 0.5:
                 print(f"[!] WARNING: probe healthy ratio {ratio:.1f}% < 50% — "
                       f"suspect systematic node/exit failure, check probe logs.")
             # prune 是 7 天历史的大 DELETE (百万行级), 事务持有写锁可达秒级;
@@ -409,6 +439,42 @@ def _remove_from_config(name: str) -> bool:
             _wfd.close()
 
 
+def _evict_node_core(name: str, reason: str) -> dict:
+    """驱逐 6 步共享核心 (2026-12-06 收敛): janitor 7d 层与
+    POST /v1/nodes/{name}/evict 原各自维护一份逐字重复的驱逐序列, 漂移时
+    两条路径行为分叉。单一来源步骤:
+      1. record_tombstone        (防 reload/重启复活)
+      2. update_node -> DEAD     (并发 acquire 立刻不可选)
+      3. router.rehome_leases_for_node (解绑全部账号)
+      4. delete_node(prune_bindings=True) (DB 删除)
+      5. _remove_from_config     (yaml 同步删除, 带备份)
+      6. prober.forget_node_lock (本进程驱逐锁条目清理)
+    锁域: 1-4 全程持 BINDING_WRITE_LOCK (RLock 可重入 —— endpoint 在外层
+    已持锁时安全; janitor 的 record_tombstone 由此从锁外并入锁内, 消除
+    「墓碑落库前 reload 读到旧快照」的复活窗口, 与 load_initial_nodes 注释
+    声明的口径一致); 5 的 _remove_from_config 最长等 bridge-writer flock
+    120s, 6 是 prober 进程内清理 —— 两步留在锁外 (janitor 既有口径), 避免
+    长 flock 等待把全池绑定写操作串行化卡死。
+    返回 {deleted, yaml_removed, rehome_result}; 响应体组装留给调用方
+    (janitor 只看 yaml_removed, endpoint 组装完整响应)。"""
+    with BINDING_WRITE_LOCK:
+        storage.record_tombstone(name, reason)
+        storage.update_node(name, {"status": HealthStatus.DEAD.value,
+                                   "circuit_state": HealthStatus.DEAD.value})
+        rehome_result = router.rehome_leases_for_node(name)
+        deleted = storage.delete_node(name, prune_bindings=True)
+    yaml_removed = _remove_from_config(name)
+    try:
+        prober.forget_node_lock(name)
+    except Exception:
+        pass
+    return {
+        "deleted": bool(deleted),
+        "yaml_removed": bool(yaml_removed),
+        "rehome_result": rehome_result,
+    }
+
+
 def _node_lifecycle_janitor_sweep():
     """One janitor tick (sync; DB/文件操作为主, 不需要 async)。
 
@@ -428,28 +494,16 @@ def _node_lifecycle_janitor_sweep():
     for node in storage.list_dead_since_before(evict_cutoff):
         reason = f"janitor_evicted_dead_{JANITOR_EVICT_DAYS}d"
         try:
-            storage.record_tombstone(node.name, reason)
-            with BINDING_WRITE_LOCK:
-                storage.update_node(node.name, {"status": HealthStatus.DEAD.value,
-                                                "circuit_state": HealthStatus.DEAD.value})
-                router.rehome_leases_for_node(node.name)
-                storage.delete_node(node.name, prune_bindings=True)
-            # 2026-12-02 review F1: 返回 False = yaml 删除被跳过 (bridge-writer
+            core = _evict_node_core(node.name, reason)
+            # 2026-12-02 review F1: yaml_removed=False = yaml 删除被跳过 (bridge-writer
             # 锁忙 >120s / 配置块缺失)。DB 已删但 yaml 残留时不得记入 evicted
             # (汇总行宣称 "DB + tombstone + yaml" 会失真), 单独留痕 —— yaml 残留
             # 块在下次 import/刷新持锁时会原样跳过 (name 不在 DB), 无行为危害。
-            if _remove_from_config(node.name):
+            if core["yaml_removed"]:
                 evicted.append(node.name)
             else:
                 print(f"[!] Janitor evict {node.name}: DB/tombstone done but "
                       f"yaml removal skipped (lock busy or block missing)")
-            # 2026-11-28 review P2: 驱逐路径清本进程 prober 锁条目 (无界 dict,
-            # 驱逐后残留即缓慢泄漏)。gateway 进程的 _midstream_eof 由 gateway
-            # 侧反馈路径自清理 (跨进程不可直调)。
-            try:
-                prober.forget_node_lock(node.name)
-            except Exception:
-                pass
         except Exception as e:
             print(f"[-] Janitor evict {node.name} failed: {e}")
     # ---- 解冻复核层 (2026-12-05): 比例冻结到期先解冻, 让下一轮真正探一次 ----
@@ -620,18 +674,13 @@ async def _request_service(request: Request) -> Optional[str]:
 
 @app.middleware("http")
 async def bearer_auth_middleware(request: Request, call_next):
-    if API_TOKEN or SERVICE_TOKENS:
+    # 2026-12-06: guard 纳入 ADMIN_TOKEN —— 旧条件 `API_TOKEN or SERVICE_TOKENS`
+    # 漏掉「仅 ADMIN_TOKEN」部署, 中间件整体旁路使管理令牌沦为死配置。
+    if API_TOKEN or SERVICE_TOKENS or ADMIN_TOKEN:
         if request.url.path != "/health":
             token = _provided_token(request)
             svc = await _request_service(request) if SERVICE_TOKENS else None
-            service_token_admin_path = (
-                request.url.path == "/v1/nodes"
-                or request.url.path.startswith("/v1/nodes/")
-                or request.url.path.startswith("/v1/config/")
-                or request.url.path == "/v1/probe"
-                or request.url.path.startswith("/v1/probe/")
-                or request.url.path.startswith("/v1/circuit/")
-            )
+            service_token_admin_path = _is_admin_path(request.url.path)
 
             def _tok_eq(a: Optional[str], b: Optional[str]) -> bool:
                 # 时序安全 + bytes 比较 —— 共享实现 core/auth_utils.secret_eq
@@ -915,11 +964,20 @@ def revive_node(name: str):
     tombstone】—— 反过来时, 若 yaml 里已无该条目 (驱逐路径本就删了它), 404
     已经把 tombstone 清掉了, 之后配置仓库同步回来该节点就绕过护栏无声复活。
     验证失败时 tombstone 原样保留。"""
-    # 1) 先取 yaml 条目 (只读, 不动任何状态)
+    # 1) 先取 yaml 条目 (只读, 不动任何状态)。2026-12-06: 坏 yaml 是调用方
+    # (管理员) 可修复的输入错误, 返回 400 而不是 500 抛栈; 全文落日志,
+    # 响应体给稳定摘要 (F6 口径: 不回显可能含配置内容的解析错误串)。
     import yaml as _yaml
     yaml_item = None
-    with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-        cfg = _yaml.safe_load(f) or {}
+    try:
+        with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+            cfg = _yaml.safe_load(f) or {}
+    except _yaml.YAMLError as exc:
+        print(f"[-] revive '{name}': config file is not valid YAML: "
+              f"{type(exc).__name__}: {exc}")
+        raise HTTPException(
+            status_code=400,
+            detail="config file is not valid YAML; fix nodes.yaml first") from exc
     for item in (cfg.get("nodes") or []):
         if item.get("name") == name:
             yaml_item = item
@@ -928,22 +986,28 @@ def revive_node(name: str):
         raise HTTPException(
             status_code=404,
             detail=f"Cannot revive '{name}': not in config file (tombstone kept)")
-    # 2) 验证通过才清 tombstone (无 tombstone 也放行, 幂等)
-    storage.revive_tombstoned(name)
-    if not storage.get_node(name) and yaml_item:
-        storage.upsert_node(ProxyNode(**{k: v for k, v in yaml_item.items()
-                                         if k in ProxyNode.model_fields}))
-    node = storage.get_node(name)
-    if not node:
-        raise HTTPException(status_code=404, detail=f"'{name}' not found after revive attempt")
-    storage.update_node(name, {"status": HealthStatus.UNPROBED.value,
-                               "circuit_state": HealthStatus.UNPROBED.value,
-                               "consecutive_failures": 0,
-                               "next_probe_allowed_at": None,
-                               "dead_since": None,
-                               "tags": [t for t in (node.tags or []) if t != "frozen"]})
-    storage.record_circuit_event(name, HealthStatus.DEAD.value,
-                                 HealthStatus.UNPROBED.value, "admin_revived_from_tombstone")
+    # 2) 验证通过才清 tombstone (无 tombstone 也放行, 幂等)。
+    # 2026-12-06: 清墓碑 + 重建条目的整段写操作纳入 BINDING_WRITE_LOCK ——
+    # janitor 驱逐 (持此锁) 的「读 → delete」窗口若与 revive 的
+    # upsert 交错, 被驱逐节点会被复活; 同锁后两者要么先要么后, 不再交错
+    # (与 load_initial_nodes 的 tombstone 护栏同锁口径)。RLock 可重入,
+    # 本 handler 无外层持锁, 直接获取。
+    with BINDING_WRITE_LOCK:
+        storage.revive_tombstoned(name)
+        if not storage.get_node(name) and yaml_item:
+            storage.upsert_node(ProxyNode(**{k: v for k, v in yaml_item.items()
+                                             if k in ProxyNode.model_fields}))
+        node = storage.get_node(name)
+        if not node:
+            raise HTTPException(status_code=404, detail=f"'{name}' not found after revive attempt")
+        storage.update_node(name, {"status": HealthStatus.UNPROBED.value,
+                                   "circuit_state": HealthStatus.UNPROBED.value,
+                                   "consecutive_failures": 0,
+                                   "next_probe_allowed_at": None,
+                                   "dead_since": None,
+                                   "tags": [t for t in (node.tags or []) if t != "frozen"]})
+        storage.record_circuit_event(name, HealthStatus.DEAD.value,
+                                     HealthStatus.UNPROBED.value, "admin_revived_from_tombstone")
     return storage.get_node(name)
 
 
@@ -990,7 +1054,11 @@ def evict_node(name: str, reason: str = Query("manual_evict"),
     与 DELETE 的区别: DELETE 只删 DB, 而订阅刷新每天 04:30 重建 nodes.yaml,
     下一次 reload/重启会把节点从 yaml 原样加载回来 —— 驱逐先写 tombstone,
     load_initial_nodes 永久跳过该 name (含 reload 与重启两条路径)。
-    带绑定的节点默认拒绝 (409), 需显式 force=true。'''
+    带绑定的节点默认拒绝 (409), 需显式 force=true。
+
+    2026-12-06: 6 步驱逐序列收敛到 _evict_node_core (与 janitor 7d 层同源);
+    本端点保留 404/409 预检与完整响应体组装。外层锁保证「绑定预检 → 驱逐」
+    无 TOCTOU, helper 内 RLock 可重入。'''
     with BINDING_WRITE_LOCK:
         existing = storage.get_node(name)
         if not existing:
@@ -999,22 +1067,13 @@ def evict_node(name: str, reason: str = Query("manual_evict"),
             raise HTTPException(
                 status_code=409,
                 detail=f"Node '{name}' has bound accounts; pass force=true to evict")
-        storage.record_tombstone(name, reason)
-        storage.update_node(name, {"status": HealthStatus.DEAD.value,
-                                   "circuit_state": HealthStatus.DEAD.value})
-        rehome_result = router.rehome_leases_for_node(name)
-        deleted = storage.delete_node(name, prune_bindings=True)
-        yaml_removed = _remove_from_config(name)
-        try:
-            prober.forget_node_lock(name)
-        except Exception:
-            pass
-        return {
-            "evicted": bool(deleted),
-            "node_name": name,
-            "yaml_removed": bool(yaml_removed),
-            "rehome_result": rehome_result,
-        }
+        core = _evict_node_core(name, reason)
+    return {
+        "evicted": core["deleted"],
+        "node_name": name,
+        "yaml_removed": core["yaml_removed"],
+        "rehome_result": core["rehome_result"],
+    }
 
 
 @app.post("/v1/config/reload")
@@ -1751,19 +1810,42 @@ def acquire_account_allocation(
         return result
     except ValueError as ve:
         raise HTTPException(status_code=400, detail=str(ve))
+    except CapacityExhaustedError as ce:
+        # 专用容量异常 (2026-12-06 异常归一): isinstance 判定, 不再字符串匹配。
+        # 503 语义 = 容量耗尽; hub 侧读 X-Exhausted-Reason 排障 (既有契约)。
+        print(f"[-] allocation acquire capacity exhausted: {ce}")
+        raise HTTPException(
+            status_code=503,
+            detail=("one-account-one-node mutex exhausted: all eligible nodes "
+                    "are held by other accounts of this service"),
+            headers={"X-Exhausted-Reason": "mutex_exhausted"},
+        ) from ce
+    except RuntimeError as re_:
+        # 兼容桥: 现役抛出点 core/allocator.py:538 (本次改动白名单外) 仍以
+        # RuntimeError(str) 承载两类容量语义, 按短语识别转 503; allocator
+        # 切换 raise CapacityExhaustedError 后本桥整体删除。除这两条短语外
+        # 的 RuntimeError 是普通 bug —— re-raise 走 500 通道, 不再让内部
+        # 错误伪装成容量 503 (响应体绝不回显异常串, F6 口径)。
+        msg = str(re_)
+        if "exclusive exhausted" in msg:
+            raise HTTPException(
+                status_code=503,
+                detail=("one-account-one-node mutex exhausted: all eligible nodes "
+                        "are held by other accounts of this service"),
+                headers={"X-Exhausted-Reason": "mutex_exhausted"},
+            ) from re_
+        if "No eligible nodes available" in msg:
+            raise HTTPException(
+                status_code=503,
+                detail="no available node for this constraint set (see api logs for cause)"
+            ) from re_
+        print(f"[-] allocation acquire failed: {type(re_).__name__}: {re_}")
+        raise
     except Exception as e:
-        # F6 (二轮 review): RuntimeError(str) 可能携带内部细节, 响应体给稳定摘要
+        # F6 (二轮 review): 异常串可能含内部路径/SQL, 只落日志; 500 走
+        # FastAPI 通道 (server 内部错误不该吞, 也不该伪装成容量 503)。
         print(f"[-] allocation acquire failed: {type(e).__name__}: {e}")
-        detail = "no available node for this constraint set (see api logs for cause)"
-        if "exclusive exhausted" in str(e):
-            detail = ("one-account-one-node mutex exhausted: all eligible nodes "
-                      "are held by other accounts of this service")
-        # 结构化错误码 (2026-11-21 iter3): detail 字符串匹配是隐式契约——hub 侧
-        # 优先读 headers 的 X-Exhausted-Reason, 文案匹配保留为旧客户端兜底。
-        headers = None
-        if "exclusive exhausted" in str(e):
-            headers = {"X-Exhausted-Reason": "mutex_exhausted"}
-        raise HTTPException(status_code=503, detail=detail, headers=headers)
+        raise
 
 
 @app.get("/v1/allocation/status", response_model=AllocationOverviewResponse)
@@ -1833,6 +1915,11 @@ def list_service_allocations(
     """
     List all active account allocations for a given service.
     """
+    # 2026-12-06: query service 未 strip 会放过 " " 这类全空白值 (静默查空 /
+    # 污染 namespace), strip 后判空直接 422
+    service = service.strip()
+    if not service:
+        raise HTTPException(status_code=422, detail="service must be a non-empty string")
     allocs = storage.list_allocations_by_service(service)
     return allocs[:limit] if limit else allocs
 

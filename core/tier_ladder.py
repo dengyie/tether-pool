@@ -1,18 +1,24 @@
-"""core/tier_ladder.py — tier 策略解码与三级降阶梯共享语义 (2026-11-28 review P2)。
+"""core/tier_ladder.py — tier 策略解码共享语义 (2026-11-28 review P2)。
 
-Router (_get_candidates_for_tier_policy) 与 Allocator (_find_eligible_nodes) 各自
-维护一份 tiers_order/allow_cross_tier 解码与 healthy→degraded→availability 兜底
-阶梯, 靠注释「对齐 Router 语义」人工同步 —— 2026-11-19 已出过一次两侧漂移
-(router :626-629 记录的事故)。本模块把**会漂移的判定性部分**收敛为单一来源:
+Router (_get_candidates_for_tier_policy) 与 Allocator (_get_eligible_nodes) 各自
+维护一份 tiers_order/allow_cross_tier 解码, 靠注释「对齐 Router 语义」人工同步
+—— 2026-11-19 已出过一次两侧漂移 (router :626-629 记录的事故)。本模块把**会
+漂移的判定性部分**收敛为单一来源。以当前实现为准 (2026-12-06 docstring 对齐):
 
-* ``decode_policy``   : TierPolicy → (tiers_order, allow_cross_tier)
-* ``tier_rungs``      : 一轮 (tier, status) 搜索档位序列
-* ``residential_ok``  : residential 计费家宽 opt-in 语义 (显式点名 egress 才放行)
-* ``alive_filter``    : 兜底档 DEAD/DISABLED 硬排除
+* ``decode_policy``   : TierPolicy → (tiers_order, allow_cross_tier), 两引擎
+  (router.py / allocator.py) 均已引用 —— 本模块现役唯一的收敛点。
 
-两引擎各自的调用形态不同 (Router 按 rung 内 region/egress 逐级短路返回候选列表;
-Allocator 收集全量候选再 CRC32 选点), 因此**返回结构的组织**留在各自文件 ——
-凡属「语义」的判定一律引用这里, 防再次漂移。
+附带导出 (定义在此供后续接线, 引擎调用点尚未改造, 判定仍各自内联):
+* ``residential_ok``          : residential 计费家宽 opt-in 语义
+  (router find_pool / allocator _no_residential 内联同款判定)
+* ``alive_filter_statuses``   : 兜底档必须硬排除的状态 (DEAD/DISABLED),
+  尊重断路器与 admin 禁用 (两引擎兜底 rung 内联同款元组)
+
+注: healthy→degraded→availability 三级降级阶梯的**结构** (rung 组织、region/
+egress 逐级放宽) 从未抽到这里 —— 两引擎调用形态不同 (Router 按 rung 内
+region/egress 逐级短路返回候选列表; Allocator 收集全量候选再 region 交错),
+早期草案的 ``tier_rungs`` 档位序列已弃置。凡属「语义」的判定新增时一律
+落在本模块再由两侧引用, 防再次漂移。
 """
 from typing import List, Optional, Tuple
 
