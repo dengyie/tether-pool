@@ -208,6 +208,9 @@ def probe_via_listeners(proxies):
 
 def main():
     import yaml
+    from atomic_yaml import acquire_bridge_writer_lock, release_bridge_writer_lock
+    from refresh_common import (  # 2026-12-06 SKIP 兜底
+        SKIP_STATE_DIR, clear_skip_state, note_skip_and_maybe_escalate)
     lock_fd = open(LOCK, "w")
     try:
         fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -215,12 +218,12 @@ def main():
         print("[TELEAPISUB_REFRESH_SKIP] another refresh is running", file=sys.stderr)
         return 0
     # 跨脚本写锁 (2026-11-23): sub/skyward/teleapi 都 read-modify-write 同一份
-    # huawei-bridge.yaml, 独立 flock 防不了互相丢更新。读 CFG 前获取, finally 释放。
-    from atomic_yaml import acquire_bridge_writer_lock, release_bridge_writer_lock
-    bridge_wlock = acquire_bridge_writer_lock()
-    if bridge_wlock is None:
-        print("[TELEAPISUB_REFRESH_SKIP] bridge writer lock busy >600s", file=sys.stderr)
-        return 0
+    # huawei-bridge.yaml, 独立 flock 防不了互相丢更新。
+    # 2026-12-05 临界区收缩 (对齐 sub_pool_refresh 模板): 抓取 + 探活 (40s+, 727
+    # listener 一次全起) 移到锁外, 读 CFG 改本命名空间前才取 bridge-writer 写锁
+    # —— 原实现抓取前取锁, 同窗口其它池刷新 busy>600s 被饿死 (生产 pigeonw/
+    # skyward 多轮 SKIP 实证)。
+    bridge_wlock = None
     try:
         force_drop = False
         try:
@@ -277,9 +280,26 @@ def main():
             print("[TELEAPISUB_REFRESH_FAIL] alive too few (%d/%d), keep current state" % (
                 len(alive), len(fetched)), file=sys.stderr)
             return 1
+        # ---- 写锁 (落盘前一刻, 对齐 sub_pool_refresh 模板) ----
+        # 默认带 600s 超时阻塞; busy-SKIP 时记连续 SKIP, 连续 3 轮升级为 900s
+        # 阻塞兜底 (SKIP_ESCALATE), 拿到锁继续正常刷新, 超时照旧 SKIP 退出。
+        bridge_wlock = acquire_bridge_writer_lock()
+        if bridge_wlock is None:
+            print("[TELEAPISUB_REFRESH_SKIP] bridge writer lock busy at write phase",
+                  file=sys.stderr)
+            # 2026-12-06 SKIP 兜底: busy 也是失败 (exit 1), 连续 3 轮 → 阻塞等锁
+            if not note_skip_and_maybe_escalate("teleapisub", SKIP_STATE_DIR):
+                return 1
+            bridge_wlock = acquire_bridge_writer_lock(timeout_s=900)
+            if bridge_wlock is None:
+                print("[TELEAPISUB_REFRESH_SKIP] bridge writer lock busy >900s after escalate",
+                      file=sys.stderr)
+                return 1
         backup_with_rotation()
 
         # ---- 替换桥核 (teleapisub 前缀条目) ----
+        # 锁内读 CFG: 探活期间其它池可能已写入 huawei-bridge.yaml/nodes.yaml,
+        # 用最新快照改本命名空间, 避免整份覆盖别人的部署 (丢更新)。
         main_cfg = yaml.safe_load(CFG.read_text())
         is_teleapisub = lambda name: str(name or "").startswith(PROXY_PREFIX)
         main_cfg["proxies"] = [p for p in main_cfg["proxies"] if not is_teleapisub(p["name"])]
@@ -361,6 +381,8 @@ def main():
 
         print("deployed: %d teleapisub nodes, bridge listeners=%d, nodes=%d, verified listening=%d" % (
             len(alive), len(main_cfg["listeners"]), len(nl), listening))
+        # 2026-12-06 SKIP 兜底: 成功落盘 → 连续 SKIP 计数清零 (成功即新一轮)
+        clear_skip_state("teleapisub", SKIP_STATE_DIR)
         return 0
     except Exception as e:
         import traceback
@@ -369,7 +391,8 @@ def main():
         return 1
     finally:
         fcntl.flock(lock_fd, fcntl.LOCK_UN)
-        release_bridge_writer_lock(bridge_wlock)
+        if bridge_wlock is not None:
+            release_bridge_writer_lock(bridge_wlock)
 
 
 if __name__ == "__main__":

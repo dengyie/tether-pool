@@ -11,10 +11,14 @@ main (147-380 行差异, 各脚本核心业务)、probe_via_listeners (薄封装
 共享 bridge_probe.py 实现)。审计报告的 "~800 行重复" 高估, 按实证收敛。
 """
 
+import fcntl
 import glob
+import json
 import os
 import sys
+import tempfile
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterable
 
@@ -48,12 +52,14 @@ def backup_with_rotation(backup_dir: Path, sources: Iterable[Path],
     tag = f"{suffix}" if suffix else ""
     prefix = "*-" + tag if tag else ""
     # 用显式 fnmatch: sub(无后缀) 只收纯时间戳, 带后缀脚本只收自己那份
+    # 2026-12-06: 补 -genfix —— gen_region_fix.py 的备份 (nodes.yaml.genfix-* /
+    # ip_pool.genfix-*) 是手工排障现场, 不在 cron 轮转清理范围。
     import fnmatch
     olds = sorted(
         str(p) for p in backup_dir.iterdir()
         if p.is_file() and (
             fnmatch.fnmatch(p.name, f"*{tag}") if tag
-            else not any(p.name.endswith("-" + s) for s in ("skyward", "teleapisub", "pigeonw", "sub"))
+            else (".genfix-" not in p.name and not any(p.name.endswith("-" + s) for s in ("skyward", "teleapisub", "pigeonw", "sub", "genfix")))
         )
     )
     for old in olds[:-keep * 2]:
@@ -102,3 +108,89 @@ def count_listeners(ports) -> int:
                 except (IndexError, ValueError):
                     continue
     return sum(1 for p in ports if p in listening)
+
+
+# ---------------------------------------------------------------- SKIP 兜底 (2026-12-06)
+# 刷新链 busy-SKIP 升级机制: 连续 SKIP < 3 轮照常退出 (exit 1, busy 也是失败);
+# 连续 >= 3 轮打 [SKIP_ESCALATE] 升级为阻塞等锁兜底刷新 —— 否则若写锁长期被占,
+# 该链永远不会刷新 (生产 pigeonw 多轮 busy>600s SKIP 实证)。
+# 状态目录模块级常量, 测试直接传 tmp_path (或 monkeypatch) 指向临时目录。
+SKIP_STATE_DIR = os.environ.get(
+    "IP_POOL_REFRESH_SKIP_STATE_DIR",
+    "/opt/ip-pool/data/refresh_skip_state",
+)
+SKIP_ESCALATE_AFTER = 3
+
+
+@contextmanager
+def _skip_state_lock(lock_path: str):
+    """状态文件旁路 flock (与 refresh_death_state._state_lock 同惯例):
+    load-modify-save 串行化, 防并发丢计数。"""
+    os.makedirs(os.path.dirname(lock_path) or ".", exist_ok=True)
+    with open(lock_path, "a", encoding="utf-8") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
+def _skip_state_load(path: Path) -> dict:
+    """坏 JSON / 非字典 → 当 {} (连续计数从 0 重新开始), 不抛栈。"""
+    try:
+        d = json.loads(path.read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _skip_state_save(path: Path, state: dict) -> None:
+    """同目录唯一 tmp + os.replace 原子替换 (与 refresh_death_state._save 同惯例)。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(json.dumps(state, ensure_ascii=False, indent=1))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, str(path))
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def note_skip_and_maybe_escalate(chain_name: str, state_dir, wait_timeout: int = 900) -> bool:
+    """busy-SKIP 时调用: 状态文件 <state_dir>/<chain>.json 记连续 SKIP 次数 + 时间戳。
+
+    返回 False: 连续 SKIP 次数 < SKIP_ESCALATE_AFTER, 调用方照常 SKIP 退出
+    (exit 1 —— 统一语义, busy 也是失败);
+    返回 True: 连续次数已达阈值, 打 [SKIP_ESCALATE] 标记日志, 调用方改为阻塞
+    等待 bridge-writer 写锁 (总上限 wait_timeout 秒), 拿到锁后继续正常刷新
+    流程; 超时未拿到则 SKIP 退出。"""
+    path = Path(state_dir) / f"{chain_name}.json"
+    with _skip_state_lock(str(path) + ".lock"):
+        state = _skip_state_load(path)
+        n = int(state.get("consecutive_skips", 0)) + 1
+        state["consecutive_skips"] = n
+        state["last_skip_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+        _skip_state_save(path, state)
+    if n < SKIP_ESCALATE_AFTER:
+        print(f"[SKIP_STATE] {chain_name}: consecutive skips {n}/{SKIP_ESCALATE_AFTER}",
+              file=sys.stderr)
+        return False
+    print(f"[SKIP_ESCALATE] {chain_name}: {n} consecutive skips -> escalate to "
+          f"blocking lock wait (up to {wait_timeout}s)", file=sys.stderr)
+    return True
+
+
+def clear_skip_state(chain_name: str, state_dir) -> None:
+    """刷新成功落盘后调用: 连续 SKIP 计数清零 (成功即新一轮计数)。"""
+    path = Path(state_dir) / f"{chain_name}.json"
+    with _skip_state_lock(str(path) + ".lock"):
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass

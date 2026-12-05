@@ -106,8 +106,24 @@ def slot_key(idx):
             "port": BASE_PORT + idx - 1, "node": f"clash-{3300 + idx}-skyward-{idx:02d}"}
 
 
+def _latest_backup_or_fail(pattern):
+    """回滚备份 glob (2026-12-06 P1): 空 glob 旧版 `sorted(...)[-1]` 直接 IndexError
+    抛栈 (备份目录被清/首轮即失败时必现)。空时打 [SKYWARD_REFRESH_ROLLBACK_FAIL]
+    日志返回 None, 调用方不抛栈直接 exit 1。"""
+    baks = sorted(glob.glob(pattern))
+    if not baks:
+        print("[SKYWARD_REFRESH_ROLLBACK_FAIL] no backup matches %s — cannot roll back, "
+              "config may be left in failed state, MANUAL INTERVENTION REQUIRED" % pattern,
+              file=sys.stderr)
+        return None
+    return baks[-1]
+
+
 def main():
     import yaml
+    from atomic_yaml import acquire_bridge_writer_lock, release_bridge_writer_lock
+    from refresh_common import (  # 2026-12-06 SKIP 兜底
+        SKIP_STATE_DIR, clear_skip_state, note_skip_and_maybe_escalate)
     lock_fd = open(LOCK, "w")
     try:
         fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -115,12 +131,11 @@ def main():
         print("[SKYWARD_REFRESH_SKIP] another refresh is running", file=sys.stderr)
         return 0
     # 跨脚本写锁 (2026-11-23): sub/skyward/teleapi 都 read-modify-write 同一份
-    # huawei-bridge.yaml, 独立 flock 防不了互相丢更新。读 CFG 前获取, finally 释放。
-    from atomic_yaml import acquire_bridge_writer_lock, release_bridge_writer_lock
-    bridge_wlock = acquire_bridge_writer_lock()
-    if bridge_wlock is None:
-        print("[SKYWARD_REFRESH_SKIP] bridge writer lock busy >600s", file=sys.stderr)
-        return 0
+    # huawei-bridge.yaml, 独立 flock 防不了互相丢更新。
+    # 2026-12-05 临界区收缩 (对齐 sub_pool_refresh 模板): 抓取 + 探活 (20s+) 移到
+    # 锁外, 读 CFG 改本命名空间前才取 bridge-writer 写锁 —— 原实现抓取前取锁,
+    # 同窗口其它池刷新 busy>600s 被饿死 (生产 pigeonw/skyward 多轮 SKIP 实证)。
+    bridge_wlock = None
     try:
         force_drop = False
         try:
@@ -169,7 +184,25 @@ def main():
         exit_ip_by_entry = {(p["server"], int(p.get("port", 0)), p.get("username"), p.get("password")): (ip, cc)
                             for (_, p, ip, cc) in alive}
 
+        # ---- 写锁 (落盘前一刻, 对齐 sub_pool_refresh 模板) ----
+        # 默认带 600s 超时阻塞; busy-SKIP 时记连续 SKIP, 连续 3 轮升级为 900s
+        # 阻塞兜底 (SKIP_ESCALATE), 拿到锁继续正常刷新, 超时照旧 SKIP 退出。
+        bridge_wlock = acquire_bridge_writer_lock()
+        if bridge_wlock is None:
+            print("[SKYWARD_REFRESH_SKIP] bridge writer lock busy at write phase",
+                  file=sys.stderr)
+            # 2026-12-06 SKIP 兜底: busy 也是失败 (exit 1), 连续 3 轮 → 阻塞等锁
+            if not note_skip_and_maybe_escalate("skyward", SKIP_STATE_DIR):
+                return 1
+            bridge_wlock = acquire_bridge_writer_lock(timeout_s=900)
+            if bridge_wlock is None:
+                print("[SKYWARD_REFRESH_SKIP] bridge writer lock busy >900s after escalate",
+                      file=sys.stderr)
+                return 1
+
         # ---- 读取现状 (huawei-bridge 主核; skyward 条目按前缀隔离) ----
+        # 锁内重读 CFG: 探活期间其它池可能已写入 huawei-bridge.yaml/nodes.yaml,
+        # 用最新快照改本命名空间, 避免整份覆盖别人的部署 (丢更新)。
         main_cfg = yaml.safe_load(CFG.read_text())
         old_proxies = {p["name"]: p for p in main_cfg["proxies"] if p["name"].startswith(PROXY_PREFIX)}
         old_listeners = {l["name"]: l for l in main_cfg["listeners"] if l["name"].startswith(LISTENER_PREFIX)}
@@ -293,13 +326,17 @@ def main():
         except subprocess.TimeoutExpired:
             # 校验挂死: 新 CFG 已落盘但未验证, 必须回滚旧配置
             print("[SKYWARD_REFRESH_FAIL] mihomo -t timed out (180s) -> rolling back", file=sys.stderr)
-            latest = sorted(glob.glob(str(BACKUP_DIR / "huawei-bridge.yaml.*-skyward")))[-1]
+            latest = _latest_backup_or_fail(str(BACKUP_DIR / "huawei-bridge.yaml.*-skyward"))
+            if latest is None:
+                return 1
             subprocess.run(["cp", latest, str(CFG)], timeout=30)
             raise
         if "successful" not in t.stdout + t.stderr:
             print("[SKYWARD_REFRESH_FAIL] mihomo -t failed: rc=%s out=%r err=%r" % (
                 t.returncode, t.stdout[-300:], t.stderr[-300:]), file=sys.stderr)
-            latest = sorted(glob.glob(str(BACKUP_DIR / "huawei-bridge.yaml.*-skyward")))[-1]
+            latest = _latest_backup_or_fail(str(BACKUP_DIR / "huawei-bridge.yaml.*-skyward"))
+            if latest is None:
+                return 1
             subprocess.run(["cp", latest, str(CFG)], timeout=30)
             return 1
         atomic_write_text(NODES, yaml.safe_dump(nodes_d, allow_unicode=True, sort_keys=False))
@@ -312,8 +349,11 @@ def main():
         if listening < len(assign) - 2:
             print("[SKYWARD_REFRESH_FAIL] listeners missing: %d/%d up -> rolling back" % (
                 listening, len(assign)), file=sys.stderr)
-            for latest, dst in ((sorted(glob.glob(str(BACKUP_DIR / "huawei-bridge.yaml.*-skyward")))[-1], CFG),
-                                (sorted(glob.glob(str(BACKUP_DIR / "nodes.yaml.*-skyward")))[-1], NODES)):
+            cfg_bak = _latest_backup_or_fail(str(BACKUP_DIR / "huawei-bridge.yaml.*-skyward"))
+            nodes_bak = _latest_backup_or_fail(str(BACKUP_DIR / "nodes.yaml.*-skyward"))
+            if cfg_bak is None or nodes_bak is None:
+                return 1
+            for latest, dst in ((cfg_bak, CFG), (nodes_bak, NODES)):
                 subprocess.run(["cp", latest, str(dst)], check=False, timeout=30)
             restart_services()
             time.sleep(6)
@@ -360,6 +400,8 @@ def main():
 
         print("deployed: %d slots (kept=%d changed=%d retired=%d), verified listening=%d, nodes=%d" % (
             len(assign), len(assign) - len(changed), len(changed), len(retired), listening, len(keep)))
+        # 2026-12-06 SKIP 兜底: 成功落盘 → 连续 SKIP 计数清零 (成功即新一轮)
+        clear_skip_state("skyward", SKIP_STATE_DIR)
         return 0
     except Exception as e:
         import traceback
@@ -368,7 +410,8 @@ def main():
         return 1
     finally:
         fcntl.flock(lock_fd, fcntl.LOCK_UN)
-        release_bridge_writer_lock(bridge_wlock)
+        if bridge_wlock is not None:
+            release_bridge_writer_lock(bridge_wlock)
 
 
 if __name__ == "__main__":
