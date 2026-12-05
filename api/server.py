@@ -7,6 +7,7 @@ import time
 import hmac
 import yaml
 import asyncio
+import urllib.parse
 from datetime import datetime, timedelta, timezone
 from contextlib import asynccontextmanager
 from typing import Optional, List, Dict
@@ -40,6 +41,11 @@ DASHBOARD_HTML = os.path.join(os.path.dirname(os.path.dirname(__file__)), "web",
 # every other endpoint requires the token, provided as `Authorization: Bearer <token>`,
 # a `?token=` query parameter, or the `ip_pool_token` cookie set by /dashboard.
 API_TOKEN = os.environ.get("IP_POOL_API_TOKEN", "").strip()
+# 2026-12-05: 管理专用令牌 —— 运维调用 /v1/nodes/*/evict 等管理端点需要
+# 凭据, 但本部署只有 service tokens; 启用全局 IP_POOL_API_TOKEN 会把本机
+# 无 token 的 /metrics 读取 (Komari) 一并 401。该令牌只匹配管理路径,
+# 不改变其它路径的 fail-open / fail-closed 语义。
+ADMIN_TOKEN = os.environ.get("IP_POOL_ADMIN_TOKEN", "").strip()
 # Per-service tokens (需求 §8, 2026-11-14): 独立于全局 token 的 service 级令牌,
 # 格式 `service=token[,service2=token2]` (token 用 hex, 不含逗号/等号)。
 # 语义: 请求目标 service (query 或 JSON body) 的专用 token 与其匹配即放行 ——
@@ -76,6 +82,18 @@ PROBE_SICK_CAP = int(os.environ.get("IP_POOL_PROBE_SICK_CAP", "100"))
 JANITOR_INTERVAL_SECONDS = int(os.environ.get("IP_POOL_JANITOR_INTERVAL", "3600"))
 JANITOR_FREEZE_HOURS = int(os.environ.get("IP_POOL_JANITOR_FREEZE_HOURS", "24"))
 JANITOR_EVICT_DAYS = int(os.environ.get("IP_POOL_JANITOR_EVICT_DAYS", "7"))
+# 慢性失败比例冻结 (2026-12-05): dead_since 会被单次探活成功清零, 抖动节点
+# 永远到不了 24h 冻结 / 7d 驱逐 —— 实测 frozen=0、node_tombstones 表未建。
+# 补一条历史成功率判据: 近 7 天成功率 < X% 且样本 >= N 的无绑定节点冻结
+# (只停探活, 绝不删), 每 JANITOR_THAW_HOURS 自动解冻复核一次; 失败由断路器
+# 重新冷却, 成功则正常转健康。
+JANITOR_RATIO_FREEZE = os.environ.get(
+    "IP_POOL_JANITOR_RATIO_FREEZE", "1").strip().lower() in ("1", "true", "yes")
+JANITOR_RATIO_WINDOW_DAYS = int(os.environ.get("IP_POOL_JANITOR_RATIO_WINDOW_DAYS", "7"))
+JANITOR_RATIO_MIN_PROBES = int(os.environ.get("IP_POOL_JANITOR_RATIO_MIN_PROBES", "200"))
+JANITOR_RATIO_MAX_OK = float(os.environ.get("IP_POOL_JANITOR_RATIO_MAX_OK", "0.30"))
+JANITOR_THAW_HOURS = int(os.environ.get("IP_POOL_JANITOR_THAW_HOURS", "6"))
+JANITOR_RATIO_MIN_AGE_MIN = int(os.environ.get("IP_POOL_JANITOR_RATIO_MIN_AGE_MIN", "30"))
 # Prober 每次拨号的超时 (settings.probe_timeout_seconds / env 可覆盖)
 DEFAULT_PROBE_TIMEOUT = 12.0
 # Config files below this node count are treated as incomplete (e.g. a scratch
@@ -182,6 +200,7 @@ def load_initial_nodes():
             if skipped_tombstoned:
                 print(f"[+] tombstone guard: {skipped_tombstoned} evicted node(s) skipped on reload "
                       f"(POST /v1/nodes/{{name}}/revive to lift)")
+        pending = []
         for item in nodes_data:
             configured_tier = item.get("tier")
             score, init_tier, _ = IPQualityEvaluator.evaluate_node(
@@ -212,8 +231,15 @@ def load_initial_nodes():
                 configured_tier=configured_tier,
                 quality_score=score
             )
-            storage.upsert_node(node)
-        print(f"[+] Loaded/upserted {len(nodes_data)} nodes into storage.")
+            pending.append(node)
+        # 2026-12-05 可用性 review: 原来逐条 upsert_node (每条一个 commit/fsync),
+        # 1683 节点 ≈ 35s, 期间 uvicorn 尚未 listen —— 每次重启都必然产生一段
+        # 「supervisor RUNNING 但 :9100 拒连」的黑洞。改批量单事务后只付一次
+        # fsync, 且打印实测耗时便于回归比对。
+        _t_load = time.perf_counter()
+        storage.upsert_nodes(pending)
+        print(f"[+] Loaded/upserted {len(nodes_data)} nodes into storage "
+              f"in {time.perf_counter() - _t_load:.2f}s (batch txn).")
 
         # Legacy `leases` rows without an allocation predate the universal layer; backfill
         # them so capacity accounting, monitoring and re-homing share one source of truth.
@@ -255,9 +281,19 @@ async def _scheduled_probe_sweep():
     try:
         async with _probe_lock:
             print("[*] Starting scheduled full pool probe...")
+            _t0 = time.perf_counter()
             results = await prober.probe_all(concurrency=PROBE_CONCURRENCY)
+            elapsed = time.perf_counter() - _t0
             healthy = sum(1 for r in results if r.success)
-            print(f"[+] Scheduled probe finished: {healthy}/{len(results)} nodes healthy.")
+            # 静默降级护栏 (2026-12-05 review): 池过半不健时健康率本身就不可信,
+            # 打印占比便于事后比对数轮趋势 —— target 探活那次全灭若发生在这里,
+            # 会在 n 轮日志里以低于 50% 的占比连续出现, 不再无痕。
+            ratio = (healthy / len(results)) * 100 if results else 0.0
+            print(f"[+] Scheduled probe finished: {healthy}/{len(results)} nodes healthy "
+                  f"({ratio:.1f}%) in {elapsed:.0f}s.")
+            if healthy and healthy / len(results) < 0.5:
+                print(f"[!] WARNING: probe healthy ratio {ratio:.1f}% < 50% — "
+                      f"suspect systematic node/exit failure, check probe logs.")
             # prune 是 7 天历史的大 DELETE (百万行级), 事务持有写锁可达秒级;
             # 必须移出事件环 (三轮 review #5: 事件环上一次锁等待冻结全部端点 10s)
             pruned = await asyncio.to_thread(storage.prune_event_tables,
@@ -386,7 +422,7 @@ def _node_lifecycle_janitor_sweep():
     # datetime.now().isoformat()), cutoff 必须同钟面 —— aware UTC 的 isoformat
     # 带 +00:00 后缀, 字符串比较混两种格式会偏移整个时区差 (CST=8h)。
     now = datetime.now()
-    evicted, frozen = [], []
+    evicted, frozen, thawed, chronic_frozen = [], [], [], []
     # ---- 驱逐层 (7d): 必须先于冻结层跑, 否则同批节点先被 freeze 改 tag ----
     evict_cutoff = (now - timedelta(days=JANITOR_EVICT_DAYS)).isoformat()
     for node in storage.list_dead_since_before(evict_cutoff):
@@ -416,6 +452,14 @@ def _node_lifecycle_janitor_sweep():
                 pass
         except Exception as e:
             print(f"[-] Janitor evict {node.name} failed: {e}")
+    # ---- 解冻复核层 (2026-12-05): 比例冻结到期先解冻, 让下一轮真正探一次 ----
+    if JANITOR_RATIO_FREEZE:
+        for name in storage.list_frozen_due():
+            try:
+                if storage.unfreeze_node(name):
+                    thawed.append(name)
+            except Exception as e:
+                print(f"[-] Janitor thaw {name} failed: {e}")
     # ---- 冻结层 (24h): 只处理未冻结的 (idempotent) ----
     freeze_cutoff = (now - timedelta(hours=JANITOR_FREEZE_HOURS)).isoformat()
     for node in storage.list_dead_since_before(freeze_cutoff):
@@ -423,13 +467,38 @@ def _node_lifecycle_janitor_sweep():
             continue
         if storage.freeze_node(node.name):
             frozen.append(node.name)
+    # ---- 慢性失败比例冻结层 (2026-12-05): 只停探活、不删节点 ----
+    if JANITOR_RATIO_FREEZE:
+        bound_names = storage.list_bound_node_names()
+        min_age_cutoff = (now - timedelta(minutes=JANITOR_RATIO_MIN_AGE_MIN)).isoformat()
+        for name in storage.list_chronic_failed(
+                JANITOR_RATIO_WINDOW_DAYS, JANITOR_RATIO_MIN_PROBES, JANITOR_RATIO_MAX_OK):
+            try:
+                node = storage.get_node(name)
+                if not node or "frozen" in node.tags:
+                    continue
+                if name in bound_names:
+                    continue  # 绑定节点仍需 liveness 探活 (steering / 绑定自愈)
+                if node.last_probed_at and node.last_probed_at >= min_age_cutoff:
+                    continue  # 刚探过 (可能刚解冻复核), 下个 tick 再判
+                if storage.freeze_node(name, thaw_seconds=JANITOR_THAW_HOURS * 3600):
+                    chronic_frozen.append(name)
+            except Exception as e:
+                print(f"[-] Janitor chronic-freeze {name} failed: {e}")
     if evicted:
         print(f"[JANITOR] evicted {len(evicted)} node(s) dead >= {JANITOR_EVICT_DAYS}d "
               f"(DB + tombstone + yaml): {', '.join(evicted[:20])}")
     if frozen:
         print(f"[JANITOR] frozen {len(frozen)} node(s) dead >= {JANITOR_FREEZE_HOURS}h "
               f"(probe downgraded): {', '.join(frozen[:20])}")
-    return {"evicted": evicted, "frozen": frozen}
+    if thawed:
+        print(f"[JANITOR] thawed {len(thawed)} frozen node(s) for recheck "
+              f"(thaw window {JANITOR_THAW_HOURS}h): {', '.join(thawed[:20])}")
+    if chronic_frozen:
+        print(f"[JANITOR] frozen {len(chronic_frozen)} chronic node(s) "
+              f"(7d ok < {JANITOR_RATIO_MAX_OK:.0%}, >= {JANITOR_RATIO_MIN_PROBES} probes): "
+              f"{', '.join(chronic_frozen[:20])}")
+    return {"evicted": evicted, "frozen": frozen + chronic_frozen, "thawed": thawed}
 
 
 async def background_node_janitor_loop():
@@ -441,6 +510,23 @@ async def background_node_janitor_loop():
         await asyncio.sleep(JANITOR_INTERVAL_SECONDS)
 
 
+def _background_task_guard(name: str, task: "asyncio.Task") -> None:
+    """后台循环意外死亡时打印 CRITICAL (2026-12-05 review 静默失效面)。
+
+    三个循环原本 create_task 后无 done_callback: 一旦因未捕获异常/意外结束,
+    /health 仍返回 200、端点照常服务, 但探活/巡检彻底停摆 —— 与网关那次
+    "target 探活全灭而系统看似正常" 同类的故障模式。取消是 lifespan 的正常
+    关停路径, 故只在非 cancelled 的退出上告警。
+    """
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        print(f"[!!] CRITICAL: background loop '{name}' died: {exc!r}")
+    else:
+        print(f"[!!] CRITICAL: background loop '{name}' exited unexpectedly (no exception)")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # 2026-11-28 review P1: load_initial_nodes 是 800+ 节点 × 逐条 sqlite 事务的
@@ -450,6 +536,10 @@ async def lifespan(app: FastAPI):
     probe_task = asyncio.create_task(background_probe_loop())
     sick_task = asyncio.create_task(background_sick_probe_loop())
     janitor_task = asyncio.create_task(background_node_janitor_loop())
+    for _name, _task in (("probe", probe_task),
+                         ("sick_probe", sick_task),
+                         ("janitor", janitor_task)):
+        _task.add_done_callback(lambda t, n=_name: _background_task_guard(n, t))
     yield
     # Await the cancellation so in-flight probe sockets are closed before shutdown
     # instead of being torn down mid-await during interpreter exit.
@@ -549,6 +639,11 @@ async def bearer_auth_middleware(request: Request, call_next):
                 return secret_eq(a, b)
 
             if API_TOKEN and _tok_eq(token, API_TOKEN):
+                authorized = True
+            elif (ADMIN_TOKEN and service_token_admin_path
+                  and _tok_eq(token, ADMIN_TOKEN)):
+                # 管理专用令牌: 仅 admin 路径; 消费方 token 不能借此变成
+                # 管理凭据 (上面 service_token_admin_path 分支仍拒绝它们)。
                 authorized = True
             elif service_token_admin_path:
                 # A consumer token must never become an admin credential merely by
@@ -887,6 +982,41 @@ def delete_node(
         }
 
 
+@app.post("/v1/nodes/{name}/evict")
+def evict_node(name: str, reason: str = Query("manual_evict"),
+               force: bool = Query(False, description="Allow evicting a node with bound accounts")):
+    '''管理员驱逐: 墓碑 + 删 DB + 删 yaml 块 (2026-12-05)。
+
+    与 DELETE 的区别: DELETE 只删 DB, 而订阅刷新每天 04:30 重建 nodes.yaml,
+    下一次 reload/重启会把节点从 yaml 原样加载回来 —— 驱逐先写 tombstone,
+    load_initial_nodes 永久跳过该 name (含 reload 与重启两条路径)。
+    带绑定的节点默认拒绝 (409), 需显式 force=true。'''
+    with BINDING_WRITE_LOCK:
+        existing = storage.get_node(name)
+        if not existing:
+            raise HTTPException(status_code=404, detail=f"Node '{name}' not found")
+        if name in storage.list_bound_node_names() and not force:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Node '{name}' has bound accounts; pass force=true to evict")
+        storage.record_tombstone(name, reason)
+        storage.update_node(name, {"status": HealthStatus.DEAD.value,
+                                   "circuit_state": HealthStatus.DEAD.value})
+        rehome_result = router.rehome_leases_for_node(name)
+        deleted = storage.delete_node(name, prune_bindings=True)
+        yaml_removed = _remove_from_config(name)
+        try:
+            prober.forget_node_lock(name)
+        except Exception:
+            pass
+        return {
+            "evicted": bool(deleted),
+            "node_name": name,
+            "yaml_removed": bool(yaml_removed),
+            "rehome_result": rehome_result,
+        }
+
+
 @app.post("/v1/config/reload")
 def reload_config():
     """
@@ -1209,6 +1339,28 @@ _EXPORT_CLASH_DEFAULT_LIMIT = 30
 _EXPORT_CLASH_MAX_LIMIT = 100
 _EXPORT_CLASH_DEFAULT_MIN_SCORE = 70
 
+# 跨机消费中继改写 (2026-12-04): 池内大量节点 host=127.0.0.1 (tebi 本机 mihomo
+# 桥), 原样导出给 Mac 等 remote 消费者时 loopback 指向消费者自己 -> 全部超时。
+# 设 IP_POOL_EXPORT_RELAY_HOST 后, 导出条目改写为经本机鉴权网关 (:9101) 的
+# HTTP 代理条目 (type=http —— 网关入站是 HTTP CONNECT/forward-proxy, 不是
+# SOCKS5), username=clash-export__node_<编码节点名> (dunder 格式, 见
+# _encode_pinned_node; 网关 parse_proxy_credentials 解析出 pinned_node)。
+# 密码不出口 (udp=false): 由 tebi 受信任 import 侧本地读取
+# GATEWAY_PASSWORD secret 补入。网关按节点名钉住转发, 保留逐节点独立出口且
+# 不开放任何新公网端口。未设时维持原样导出 (mesh 内消费者直连 host:port,
+# 旧行为不变)。
+_EXPORT_RELAY_HOST = os.environ.get("IP_POOL_EXPORT_RELAY_HOST", "").strip()
+_EXPORT_RELAY_PORT = int(os.environ.get("IP_POOL_EXPORT_RELAY_PORT", "9101"))
+
+
+def _encode_pinned_node(name: str) -> str:
+    """dunder pinned 凭据编码契约 (2026-12-04): quote 全量转义 + `_`→%5F。
+
+    编码值内不含字面 `_` 与 `__`, 网关 parse_proxy_credentials 按
+    `__`/`node_` 前缀切分时, 含 `__`/`%`/空格/`_` 的节点名不会被提前截断;
+    网关侧对 pinned_node 做 unquote 还原 (导出↔网关双向契约)。"""
+    return urllib.parse.quote(name, safe="").replace("_", "%5F")
+
 
 def _clash_export_key(n: ProxyNode) -> int:
     """消费侧评分: 无 provenance, 单源 IPQualityEvaluator.export_score。"""
@@ -1229,15 +1381,20 @@ def export_clash(
                            description="Minimum export_score (provenance-free) to be exported"),
     region: Optional[str] = Query(None, description="Optional exact region filter"),
 ):
-    """Export the best healthy pool nodes as Clash socks5 proxies.
+    """Export the best healthy pool nodes as pinned relay Clash entries.
 
-    Consumers (mihomo-suite ip-pool-import.py) poll this to mirror a bounded,
-    deduplicated set of top-quality nodes into their Clash configs. Only
-    `healthy` nodes at or above `min_score` (provenance-free export_score:
-    latency + stability + exit_ip - fraud) are considered; ties break by name
-    so the output is stable across polls. Hosts are EasyTier mesh IPs
-    (10.144.144.0/24) — reachability from the Clash host is the consumer's
-    concern (mesh 内机器消费, 公网不可达是预期).
+    Consumers (ip-pool-import.py) poll this to mirror a bounded, deduplicated
+    set of top-quality nodes into their Clash configs. Only `healthy` nodes
+    at or above `min_score` (provenance-free export_score: latency +
+    stability + exit_ip - fraud) are considered; ties break by name so the
+    output is stable across polls.
+
+    2026-12-05 起 pinned 中继契约 (§83): 设 IP_POOL_EXPORT_RELAY_HOST 后,
+    每条导出改写为 type=http / server=<relay host>:<relay port> 的网关入口,
+    username=clash-export__node_<quote(名)+_%5F> 钉住凭据; 真实出口 password
+    由可信 importer 从 /etc/ip-pool-secrets.env 本地注入 (不随 API 传输)。
+    pinned 请求在网关 fail-closed 503, 绝不替换出口 —— 消费方无需也不允许
+    直连节点原 server (原 server 可能仅 mesh 内可达)。
     """
     nodes = storage.list_nodes(status="healthy")
     if region:
@@ -1260,16 +1417,38 @@ def export_clash(
     selected = ranked[:limit]
     proxies = []
     for n in selected:
-        proxies.append({
+        server_addr = n.host
+        port_num = n.port
+        proxy_type = "socks5"
+        username_val = None
+        udp_val = True
+
+        if _EXPORT_RELAY_HOST:
+            # 改写为中继网关出口: server 指向 relay host (如 tebi mesh IP),
+            # port 指向网关 :9101, type=http (网关入站协议), 用户名是纯路由
+            # 元数据 (dunder node_ 钉住凭据, 节点名经 _encode_pinned_node 编码)。
+            # 密码绝不出口 (2026-12-04 口径): 导出体不含 GATEWAY_PASSWORD,
+            # 由 tebi 受信任 import 侧本地读取 secret 补入; udp=false (网关
+            # HTTP 入站不承载 UDP relay)。
+            server_addr = _EXPORT_RELAY_HOST
+            port_num = _EXPORT_RELAY_PORT
+            proxy_type = "http"
+            username_val = f"clash-export__node_{_encode_pinned_node(n.name)}"
+            udp_val = False
+
+        proxy_entry = {
             "name": n.name,
-            "type": "socks5",
-            "server": n.host,
-            "port": n.port,
-            "udp": True,
+            "type": proxy_type,
+            "server": server_addr,
+            "port": port_num,
+            "udp": udp_val,
             "score": _clash_export_key(n),
             "region": n.region,
             "tier": n.tier,
-        })
+        }
+        if username_val:
+            proxy_entry["username"] = username_val
+        proxies.append(proxy_entry)
     return {
         "count": len(proxies),
         "truncated": len(ranked) > len(selected),

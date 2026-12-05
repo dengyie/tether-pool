@@ -74,8 +74,12 @@ def _kill(storage, node_name):
 # --------------------------------------------------------------------------- R1
 
 @pytest.mark.asyncio
-async def test_r1_configurable_attempts_and_cumulative_exclusion(storage):
+async def test_r1_configurable_attempts_and_cumulative_exclusion(storage, monkeypatch):
     """Attempts == configured budget; no node is ever tried twice in one request."""
+    # 末尾断言依赖「网关失败写库反馈」; fixture host 在 mesh 网段, 2026-11-27 起
+    # 默认对 mesh 节点抑制反馈 —— 显式关闭以测写库路径。
+    import gateway.server as gateway_mod
+    monkeypatch.setattr(gateway_mod, "SUPPRESS_MESH_FEEDBACK", False)
     _make_pool(storage, region="tokyo", count=4, host="10.144.144.3")
     router = Router(storage)
 

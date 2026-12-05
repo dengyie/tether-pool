@@ -4,11 +4,12 @@ Transparently maps client requests to sticky EasyTier SOCKS5 exits based on head
 """
 
 import asyncio
+import ipaddress
 import base64
 import collections
-import hmac
 import logging
 import os
+import sqlite3
 import sys
 import socket
 import struct
@@ -21,6 +22,7 @@ from typing import Optional, Tuple, Dict, Any
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from core.models import ProxyNode, RelayMode, ProbeResult, HealthStatus
+from core.auth_utils import secret_eq
 from core.storage import Storage
 from core.router import Router
 from core.failover import FailureDomainIsolator, EasytierPeerMonitor
@@ -30,7 +32,7 @@ from core.target_health import TargetHealthTracker, TARGET_CLASS_CANARIES, class
 # `from gateway.server import parse_host_port/pump_streams/...` 兼容
 from gateway.transport import (  # noqa: F401
     CONNECT_TIMEOUT, socks5_handshake_on_stream, socks5_connect,
-    socks5_relay_connect, parse_host_port,
+    socks5_relay_connect, socks5_connect_auth, parse_host_port,
 )
 from gateway.relay import (  # noqa: F401
     BUFFER_SIZE, HALF_CLOSE_GRACE_SECONDS, pump_streams,
@@ -58,9 +60,49 @@ GATEWAY_RETRY_BACKOFF_MS = max(0, int(os.environ.get("GATEWAY_RETRY_BACKOFF_MS",
 # 仍保有半个预算可达, 而不是被 direct 吃满后永远轮不到。
 GATEWAY_ATTEMPT_TIMEOUT = float(os.environ.get("GATEWAY_ATTEMPT_TIMEOUT", "2.0"))
 
-# R4: EasyTier peer-table monitoring (sub-5s whole-host detection).
+# 2026-11-27 mesh 网关链修法 (2026-12-03 恢复, 11-28 optimize 重构时被误删;
+# 2026-12-05 再次合并恢复: 12-04 23:51 的 server.py 部署基于旧副本整文件覆盖,
+# mesh chain 分支与反馈抑制守卫整段丢失, typed 拨号全 502):
+# tebi 无 10.144.144.0/24 路由, mesh 节点直连腿永远挂起 (SYN 挂起耗尽 attempt
+# 预算, 中继/应急桥永远轮不到), 且中继跳板是公网节点、够不着私有 mesh 地址,
+# 应急桥会静默出错误区域的出口。mesh 节点改走本地 chain 网关 (节点名做
+# SOCKS5 用户名, 与 prober 同款), 三条旧腿全部跳过。与 prober 共用
+# IP_POOL_MESH_NETWORK / IP_POOL_MESH_CHAIN_PROXY。
+MESH_NETWORK = ipaddress.ip_network(os.environ.get("IP_POOL_MESH_NETWORK", "10.144.144.0/24"))
+_MESH_CHAIN_PROXY = os.environ.get("IP_POOL_MESH_CHAIN_PROXY", "127.0.0.1:11081")
+_MESH_CHAIN_HOST, _, _MESH_CHAIN_PORT = _MESH_CHAIN_PROXY.rpartition(":")
+MESH_CHAIN_HOST = _MESH_CHAIN_HOST or "127.0.0.1"
+MESH_CHAIN_PORT = int(_MESH_CHAIN_PORT or "11081")
+# chain 腿超时下限 (2026-12-05 review): mesh peer RTT 300ms+ 且有丢包时,
+# chain 三段握手 (本地 chain -> easytier socks -> 节点 socks) 偶超通用
+# attempt 预算 2s, 首拨失败重试才成功 (实测 typed 首拨 4.48s)。mesh 腿
+# 给 4s 下限, 非 mesh 腿预算不变。
+MESH_CHAIN_TIMEOUT = float(os.environ.get("IP_POOL_MESH_CHAIN_TIMEOUT", "4.0"))
+
+# 2026-11-27 反馈抑制 (临时缓解): 网关 CONNECT/中途断流失败对 mesh 节点
+# 不写库、不触发熔断/隔离。mesh 节点健康以 prober 为准; 网关侧失败多为
+# 链路级 (无路由/中继不可达), 误记为节点死亡会系统性打死刚恢复的节点。
+# 恢复方法: supervisor conf 里 GATEWAY_SUPPRESS_MESH_FEEDBACK=0 后重启
+# ip-pool-gateway。链修好、网关失败重新变成真实信号后应关掉本抑制。
+SUPPRESS_MESH_FEEDBACK = os.environ.get("GATEWAY_SUPPRESS_MESH_FEEDBACK", "1").strip() not in ("0", "false", "no")
+
+
+def _is_mesh_host(host: Optional[str]) -> bool:
+    """True when the node lives on the mesh network (no direct route from tebi)."""
+    if not host:
+        return False
+    try:
+        return ipaddress.ip_address(host) in MESH_NETWORK
+    except ValueError:
+        return False
+
+# R4: EasyTier peer-table monitoring (whole-host fast detection).
 EASYTIER_MONITOR_ENABLED = os.environ.get("EASYTIER_MONITOR_ENABLED", "1").strip() not in ("0", "false", "no")
-EASYTIER_SCAN_INTERVAL_SEC = float(os.environ.get("EASYTIER_SCAN_INTERVAL_SEC", "1.0"))
+# 2026-12-05 性能 review: `easytier-cli peer` 单次实测 347~611ms CPU (RPC + 表格
+# 解析), 1s 间隔 ≈ 25% 一个核持续空转 (系统 busy 只有 0.64/2 核, 这项纯浪费)。
+# 默认 5s (env 可回 1s): miss_threshold=2 下检测窗口 ~10s, 仍远小于事故前 15s
+# HTTP 探活超时的代价; peer 表只用于整机丢失判定, 慢 5s 不改故障语义。
+EASYTIER_SCAN_INTERVAL_SEC = float(os.environ.get("EASYTIER_SCAN_INTERVAL_SEC", "5.0"))
 
 # How long the surviving direction may keep draining after the opposite side EOFs.
 
@@ -68,6 +110,55 @@ EASYTIER_SCAN_INTERVAL_SEC = float(os.environ.get("EASYTIER_SCAN_INTERVAL_SEC", 
 ERR_POOL_EXHAUSTED = "pool_exhausted"
 ERR_BINDING_REHOMED = "binding_rehomed"
 ERR_NO_HEALTHY_TARGET = "no_healthy_target"
+
+
+# 2026-12-05 锁抖动窄域重试: 探活/刷新区并发写时 SQLite "database is locked"/
+# "database is table locked" 瞬时抖动 (busy_timeout 10s 内偶发), 对**幂等单事务**
+# 写 (update_probe_result, BEGIN IMMEDIATE 全有或全无) 短退避原地重试即可,
+# 无需放大 busy_timeout (那会把所有写者拖长持有窗口)。
+# 仅 sqlite3.OperationalError 且文案含 locked/busy 才重试, 其它异常立即抛出。
+# 预算口径: 退避 sleep 合计 0.75s; 但每次尝试可能先阻塞至 busy_timeout (10s),
+# 最坏墙钟 ≈ 3×10s + 0.75s —— 不是 "<1s", 是用墙钟换写入成功率。
+# 适用边界:
+#   * update_probe_result: 单事务读改写, 失败即 rollback, 原地重跑安全。
+#   * acquire_for_account: 多读 + 单条持久化 (batch_save_allocations 单条
+#     = 单事务全有或全无), 阶梯 re-entrant 且 router 内无内存副作用
+#     (gateway 计数在成功返回后才累加), 整调用重试语义 = 同一约束集再分配一次。
+# 不适用: 多条记录 rehome sweep (>CHUNK 条 = 多事务, 崩中间留半迁移)、
+# isolator.report_unreachable (纯内存)。这些保持裸 to_thread。
+_DB_LOCK_RETRY_ATTEMPTS = 3
+_DB_LOCK_RETRY_BASE_DELAY = 0.25
+
+
+def _is_db_lock_error(exc: BaseException) -> bool:
+    # 只认 sqlite3 自身的锁类错误; 文案子串匹配仍保留 (locked/busy 文案随
+    # SQLite 版本变化), 但类型闸门挡掉 "文本碰巧含 locked" 的非 DB 异常
+    # (如 ValueError("locked up")) —— 那类重试是掩盖真 bug。
+    if not isinstance(exc, sqlite3.OperationalError):
+        return False
+    text = str(exc).lower()
+    return "locked" in text or "busy" in text
+
+
+async def _to_thread_lock_safe(func, *args, **kwargs):
+    """asyncio.to_thread + SQLite locked/busy 短退避重试。
+
+    仅重试 sqlite3.OperationalError 且文案含 locked/busy 的异常 (见
+    _is_db_lock_error); 其它异常直接上抛。重试语义依赖调用方保证 func
+    可原地重跑 —— 单事务写, 或 re-entrant 且无内存副作用的分配调用
+    (适用边界见上方模块注释)。"""
+    delay = _DB_LOCK_RETRY_BASE_DELAY
+    for attempt in range(_DB_LOCK_RETRY_ATTEMPTS):
+        try:
+            return await asyncio.to_thread(func, *args, **kwargs)
+        except Exception as exc:
+            if attempt < _DB_LOCK_RETRY_ATTEMPTS - 1 and _is_db_lock_error(exc):
+                logger.warning("db lock contention on %s (attempt %d), retrying in %.2fs",
+                               getattr(func, "__name__", repr(func)), attempt + 1, delay)
+                await asyncio.sleep(delay)
+                delay *= 2
+                continue
+            raise
 
 # Routing metadata consumed by the gateway itself; never forwarded to origins.
 logger = logging.getLogger("tetherpool.gateway")
@@ -148,6 +239,16 @@ class ForwardProxyGateway:
         # downstream can never grow gateway memory without bound.
         self.relay_total: Dict[str, int] = {}
         self.relay_nodes: Dict[str, int] = {}
+        # 2026-12-05 auth 拒绝溯源聚合: pre-auth 请求是可控输入, 逐条 logger.warning
+        # 在 120s 周期探测 / 恶意扫描下无界刷日志。首见 (peer,target) 落全字段详单,
+        # 窗口内重复只累加计数, 由 periodic reporter 汇总一条。双 map 均有界
+        # (与 RELAY_LABEL_CAP 同款防御), 溢出条目并入 "<overflow>"。不落库。
+        self._auth_reject_seen: set = set()
+        self._auth_reject_counts: Dict[str, int] = {}
+        self.AUTH_REJECT_MAP_CAP = 2000
+        # 汇报节奏复用 relay_count reporter 的 relay_report_interval (60s 默认),
+        # 不设独立常量 —— 曾有 AUTH_REJECT_REPORT_INTERVAL=600 但从未接线, 已删。
+        self._auth_reject_window_start = time.monotonic()
         self.relay_count: int = 0
         self._relay_reported_count: int = 0
         # 0 disables the periodic reporter (per-connection DEBUG detail still exists).
@@ -161,19 +262,55 @@ class ForwardProxyGateway:
         # 选路软排除 (临时 lease, 不迁移绑定), 候选被排除空时降级回绑定节点。
         self.target_health = TargetHealthTracker(
             bad_streak=max(1, int(os.environ.get("IP_POOL_TARGET_BAD_STREAK", "2"))),
-            bad_ttl_seconds=float(os.environ.get("IP_POOL_TARGET_BAD_TTL", "300")),
+            bad_ttl_seconds=float(os.environ.get("IP_POOL_TARGET_BAD_TTL", "660")),
+            # 2026-12-05 ③: 退避/判决落盘, 重启不再归零 (原纯内存导致重启首轮
+            # 全量重打 + 启动竞争期假坏集, 实测 bad 81->101)。
+            state_path=os.environ.get(
+                "IP_POOL_TARGET_HEALTH_STATE",
+                "/opt/ip-pool/data/target_health_state.json"),
         )
+        # 2026-12-05 ②: 只换到该目标类实测可达的节点 (scope=bound 下未探活的
+        # unbound 替补 = 未验证, 是用户报障的间歇失败根因之一)。min_verified
+        # 防冷启动/低覆盖时把候选压成空集; 不足时退化为"仅排除已知坏"。
+        self._steer_verified_only = os.environ.get(
+            "IP_POOL_STEER_VERIFIED_ONLY", "1") == "1"
+        self._steer_min_verified = max(1, int(os.environ.get(
+            "IP_POOL_STEER_MIN_VERIFIED", "10")))
+        self._steer_universe_cache: Tuple[float, set] = (0.0, set())
+        # 2026-12-05 ③: 启动后首轮判决一律不落盘 —— 实测每次重启首轮都是
+        # 竞争期 ~280 条 Timeout (连接池/CPU 争用, 非真实节点故障), 若落盘
+        # 下次重启就继承假坏集。稳态轮 (第 2 轮起) 才写。
+        self._target_first_probe = True
+        # 探活范围/节奏 (2026-12-05 负载治理): 全池 1311 healthy × 3 类 = 3933
+        # 探测/轮, 实测轮长 318~461s ≫ 120s 间隔 → 常驻饱和 (2 vCPU load 7+)。
+        # steer 只对实际承载账号的节点有意义: scope=bound 探 ~560 个绑定点位;
+        # interval 300 + TTL 660 (≥2× 间隔) 保证覆盖率与故障记录留存。
+        # concurrency 60 (非 40/120): 120 并发 × 3 类 + api 全池探活同跑时
+        # 桥核握手段拥塞 → api 侧探活假失败 → 大批节点同时 degraded
+        # (2026-12-05 02:03 实测 healthy 1311→606)。60 并发轮长 ~140s,
+        # 仍远小于 300s 间隔, 突发压力减半。
+        self.target_probe_scope = os.environ.get(
+            "IP_POOL_TARGET_PROBE_SCOPE", "bound").strip().lower()
         self.target_probe_interval = max(
-            0.0, float(os.environ.get("IP_POOL_TARGET_PROBE_INTERVAL", "120"))
+            0.0, float(os.environ.get("IP_POOL_TARGET_PROBE_INTERVAL", "300"))
         )
         self.target_probe_concurrency = max(
-            1, int(os.environ.get("IP_POOL_TARGET_PROBE_CONCURRENCY", "40"))
+            1, int(os.environ.get("IP_POOL_TARGET_PROBE_CONCURRENCY", "60"))
         )
         self.target_probe_timeout = max(
             2.0, float(os.environ.get("IP_POOL_TARGET_PROBE_TIMEOUT", "8"))
         )
         self._target_probe_task = None
         self._target_last_bad: Dict[str, int] = {}
+        # 心跳/静默失效护栏 (2026-12-05 review): target 探活历来只在坏集变化时
+        # 打日志 —— is_permanent_redirect 事故期间全程零输出, 子系统死了数月
+        # 无人知。改为每小时至少一条轮次摘要 + 失败占比异常立即 ERROR。
+        self._target_last_beat = 0.0
+        # 告警去重 (2026-12-05 实测反馈): 池里 `Timeout (>8s)` 长期占失败 90%,
+        # 每轮都打同一条 systematic WARN 会变成 240 行/天 的噪声, 反而淹掉
+        # "签名变了"这个真信号。同一签名只在首次或距上次告警 1h 时再报。
+        self._target_last_sig = ""
+        self._target_sig_ts = 0.0
         # steer 计量 (按目标类累计): 兜底实际改道了多少请求, /metrics 与 relay
         # summary 都能看到 —— "探活绿但业务死"期间的救流量直接可查。
         self.target_steers: Dict[str, int] = {}
@@ -216,6 +353,11 @@ class ForwardProxyGateway:
             dq.append(now)
             while dq and now - dq[0] > self.MIDSTREAM_EOF_WINDOW:
                 dq.popleft()
+            if not dq:
+                # 滚动窗口清空后删条目 (2026-11-28 review P2: 节点被驱逐/下线后
+                # 残留空 deque 是无界 dict 缓慢泄漏; 有窗口数据才保留)。
+                self._midstream_eof.pop(node_name, None)
+                return
             if len(dq) < self.MIDSTREAM_EOF_THRESHOLD:
                 return
             dq.clear()
@@ -238,8 +380,16 @@ class ForwardProxyGateway:
             logger.error("background task failed: %s", task.exception())
 
     async def _record_midstream_failure(self, node_name: str, outcome: str) -> None:
+        # 2026-11-27 反馈抑制: mesh 节点中途断流同样不写库 (与 CONNECT 失败同口径)。
+        if SUPPRESS_MESH_FEEDBACK:
+            try:
+                _node = await asyncio.to_thread(self.storage.get_node, node_name)
+                if _node is not None and _is_mesh_host(_node.host):
+                    return
+            except Exception:
+                pass  # 查不到节点时按旧行为写库, 不静默丢信号
         try:
-            _, _event = await asyncio.to_thread(
+            _, _event = await _to_thread_lock_safe(
                 self.storage.update_probe_result, ProbeResult(
                     node_name=node_name,
                     success=False,
@@ -292,17 +442,66 @@ class ForwardProxyGateway:
         return value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
 
     @staticmethod
+    def _sanitize_log_field(value: str, cap: int = 40) -> str:
+        """pre-auth 可控输入的日志安全过滤: 不可打印字符替 '?', 截断到 cap。
+        防日志伪造 (注入 \n 伪造日志行) 与超长 UA 刷日志体积。空串返回 '<none>'。"""
+        cleaned = "".join(ch if ch.isprintable() else "?" for ch in value)[:cap]
+        return cleaned or "<none>"
+
+    @staticmethod
     def _safe_log_target(target: str) -> str:
-        """Keep auth diagnostics to a redacted host/port, never URL credentials or query."""
+        """Keep auth diagnostics to a redacted host/port, never URL credentials or query.
+        2026-12-05: 补 printable 过滤 (注释声称 printable 但实现没有 —— target 可含
+        控制字符注入日志行), 与 user/ua 字段同规。"""
         try:
             parsed = urllib.parse.urlsplit(target)
             if parsed.hostname:
                 host = parsed.hostname
                 port = parsed.port
-                return f"{host}:{port}" if port else host
-            return target.split("?", 1)[0].split("#", 1)[0][:80]
+                return ForwardProxyGateway._sanitize_log_field(
+                    f"{host}:{port}" if port else host, cap=80)
+            return ForwardProxyGateway._sanitize_log_field(
+                target.split("?", 1)[0].split("#", 1)[0], cap=80)
         except (ValueError, UnicodeError):
             return "<invalid-target>"
+
+    def _record_auth_reject(self, client_ip: str, client_port, method: str,
+                            target: str, presented_user: str, ua: str) -> None:
+        """auth 拒绝观测: 首见 (peer,target,method) 落全字段 warning, 重复只计数。
+
+        目的 = 溯源 (source port 可与 netstat/lsof 关联找进程), 不是放宽鉴权。
+        有界: set/dict 溢出并入 "<overflow>" 计数, 不无界增长; 不做 DB 写。"""
+        key = (f"{client_ip}|{self._safe_log_target(target)}|"
+               f"{self._sanitize_log_field(method.upper(), cap=16)}")
+        if key not in self._auth_reject_seen:
+            if len(self._auth_reject_seen) >= self.AUTH_REJECT_MAP_CAP:
+                self._auth_reject_counts["<overflow>"] = \
+                    self._auth_reject_counts.get("<overflow>", 0) + 1
+                return
+            self._auth_reject_seen.add(key)
+            logger.warning(
+                "gateway auth rejected: peer=%s port=%s method=%s target=%s user=%s ua=%s",
+                client_ip,
+                client_port if isinstance(client_port, int) else "<unix>",
+                self._sanitize_log_field(method.upper(), cap=16),
+                self._safe_log_target(target),
+                self._sanitize_log_field(presented_user),
+                self._sanitize_log_field(ua),
+            )
+        bucket = key if len(self._auth_reject_counts) < self.AUTH_REJECT_MAP_CAP else "<overflow>"
+        self._auth_reject_counts[bucket] = self._auth_reject_counts.get(bucket, 0) + 1
+
+    def auth_reject_summary(self) -> Dict[str, Any]:
+        """periodic reporter 调用: 窗口内有界聚合快照并清窗。
+        返回 {window_seconds, rejected, top}: top 是按计数排序的前 10 键。"""
+        now = time.monotonic()
+        window = now - self._auth_reject_window_start
+        self._auth_reject_window_start = now
+        counts, self._auth_reject_counts = self._auth_reject_counts, {}
+        self._auth_reject_seen.clear()
+        total = sum(counts.values())
+        top = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:10]
+        return {"window_seconds": round(window, 1), "rejected": total, "top": top}
 
     def render_metrics(self) -> bytes:
         lines = [
@@ -345,8 +544,9 @@ class ForwardProxyGateway:
         auth_force_rebind = False
         auth_region_strict = False
         auth_bind_persist = False
+        auth_pinned_node = None
 
-        if not account_id and "proxy-authorization" in headers_dict:
+        if "proxy-authorization" in headers_dict:
             auth_val = headers_dict["proxy-authorization"].strip()
             if auth_val.lower().startswith("basic "):
                 try:
@@ -356,15 +556,22 @@ class ForwardProxyGateway:
                     decoded = base64.b64decode(auth_val[6:].strip()).decode("utf-8", "replace")
                     user_part = decoded.split(":", 1)[0] if ":" in decoded else decoded
                     parsed = parse_proxy_credentials(user_part)
-                    account_id = parsed.account_id
-                    auth_region = parsed.region
-                    auth_egress = parsed.egress_type
-                    auth_service = parsed.service
-                    auth_tier = parsed.tier
-                    auth_policy = parsed.tier_policy
-                    auth_force_rebind = parsed.force_rebind
-                    auth_region_strict = parsed.region_strict
-                    auth_bind_persist = parsed.bind_persist
+                    if not account_id:
+                        # 其余路由元数据维持 X-Account-Id 头优先 (既有消费方
+                        # 双头并用, 解析用户名会改写绑定语义, 不动)。
+                        account_id = parsed.account_id
+                        auth_region = parsed.region
+                        auth_egress = parsed.egress_type
+                        auth_service = parsed.service
+                        auth_tier = parsed.tier
+                        auth_policy = parsed.tier_policy
+                        auth_force_rebind = parsed.force_rebind
+                        auth_region_strict = parsed.region_strict
+                        auth_bind_persist = parsed.bind_persist
+                    # pinned (2026-12-04) 不参与头优先级: 双头并存时若被
+                    # X-Account-Id 抢占解析而静默丢弃 = 静默降级普通路由,
+                    # 违反 pinned 逐节点独立出口语义。
+                    auth_pinned_node = parsed.pinned_node
                 except Exception as parse_err:
                     # 唯一剩余来源: b64 非法 (密码门已用同一 b64decode 放行,
                     # 理论不可达, 防御性兜底)。必须可观察, 不再静默吞。
@@ -411,7 +618,8 @@ class ForwardProxyGateway:
             tier_policy=tier_policy,
             force_rebind=force_rebind,
             region_strict=region_strict,
-            bind_persist=bind_persist
+            bind_persist=bind_persist,
+            pinned_node=auth_pinned_node
         )
 
     async def connect_upstream_adaptive(
@@ -419,13 +627,35 @@ class ForwardProxyGateway:
         node: ProxyNode,
         target_host: str,
         target_port: int,
-        timeout: float = CONNECT_TIMEOUT
+        timeout: float = CONNECT_TIMEOUT,
+        allow_emergency_bridge: bool = True,
     ) -> Tuple[asyncio.StreamReader, asyncio.StreamWriter]:
         """
         Adaptive upstream connection supporting Direct, Relay Cascade, and Fallback.
         Handles unreachable mesh nodes or sandboxed environments without IPv6.
+
+        allow_emergency_bridge=False (pinned 路径专用, 2026-12-04): 禁用「级联全败
+        时以 relay hop 直接作出口」的应急桥 —— 那会把出口 IP 换成中继节点, 违反
+        pinned 逐节点独立出口语义。链路级回退 (direct -> 经 relay 级联到同一 node)
+        保留, 因出口仍是该 pinned 节点。
         """
-        relay_hop = self.router.resolve_relay_hop(node)
+        # 2026-11-27 mesh 链修法 (2026-12-03 恢复, 2026-12-05 再合并): mesh 节点
+        # 直连腿无路由必挂起, 中继腿够不着私有地址, 应急桥会静默出错误区域出口
+        # —— 三条旧腿全部跳过, 只走本地 chain 网关 (节点名做 SOCKS5 用户名, 与
+        # prober 同款); 失败即抛, 由调用方换下一个节点重试 (pinned 路径则报
+        # pinned connect failed, chain 拨的正是 pinned 节点本身, 出口语义不变),
+        # 不兜底到错误出口。chain 腿拿满整个 attempt 预算 (直连腿根本不存在)。
+        if _is_mesh_host(node.host):
+            return await socks5_connect_auth(
+                MESH_CHAIN_HOST, MESH_CHAIN_PORT,
+                target_host, target_port,
+                username=node.name,
+                timeout=max(self.attempt_timeout, MESH_CHAIN_TIMEOUT),
+            )
+
+        # 热路径上 resolve_relay_hop 含同步 sqlite 查询 (busy 等待可达 10s),
+        # 必须移出事件环 —— 否则 DB 抖动会冻结全部并发连接 (2026-11-28 review P0)。
+        relay_hop = await asyncio.to_thread(self.router.resolve_relay_hop, node)
 
         # 1. DIRECT_ONLY mode
         if node.relay_mode == RelayMode.DIRECT_ONLY.value or not relay_hop:
@@ -471,6 +701,10 @@ class ForwardProxyGateway:
                     timeout=relay_budget
                 )
             except Exception:
+                if not allow_emergency_bridge:
+                    # pinned 语义: 应急桥会换出口 IP, 禁用 —— 直接失败, 由调用方
+                    # 报 pinned connect failed (绝不落到别的出口)。
+                    raise
                 # Both direct and chained relay failed; emergency bridge via relay hop directly as egress
                 return await socks5_connect(relay_hop.host, relay_hop.port, target_host, target_port, timeout=relay_budget)
 
@@ -501,6 +735,100 @@ class ForwardProxyGateway:
             self._metrics_buffer = buffer
         buffer.extend(entries)
 
+    async def _open_pinned_upstream(
+        self,
+        pinned_node: str,
+        target_host: str,
+        target_port: int,
+        service: Optional[str],
+    ):
+        """钉住节点的单次拨号路径 (2026-12-04 clash 导出中继)。
+
+        与常规 acquire 路径的差异: 不建/不读粘性绑定, 不做目标类 steer, 不因失败
+        换节点重试, 失败后不 rehome。仅保留可观测性写 (probe 失败计数 + relay 归因
+        + note_success), 这些不改出口选择。节点缺失/不健康 -> 503; 拨号失败 ->
+        502; 均不得落到其它节点。
+        """
+        # fail-closed (2026-12-04): 空 token = 凭据格式损坏 (如被截断的
+        # "clash-export__node_")。此时「想要哪个出口」未知 —— 静默普通路由会
+        # 把请求换到任意出口; 显式 503 让上游立即发现凭据问题。
+        if not pinned_node:
+            self._record_attempts(1)
+            raise UpstreamFailoverError(
+                ERR_POOL_EXHAUSTED,
+                "Empty pinned node token; refusing to route as normal "
+                "(fail-closed, pinned semantics)",
+            )
+        node = await asyncio.to_thread(self.storage.get_node, pinned_node)
+        if not node or node.status == HealthStatus.DISABLED.value:
+            self._record_attempts(1)
+            raise UpstreamFailoverError(
+                ERR_POOL_EXHAUSTED,
+                f"Pinned node {pinned_node} not found in pool",
+            )
+        if node.status not in (HealthStatus.HEALTHY.value, HealthStatus.DEGRADED.value,
+                               HealthStatus.HALF_OPEN.value):
+            self._record_attempts(1)
+            raise UpstreamFailoverError(
+                ERR_NO_HEALTHY_TARGET,
+                f"Pinned node {pinned_node} is {node.status}; refusing to fail over "
+                "to a different exit (pinned semantics)",
+            )
+        try:
+            streams = await asyncio.wait_for(
+                self.connect_upstream_adaptive(
+                    node=node, target_host=target_host, target_port=target_port,
+                    allow_emergency_bridge=False,
+                ),
+                timeout=self.attempt_timeout,
+            )
+        except Exception as exc:
+            # 可观测性: 失败喂断路器 (与常规路径同规), 但绝不换节点。
+            try:
+                await _to_thread_lock_safe(
+                    self.storage.update_probe_result, ProbeResult(
+                        node_name=node.name,
+                        success=False,
+                        error=f"pinned_connect_failed: {exc}"[:120],
+                    )
+                )
+            except Exception as probe_err:
+                print(f"[-] Probe-result write failed for pinned {node.name}: {probe_err}")
+            self._record_attempts(1)
+            # 2026-11-23 G2 同口径: 内部细节只落日志, 不进客户端响应体。
+            logger.error("pinned upstream %s connect failed for %s: %s",
+                         node.name, target_host, exc)
+            raise UpstreamFailoverError(
+                ERR_NO_HEALTHY_TARGET,
+                f"Pinned node {node.name} connect failed; no failover (pinned semantics)",
+            )
+        self._record_attempts(1)
+        try:
+            self.isolator.note_success(node.name)
+        except Exception as note_err:
+            print(f"[-] Isolator note_success failed for {node.name}: {note_err}")
+        self._record_relay(f"pinned:{node.name}", node.name, f"{target_host}:{target_port}")
+        return node, streams[0], streams[1]
+
+    async def _steer_node_universe(self) -> set:
+        """steering 收紧用的节点全集 (60s 缓存, 全表读走线程避免卡事件环)。
+
+        仅用于「universe - good」求未验证集; 取不到时返回旧缓存, 空集会让
+        gateway 退化为仅排除已知坏 (不制造空候选)。"""
+        now = time.monotonic()
+        ts, cached = self._steer_universe_cache
+        if cached and now - ts < 60.0:
+            return cached
+        try:
+            # 2026-12-05 性能: 用 TTL 快照 (list_nodes_snapshot 自带 data_version
+            # 跨进程护栏) 代替每分钟一次全表读 + 1626 个 ProxyNode 反序列化。
+            nodes = await asyncio.to_thread(self.storage.list_nodes_snapshot)
+            cached = {n.name for n in nodes}
+        except Exception as exc:
+            logger.debug("steer universe refresh failed: %s", exc)
+        self._steer_universe_cache = (now, cached or set())
+        return self._steer_universe_cache[1]
+
     async def _open_upstream(
         self,
         account_id: str,
@@ -514,6 +842,7 @@ class ForwardProxyGateway:
         force_rebind: bool = False,
         region_strict: bool = False,
         bind_persist: bool = False,
+        pinned_node: Optional[str] = None,
     ):
         """
         Opens the upstream SOCKS5 tunnel for an account, bounded by `max_attempts` (R1).
@@ -528,7 +857,19 @@ class ForwardProxyGateway:
         host takes all of its listeners down in one sweep (R3). When the budget is spent,
         the account's durable binding is moved to a healthy node (R2) so the *next* request
         succeeds even if this one cannot.
+
+        pinned_node (2026-12-04 clash 导出中继): 非空时完全绕过粘性绑定/steer/重试
+        换节点/rehome —— 只拨该节点一次, 失败直接报错。逐节点独立出口语义下, 静默
+        换出口 = 数据面谎言, 严禁。
         """
+        # fail-closed (2026-12-04): `is not None` 而非 truthy —— 空 token
+        # (凭据含 node_ 但值为空, 如 "clash-export__node_") 也必须走 pinned
+        # 路径并显式报错, 绝不能静默降级为普通 acquire 路由 (那会把「钉住某
+        # 节点」的请求偷换到任意出口)。
+        if pinned_node is not None:
+            return await self._open_pinned_upstream(
+                pinned_node, target_host, target_port, service,
+            )
         excluded: set = set()
         last_err: Optional[Exception] = None
         attempts = 0
@@ -540,13 +881,28 @@ class ForwardProxyGateway:
         target_cls = classify_target(target_host)
         # 热路径读预计算缓存 (二轮 review): bad_nodes() 每请求 O(N) 全表扫描,
         # 缓存由探活循环每轮 refresh, 轮内新鲜度足够 (TTL 自适应覆盖轮长)。
-        steer_bad: set = self.target_health.cached_bad_nodes(target_cls) if target_cls else set()
+        steer_bad: set = set()
+        if target_cls:
+            bad = self.target_health.cached_bad_nodes(target_cls)
+            good = (self.target_health.cached_good_nodes(target_cls)
+                    if self._steer_verified_only else set())
+            if self._steer_verified_only and len(good) >= self._steer_min_verified:
+                # 2026-12-05 ②: 候选收紧为该类实测可达集。未探活的 unbound 节点
+                # 一并排除 —— 宁可留在(或回到)绑定节点, 也不换成未验证出口。
+                steer_bad = bad | (await self._steer_node_universe() - good)
+            else:
+                # 证据不足 (冷启动首轮/覆盖过低/开关关闭): 只排除已知坏, 与原行为一致。
+                steer_bad = bad
 
         for attempt in range(self.max_attempts):
             if attempt > 0 and self.retry_backoff > 0:
                 await asyncio.sleep(self.retry_backoff)
 
-            lease = await asyncio.to_thread(
+            # 2026-12-05: acquire 持久化是单条记录 (batch_save_allocations 单条
+            # = 单事务全有或全无), 阶梯 re-entrant 且 router 内无内存副作用,
+            # locked 抖动时整调用重试 = 同一约束集再来一次分配, 语义等价;
+            # attempt 语义 (force_rebind/exclude_transient) 保持不变。
+            lease = await _to_thread_lock_safe(
                 self.router.acquire_for_account,
                 account_id=account_id,
                 region=region,
@@ -564,7 +920,7 @@ class ForwardProxyGateway:
                 # 降级: 目标类坏节点占满候选 (如整个 us-west 池对该类失联) ->
                 # 无引导重试。宁可走坏出口, 绝不 503 —— 坏出口上目标类之外的
                 # 流量仍可用, 且探活恢复后自动回到绑定节点。
-                lease = await asyncio.to_thread(
+                lease = await _to_thread_lock_safe(
                     self.router.acquire_for_account,
                     account_id=account_id,
                     region=region,
@@ -621,56 +977,63 @@ class ForwardProxyGateway:
                 last_err = exc
                 excluded.add(node.name)
 
-                # 阻塞 sqlite 写移出事件环 (二轮 review #2): 失败路径在 3000 并发下
-                # 每次写库都是一次全事件环停顿; rehome 内部含写锁与多表事务, 同理。
-                # 三轮 review #2: 此写裸露时一次 sqlite 抖动会从 except 块直接炸出
-                # retry 循环 -> 请求 502 而不是换下一节点。失败路径的观测写必须
-                # 与业务重试解耦: 写失败只丢观测, 不杀 failover。
-                try:
-                    _, event = await asyncio.to_thread(
-                        self.storage.update_probe_result, ProbeResult(
-                            node_name=node.name,
-                            success=False,
-                            error=f"gateway_connect_failed: {exc}"[:120],
-                        )
-                    )
-                except Exception as probe_err:
-                    print(f"[-] Probe-result write failed for {node.name} (failover continues): {probe_err}")
+                # 2026-11-27 反馈抑制 (临时缓解): mesh 节点 + 抑制开启时跳过
+                # 本轮全部三步 (探活写库/隔离器/重绑), 健康判定只留给 prober。
+                _suppress_mesh_feedback = SUPPRESS_MESH_FEEDBACK and _is_mesh_host(node.host)
+                if _suppress_mesh_feedback:
                     event = None
-
-                # R3: a connection-layer failure is a host-level signal, not a port-level
-                # one. The isolator decides whether this collapses the whole domain, but
-                # only once the node's own circuit breaker has confirmed a DEAD transition
-                # (a single failed dial is not a host failure).
-                domain_result: Dict[str, object] = {"action": "no_isolator"}
-                if self.isolator is not None:
+                    domain_result: Dict[str, object] = {"action": "suppressed_mesh_feedback"}
+                else:
+                    # 阻塞 sqlite 写移出事件环 (二轮 review #2): 失败路径在 3000 并发下
+                    # 每次写库都是一次全事件环停顿; rehome 内部含写锁与多表事务, 同理。
+                    # 三轮 review #2: 此写裸露时一次 sqlite 抖动会从 except 块直接炸出
+                    # retry 循环 -> 请求 502 而不是换下一节点。失败路径的观测写必须
+                    # 与业务重试解耦: 写失败只丢观测, 不杀 failover。
                     try:
-                        # report_unreachable 内部含 isolator 锁 + 多表事务 (可能触发
-                        # 全域 mark_dead + rehome), 同为阻塞调用, 移出事件环。
-                        domain_result = await asyncio.to_thread(
-                            self.isolator.report_unreachable,
-                            node.name,
-                            reason="gateway_connect_failed",
-                            confirmed_dead=bool(
-                                event and event.to_state == HealthStatus.DEAD.value
-                            ),
+                        _, event = await _to_thread_lock_safe(
+                            self.storage.update_probe_result, ProbeResult(
+                                node_name=node.name,
+                                success=False,
+                                error=f"gateway_connect_failed: {exc}"[:120],
+                            )
                         )
-                    except Exception as isolation_err:
-                        print(f"[-] Failure-domain isolation error for {node.name}: {isolation_err}")
+                    except Exception as probe_err:
+                        print(f"[-] Probe-result write failed for {node.name} (failover continues): {probe_err}")
+                        event = None
 
-                # Per-node circuit trip still drains that node's own bindings when the
-                # domain did not trip (e.g. a genuinely single broken listener).
-                if (
-                    domain_result.get("action") != "isolated"
-                    and event
-                    and event.to_state == HealthStatus.DEAD.value
-                    and self.router
-                ):
-                    try:
-                        # 同 #2: rehome 含写锁事务, 移出事件环
-                        await asyncio.to_thread(self.router.rehome_leases_for_node, node.name)
-                    except Exception as rehome_err:
-                        print(f"[-] Error rehoming leases for {node.name} on gateway failure: {rehome_err}")
+                    # R3: a connection-layer failure is a host-level signal, not a port-level
+                    # one. The isolator decides whether this collapses the whole domain, but
+                    # only once the node's own circuit breaker has confirmed a DEAD transition
+                    # (a single failed dial is not a host failure).
+                    domain_result: Dict[str, object] = {"action": "no_isolator"}
+                    if self.isolator is not None:
+                        try:
+                            # report_unreachable 内部含 isolator 锁 + 多表事务 (可能触发
+                            # 全域 mark_dead + rehome), 同为阻塞调用, 移出事件环。
+                            domain_result = await asyncio.to_thread(
+                                self.isolator.report_unreachable,
+                                node.name,
+                                reason="gateway_connect_failed",
+                                confirmed_dead=bool(
+                                    event and event.to_state == HealthStatus.DEAD.value
+                                ),
+                            )
+                        except Exception as isolation_err:
+                            print(f"[-] Failure-domain isolation error for {node.name}: {isolation_err}")
+
+                    # Per-node circuit trip still drains that node's own bindings when the
+                    # domain did not trip (e.g. a genuinely single broken listener).
+                    if (
+                        domain_result.get("action") != "isolated"
+                        and event
+                        and event.to_state == HealthStatus.DEAD.value
+                        and self.router
+                    ):
+                        try:
+                            # 同 #2: rehome 含写锁事务, 移出事件环
+                            await asyncio.to_thread(self.router.rehome_leases_for_node, node.name)
+                        except Exception as rehome_err:
+                            print(f"[-] Error rehoming leases for {node.name} on gateway failure: {rehome_err}")
 
         self._record_attempts(max(attempts, 1))
         try:
@@ -779,11 +1142,15 @@ class ForwardProxyGateway:
                 force_rebind=route_ctx.force_rebind,
                 region_strict=route_ctx.region_strict,
                 bind_persist=route_ctx.bind_persist,
+                pinned_node=route_ctx.pinned_node,
             )
         except NoPoolNodesError:
             # 2026-11-23 G2: 死代码通道审计发现 —— NoPoolNodesError 全仓无 raise
             # (池耗尽实际走 UpstreamFailoverError/ERR_POOL_EXHAUSTED), 保留 catch
             # 但响应给稳定短语不再透传 {pool_err} (防未来触发时外泄内部串)。
+            # 2026-11-28 review P2: 类保留 —— catch 通道是池耗尽的防御性语义
+            # (万一未来 acquire 改抛它, 503 响应仍正确), 删除反而放大未来改动
+            # 风险; 已在注释中声明现状, 不作为维护负担。
             await self._write_and_close(client_writer, self._error_response(
                 "503 Service Unavailable",
                 f"X-TetherPool-Error: {ERR_POOL_EXHAUSTED}\r\nContent-Type: text/plain\r\n\r\n"
@@ -810,6 +1177,8 @@ class ForwardProxyGateway:
 
         The username half is routing metadata (account/region/...) and stays free-form;
         only the password half is the shared secret. Header absent -> reject.
+        比较逻辑共享化 (2026-11-28 review P2): core/auth_utils.secret_eq 单一实现,
+        与 api `_tok_eq` 同源。
         """
         if not auth_header or not auth_header.lower().startswith("basic "):
             return False
@@ -818,11 +1187,7 @@ class ForwardProxyGateway:
         except Exception:
             return False
         presented = decoded.split(":", 1)[1] if ":" in decoded else ""
-        # bytes 比较: compare_digest 对含非 ASCII (U+FFFD 替换符) 的 str 抛 TypeError,
-        # 会让畸形 auth 头绕过 407 路径静默断连。
-        return hmac.compare_digest(
-            presented.encode("utf-8", "replace"), (self.password or "").encode("utf-8")
-        )
+        return secret_eq(presented, self.password or "")
 
     async def handle_client(self, client_reader: asyncio.StreamReader, client_writer: asyncio.StreamWriter):
         peer = client_writer.get_extra_info("peername")
@@ -911,13 +1276,16 @@ class ForwardProxyGateway:
                             )[:40]
                         except Exception:
                             presented_user = "<b64-error>"
-                    logger.warning(
-                        "gateway auth rejected: peer=%s target=%s user=%s",
+                    # 2026-12-05: 溯源字段升级 —— source port (与 netstat/lsof 关联
+                    # 定位本机调用方进程) + method + 截断 UA; 首见详单, 重复计数聚合,
+                    # 防周期探测/扫描无界刷日志。鉴权边界不变: 仍然 407 + close。
+                    self._record_auth_reject(
                         client_ip,
-                        # 2026-11-19 review P2: target 与 user 同样可注入换行
-                        # (裸 \n 不被 \r\n split 捕获), 一律过可打印过滤
-                        self._safe_log_target(target),
-                        presented_user or "<none>",
+                        peer[1] if peer else None,
+                        method,
+                        target,
+                        presented_user,
+                        headers_dict.get("user-agent", ""),
                     )
                     if method.upper() == "CONNECT":
                         resp = b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"tetherpool\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -1061,7 +1429,9 @@ class ForwardProxyGateway:
         except Exception as e:
             # 2026-11-19 review P3: print 改 logger (数据面诊断进统一日志管道,
             # 且 {e} 可能内嵌请求原文, logging 的转义路径比裸 print 稳)
-            logger.error("Gateway client error (%s): %s", client_ip, e)
+            # 2026-11-28 review P2: 外层兜底补 exc_info —— 意外异常 (含 fd 泄漏类)
+            # 无栈无从定位。
+            logger.error("Gateway client error (%s): %s", client_ip, e, exc_info=True)
         finally:
             # Every exit path (early returns included) must release the client socket.
             try:
@@ -1120,6 +1490,19 @@ class ForwardProxyGateway:
                 raise
             except Exception as exc:
                 logger.warning("relay summary error: %s", exc)
+            try:
+                # 2026-12-05: auth 拒绝聚合摘要 (同节奏一条, 防刷日志);
+                # 仅窗口内有拒绝才输出。
+                ar = self.auth_reject_summary()
+                if ar["rejected"]:
+                    logger.warning(
+                        "auth reject summary %ss: rejected=%d top=%s",
+                        ar["window_seconds"], ar["rejected"], ar["top"],
+                    )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("auth reject summary error: %s", exc)
 
     async def _metrics_flush_loop(self):
         """把内存里的直方图缓冲批量落库 (5s 一批); 失败时回灌并封顶防膨胀。"""
@@ -1131,15 +1514,27 @@ class ForwardProxyGateway:
         if not self._metrics_buffer:
             return
         entries, self._metrics_buffer = self._metrics_buffer, []
-        try:
-            # 2026-11-19 review P1: 批量落库 (可达 5 万条) 曾直接跑在事件环上,
-            # 与 prober 争 SQLite 锁时会卡住全部 relay 连接 —— 移入线程。
-            await asyncio.to_thread(self.storage.incr_metrics, entries)
-        except Exception as exc:
-            logger.error("Failed to flush gateway metrics: %s", exc)
-            self._metrics_buffer = entries + self._metrics_buffer
-            if len(self._metrics_buffer) > 50000:
-                del self._metrics_buffer[:len(self._metrics_buffer) - 50000]
+        delay = 0.25
+        for attempt in range(3):
+            try:
+                # 2026-11-19 review P1: 批量落库 (可达 5 万条) 曾直接跑在事件环上,
+                # 与 prober 争 SQLite 锁时会卡住全部 relay 连接 —— 移入线程。
+                await asyncio.to_thread(self.storage.incr_metrics, entries)
+                return
+            except Exception as exc:
+                # 2026-12-05: 探活/刷新区并发写时 database is locked 瞬时抖动,
+                # 整批回灌会等到下个 5s 周期才再试 —— 加重锁竞争。锁类错误
+                # 短退避原地重试, 其它错误立即回灌。
+                if attempt < 2 and ("locked" in str(exc).lower() or "busy" in str(exc).lower()):
+                    await asyncio.sleep(delay)
+                    delay *= 2
+                    continue
+                logger.error("Failed to flush gateway metrics (%d entries, attempt %d): %s",
+                             len(entries), attempt + 1, exc)
+                break
+        self._metrics_buffer = entries + self._metrics_buffer
+        if len(self._metrics_buffer) > 50000:
+            del self._metrics_buffer[:len(self._metrics_buffer) - 50000]
 
     async def _target_probe_loop(self):
         """
@@ -1156,32 +1551,139 @@ class ForwardProxyGateway:
             try:
                 # 2026-11-19 review P1: 全表读移出事件环 (与 prober 争锁可达秒级)
                 nodes = await asyncio.to_thread(self.storage.list_nodes)
-                healthy = [n for n in nodes
-                           if n.status == HealthStatus.HEALTHY.value]
+                healthy_all = [n for n in nodes
+                               if n.status == HealthStatus.HEALTHY.value]
                 # 内存卫生: 已删/退役节点的 (node, class) 条目永远不会再被
                 # record/TTL 触达, 每轮裁剪一次 (数据流 review 2026-11-14)。
-                self.target_health.prune({n.name for n in healthy})
+                # 用全量 healthy 集裁剪 (而非探测子集): 未绑定的历史条目按 TTL
+                # 自然过期, 不因 scope 收窄被误删后再探测。
+                self.target_health.prune({n.name for n in healthy_all})
+                if self.target_probe_scope == "bound":
+                    # 2026-12-05 负载治理: steer 只对承载账号的节点有意义。
+                    bound = await asyncio.to_thread(self.storage.list_bound_node_names)
+                    healthy = [n for n in healthy_all if n.name in bound]
+                else:
+                    healthy = healthy_all
+                if not healthy:
+                    logger.debug("target probe: no eligible nodes (scope=%s), skip round",
+                                 self.target_probe_scope)
+                    await asyncio.sleep(0)
+                    continue
+                round_ok: Dict[str, int] = {}
+                round_fail: Dict[str, int] = {}
+                round_skip: Dict[str, int] = {}
+                round_errs: "collections.Counter[str]" = collections.Counter()
                 for cls, url in TARGET_CLASS_CANARIES.items():
-                    async def _one(node: ProxyNode):
+                    async def _one(node: ProxyNode, cls=cls, url=url):
+                        # 慢性坏退避 (2026-12-05): 已判坏且未到重检时刻的
+                        # (node,class) 沿用上轮判决, 不再每轮白烧 8s 超时 ——
+                        # 91 个绑定节点对 google/openai 单向阻断, 每轮 25-30s
+                        # 探测全是噪声; 判决在 hold_until 前保持, steering 不放行。
+                        if not self.target_health.should_probe(node.name, cls):
+                            round_skip[cls] = round_skip.get(cls, 0) + 1
+                            return
                         async with sem:
                             res = await prober.probe_target_service(node, url)
                         self.target_health.record(node.name, cls, res.success, res.error or "")
+                        if res.success:
+                            round_ok[cls] = round_ok.get(cls, 0) + 1
+                        else:
+                            round_fail[cls] = round_fail.get(cls, 0) + 1
+                            # 聚合同类错误签名: 系统性故障 (依赖/代码/网络) 会
+                            # 表现为成千上万条同字符串失败, 这是"静默全灭"的探针。
+                            round_errs[(res.error or "unknown")[:80]] += 1
 
                     # return_exceptions: 单个探测异常不得吞掉本轮其余结果 (un-awaited 孤儿任务教训)
                     await asyncio.gather(*[_one(n) for n in healthy], return_exceptions=True)
                 counts = self.target_health.bad_counts()
+                # 轮末释放探活 client 池 (2026-12-05 内存治理): 每节点 1 个
+                # AsyncClient 常驻连接池, 412 个约 100MB, 而两轮之间的空闲期
+                # 占一半时间。close_clients 只关本循环专属 Prober 的池, 下一轮
+                # 重建 (共享 SSL ctx, 单价极低)。实测: 轮末 fd 496→~105;
+                # RSS 峰值 169MB→次轮 162MB 复用 (HWM 173MB 不涨) —— glibc
+                # 不整页归还, 但堆内复用, 不再跨轮累积。
+                await prober.close_clients()
                 # TTL 自适应 (二轮 review): 轮长 > TTL 时 bad 记录在下一轮判定前就
                 # 过期, steering 恒空。按实测轮长放宽 TTL, 并重算热路径坏集缓存。
                 self.target_health.note_round_duration(time.monotonic() - round_start)
-                self.target_health.refresh_bad_cache()
+                # 2026-12-05 ③: 整轮 verdict 可疑 (启动竞争/瞬时网络黑洞: 失败占比
+                # >=50%, 或单一签名占失败 >=80% 且 >=20 例) 时不写盘 —— 持久化的
+                # 唯一价值是跨重启延续真实退避, 污染轮次写盘只会让下次重启继承更差
+                # 的判决 (实测启动竞争轮 bad 81->101)。运行期缓存照旧, 磁盘保持
+                # 上一轮健康快照; 与下方告警护栏同一判据。
+                _tp = sum(round_ok.values()) + sum(round_fail.values())
+                _tf = sum(round_fail.values())
+                # 不落盘的两种情形: ① 启动后首轮 (竞争期假失败, 实测 ~280 Timeout)
+                # ② 失败占比 >=50% (疑系统性故障, 整轮 verdict 不可信)。
+                # 注意不能用"单一签名占 80%"判据: 本池慢性坏节点本来就全是
+                # Timeout 签名 (约 240/957), 该判据会让每轮都不可信 -> 持久化失效。
+                _round_untrusted = self._target_first_probe or (_tp >= 20 and _tf / _tp >= 0.5)
+                self.target_health.refresh_bad_cache(persist=not _round_untrusted)
+                self._target_first_probe = False
+                # 2026-12-05 ②: 每轮打印已验集规模 (steering 收紧的可用候选);
+                # 1 行/5min, 让"是否在只换已验证节点"可审计, 不靠读代码。
+                if self._steer_verified_only:
+                    logger.info(
+                        "target-health verified sets: google=%d openai=%d claude=%d "
+                        "(scope=%s, min_verified=%d)",
+                        len(self.target_health.cached_good_nodes("google")),
+                        len(self.target_health.cached_good_nodes("openai")),
+                        len(self.target_health.cached_good_nodes("claude")),
+                        self.target_probe_scope, self._steer_min_verified)
+                round_elapsed = time.monotonic() - round_start
+                total_probes = sum(round_ok.values()) + sum(round_fail.values())
+                total_fails = sum(round_fail.values())
                 if counts != self._target_last_bad:
                     logger.info(
                         "target-health transition: bad=%s (was=%s) "
-                        "[classes: google/openai/claude, interval=%ss, round=%.0fs]",
-                        counts, self._target_last_bad, int(self.target_probe_interval),
-                        time.monotonic() - round_start,
+                        "[classes: google/openai/claude, scope=%s nodes=%d, skipped=%d, "
+                        "interval=%ss, round=%.0fs]",
+                        counts, self._target_last_bad, self.target_probe_scope,
+                        len(healthy), sum(round_skip.values()),
+                        int(self.target_probe_interval),
+                        round_elapsed,
                     )
                     self._target_last_bad = counts
+                # 2026-12-05 review 静默失效护栏: is_permanent_redirect 事故期间
+                # 每次探测都 AttributeError, 但只有坏集从 {} 变满时才打一条
+                # transition, 之后数月零输出。现在每轮聚合:
+                #   - 失败占比 >=50% -> ERROR (含最高频错误签名), 5 分钟内可见;
+                #   - 单一签名占失败 >=80% -> WARNING (系统性故障特征: 依赖删属性/
+                #     证书失效/路由黑洞, 与真实个别节点故障区分);
+                #   - 其余每小时一条 INFO 心跳, 证明循环活着、steering 数据新鲜。
+                top_err, top_n = (round_errs.most_common(1) or [("", 0)])[0]
+                # top3 一起打: 单一签名告警时还需要看次高频是什么 (e.g. 大部分
+                # Timeout + 少量 403 与"全是同一异常"是两种不同事故)。
+                top3 = ", ".join(f"{e!r}x{n}" for e, n in round_errs.most_common(3)) or "-"
+                if total_probes >= 20 and total_fails / total_probes >= 0.5:
+                    logger.error(
+                        "target probe ANOMALY: %d/%d failed (%.0f%%) round=%.0fs "
+                        "top=[%s] — steering 不可信, 疑系统性故障",
+                        total_fails, total_probes,
+                        100.0 * total_fails / total_probes, round_elapsed, top3,
+                    )
+                    self._target_last_beat = time.time()
+                elif total_fails >= 20 and top_n >= 0.8 * total_fails:
+                    # 同一签名 1h 内只报一次 (见 __init__ 的 _target_last_sig);
+                    # 签名变化说明故障模式换了, 立即再报。
+                    if top_err != self._target_last_sig or \
+                            time.time() - self._target_sig_ts >= 3600:
+                        logger.warning(
+                            "target probe systematic failure suspected: %d/%d failed, "
+                            "%d hits on %r (round=%.0fs) top=[%s]",
+                            total_fails, total_probes, top_n, top_err, round_elapsed, top3,
+                        )
+                        self._target_last_sig = top_err
+                        self._target_sig_ts = time.time()
+                    self._target_last_beat = time.time()
+                elif time.time() - self._target_last_beat >= 3600:
+                    per_class = ", ".join(
+                        f"{c}={round_ok.get(c, 0)}/{round_ok.get(c, 0) + round_fail.get(c, 0)}"
+                        for c in TARGET_CLASS_CANARIES)
+                    logger.info(
+                        "target probe round: ok %s (nodes=%d, round=%.0fs, bad=%s)",
+                        per_class, len(healthy), round_elapsed, counts)
+                    self._target_last_beat = time.time()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -1215,8 +1717,8 @@ class ForwardProxyGateway:
         if self.target_probe_interval > 0:
             self._target_probe_task = asyncio.create_task(self._target_probe_loop())
             self._target_probe_task.add_done_callback(_task_done_callback("target_probe"))
-            logger.info("Target-health probing every %ss (classes=%s, concurrency=%d)",
-                        int(self.target_probe_interval),
+            logger.info("Target-health probing every %ss (scope=%s, classes=%s, concurrency=%d)",
+                        int(self.target_probe_interval), self.target_probe_scope,
                         ",".join(TARGET_CLASS_CANARIES), self.target_probe_concurrency)
         self._metrics_task = asyncio.create_task(self._metrics_flush_loop())
         self._metrics_task.add_done_callback(_task_done_callback("metrics_flush"))
@@ -1238,6 +1740,14 @@ class ForwardProxyGateway:
                 except (asyncio.CancelledError, Exception):
                     pass
                 setattr(self, task_attr, None)
+        # 2026-11-28 review P2: fire-and-forget 的 midstream 反馈任务同样回收,
+        # 不再只靠 loop teardown 兜底。
+        bg = list(getattr(self, "_bg_tasks", ()))
+        for t in bg:
+            t.cancel()
+        if bg:
+            await asyncio.gather(*bg, return_exceptions=True)
+            self._bg_tasks.clear()
         if self.server:
             self.server.close()
             await self.server.wait_closed()
@@ -1248,6 +1758,10 @@ async def main():
         level=os.environ.get("GATEWAY_LOG_LEVEL", "INFO").upper(),
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
+    # 探活每请求一行 httpx INFO ("HTTP Request: CONNECT ...") 曾占日志 99%
+    # (20k 行样本中 19,920 行), 1h ~41MB 无信息量写盘。降到 WARNING。
+    for _noisy in ("httpx", "httpcore"):
+        logging.getLogger(_noisy).setLevel(logging.WARNING)
     storage = Storage()
     router = Router(storage)
     isolator = FailureDomainIsolator(storage, router)

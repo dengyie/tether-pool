@@ -4,6 +4,8 @@ core/prober.py - Asynchronous dual-stack health prober with Circuit Breaker Inte
 
 import asyncio
 import collections
+import ipaddress
+import os
 import datetime
 import ssl
 import time
@@ -16,6 +18,29 @@ from core.circuit import CircuitBreaker
 from core.target_health import validate_probe_target
 
 DEFAULT_TIMEOUT = 12.0
+
+# Mesh nodes have no direct route from tebi (no-tun): probes must go
+# through the mesh-chain gateway (SOCKS5 userinfo = node name, see
+# gateway/mesh_chain_proxy.py). Mirrors gateway server.py _is_mesh_host.
+# 2026-12-04 fix: the 12-03 perf rewrite dropped this wiring and all
+# 290 mesh nodes timed out. Restored again 2026-12-04 after the
+# exportscore edit (based on a stale copy) dropped it a second time.
+_MESH_NETWORK = ipaddress.ip_network(os.environ.get("IP_POOL_MESH_NETWORK", "10.144.144.0/24"))
+_MESH_CHAIN_PROXY = os.environ.get("IP_POOL_MESH_CHAIN_PROXY", "127.0.0.1:11081")
+
+
+def _is_mesh_node(node) -> bool:
+    try:
+        return ipaddress.ip_address(node.host) in _MESH_NETWORK
+    except ValueError:
+        return False
+
+
+def proxy_url_for_node(node) -> str:
+    if _is_mesh_node(node):
+        return f"socks5h://{node.name}@{_MESH_CHAIN_PROXY}"
+    return f"socks5h://{node.host}:{node.port}"
+
 PROBE_URL_V4 = "https://api.ipify.org"
 PROBE_URL_CF_TRACE = "https://cloudflare.com/cdn-cgi/trace"
 
@@ -196,6 +221,17 @@ class Prober:
                 latency_ms=0.0,
                 error="admin_disabled_probe_skipped"
             )
+        # 2026-12-05: 冻结节点非 force 一律不探 (janitor 降频语义的落地)。
+        # 实测遗漏: 全量轮过滤了 frozen, 但病号/cooldown canary 路径没有 —— 冻结
+        # 46s 后就被 canary 迁成 half_open (状态与标签打架), 且空烧 12s 超时。
+        # 复核走 janitor thaw (解冻后清退避锚点) 或管理员 force 探活。
+        if not force and "frozen" in (node.tags or []):
+            return ProbeResult(
+                node_name=node.name,
+                success=False,
+                latency_ms=0.0,
+                error="janitor_frozen_probe_skipped"
+            )
         # Check circuit breaker cooldown if node is DEAD
         is_canary = (not force) and node.status == HealthStatus.HALF_OPEN.value
         if not force and node.status == HealthStatus.DEAD.value:
@@ -240,7 +276,7 @@ class Prober:
             except ValueError:
                 pass  # 锚点解析失败按无锚点处理, 照常探测
 
-        proxy_url = f"socks5h://{node.host}:{node.port}"
+        proxy_url = proxy_url_for_node(node)
 
         # Choose primary probe URL (node-level override -> egress-type ladder)
         target_url, is_cf_trace = select_probe_target(node)
@@ -333,17 +369,29 @@ class Prober:
                 # 锚点被偶然探活抖动清掉、驱逐倒计时被打断。
                 nodes = [n for n in nodes if "frozen" not in n.tags]
         sem = asyncio.Semaphore(concurrency)
+        # Mesh probes all funnel through the single mesh-chain gateway +
+        # EasyTier SOCKS5 hop, which saturates under burst concurrency
+        # (measured 2026-12-04: x5 ok, x24+ all 12s timeouts while curl
+        # through the same chain succeeded). Cap mesh concurrency so a
+        # sick mesh segment cannot keep itself sick via overload.
+        mesh_sem = asyncio.Semaphore(int(os.environ.get("IP_POOL_MESH_PROBE_CONCURRENCY", "6")))
+
+        async def _probe_guarded(node: ProxyNode) -> ProbeResult:
+            try:
+                return await self.probe_node(node, retries=1, force=force)
+            except Exception as exc:
+                return ProbeResult(
+                    node_name=node.name,
+                    success=False,
+                    error=f"worker_exception: {exc}"[:120]
+                )
 
         async def _worker(node: ProxyNode) -> ProbeResult:
             async with sem:
-                try:
-                    return await self.probe_node(node, retries=1, force=force)
-                except Exception as exc:
-                    return ProbeResult(
-                        node_name=node.name,
-                        success=False,
-                        error=f"worker_exception: {exc}"[:120]
-                    )
+                if _is_mesh_node(node):
+                    async with mesh_sem:
+                        return await _probe_guarded(node)
+                return await _probe_guarded(node)
 
         tasks = [_worker(node) for node in nodes]
         results = await asyncio.gather(*tasks)
@@ -358,19 +406,30 @@ class Prober:
             validate_probe_target(target_url)
         except ValueError as exc:
             return ProbeResult(node_name=node.name, success=False, error=str(exc))
-        proxy_url = f"socks5h://{node.host}:{node.port}"
+        proxy_url = proxy_url_for_node(node)
         start_t = time.perf_counter()
         try:
             client = self._get_client(proxy_url, timeout=self.timeout, follow_redirects=False)
-            resp = await client.get(
-                target_url,
-                headers={
-                    "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
-                }
+            # probe_node 一直有 wait_for 总预算, target 探活却只靠 httpx 的
+            # connect/read/write 分项 timeout —— 单项 8s 可叠加成数十秒,
+            # 一轮 1200 次探测的总时长不可控 (轮长/间隔失衡的复发面)。
+            # 与 probe_node 同口径包一层硬预算。
+            resp = await asyncio.wait_for(
+                client.get(
+                    target_url,
+                    headers={
+                        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
+                    }
+                ),
+                timeout=self.timeout + 1.0,
             )
             latency = round((time.perf_counter() - start_t) * 1000, 1)
 
-            if resp.is_redirect or resp.is_permanent_redirect:
+            # httpx 0.28 移除了 Response.is_permanent_redirect; 旧写法在
+            # 200/4xx/5xx 响应上短路失败 → AttributeError, target 探活全灭
+            # (2026-12-05 实锤: 池内 1255~1332/1311 节点被判 bad, 系统空转)。
+            # is_redirect 语义即 3xx + Location, 保留原判定不变。
+            if resp.is_redirect:
                 return ProbeResult(
                     node_name=node.name,
                     success=False,
@@ -401,10 +460,16 @@ class Prober:
             )
         except Exception as e:
             latency = round((time.perf_counter() - start_t) * 1000, 1)
+            # 空串/asyncio.TimeoutError 的 str() 为空 —— 归一成可聚合的签名,
+            # 否则轮次聚合里全落 'unknown', 系统性故障反而看不出类型
+            # (2026-12-05 首轮实测: 161/168 失败被记成 'unknown')。
+            err_msg = str(e).strip()
+            if not err_msg or isinstance(e, asyncio.TimeoutError):
+                err_msg = f"Timeout (>{self.timeout}s)"
             return ProbeResult(
                 node_name=node.name,
                 success=False,
                 latency_ms=latency,
-                error=str(e)[:120]
+                error=err_msg[:120]
             )
 

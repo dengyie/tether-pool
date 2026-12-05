@@ -15,23 +15,14 @@ from typing import Tuple
 CONNECT_TIMEOUT = 10.0
 
 
-async def socks5_handshake_on_stream(
+async def _socks5_send_connect_request(
     reader: asyncio.StreamReader,
     writer: asyncio.StreamWriter,
     target_host: str,
     target_port: int,
     timeout: float = CONNECT_TIMEOUT
 ) -> None:
-    """Performs SOCKS5 auth negotiation and CONNECT command on an existing open stream."""
-    # 1. Auth negotiation (No authentication: 0x00)
-    writer.write(b"\x05\x01\x00")
-    await writer.drain()
-
-    auth_resp = await asyncio.wait_for(reader.readexactly(2), timeout=timeout)
-    if auth_resp != b"\x05\x00":
-        raise ConnectionError(f"Upstream SOCKS5 handshake rejected: {auth_resp.hex()}")
-
-    # 2. Connect request
+    """Sends a SOCKS5 CONNECT request on an already-authenticated stream."""
     try:
         ip_v4 = socket.inet_aton(target_host)
         addr_bytes = b"\x01" + ip_v4
@@ -50,7 +41,7 @@ async def socks5_handshake_on_stream(
     writer.write(req)
     await writer.drain()
 
-    # 3. Read reply
+    # Read reply
     reply_head = await asyncio.wait_for(reader.readexactly(4), timeout=timeout)
     ver, rep, rsv, atyp = reply_head
     if rep != 0x00:
@@ -64,6 +55,26 @@ async def socks5_handshake_on_stream(
         await reader.readexactly(dlen + 2)
     elif atyp == 0x04:  # IPv6
         await reader.readexactly(16 + 2)
+
+
+async def socks5_handshake_on_stream(
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+    target_host: str,
+    target_port: int,
+    timeout: float = CONNECT_TIMEOUT
+) -> None:
+    """Performs SOCKS5 auth negotiation and CONNECT command on an existing open stream."""
+    # 1. Auth negotiation (No authentication: 0x00)
+    writer.write(b"\x05\x01\x00")
+    await writer.drain()
+
+    auth_resp = await asyncio.wait_for(reader.readexactly(2), timeout=timeout)
+    if auth_resp != b"\x05\x00":
+        raise ConnectionError(f"Upstream SOCKS5 handshake rejected: {auth_resp.hex()}")
+
+    # 2. Connect request
+    await _socks5_send_connect_request(reader, writer, target_host, target_port, timeout=timeout)
 
 
 async def socks5_connect(
@@ -84,6 +95,62 @@ async def socks5_connect(
     except BaseException:
         # BaseException 而非 Exception: attempt 超时时 wait_for 取消内层任务,
         # CancelledError(BaseException 子类) 也必须关掉已建立的 socket, 否则泄漏 fd。
+        writer.close()
+        try:
+            await writer.wait_closed()
+        except Exception:
+            pass
+        raise
+
+
+async def socks5_connect_auth(
+    proxy_host: str,
+    proxy_port: int,
+    target_host: str,
+    target_port: int,
+    username: str,
+    password: str = "",
+    timeout: float = CONNECT_TIMEOUT
+) -> Tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+    """Single-hop SOCKS5 CONNECT with username/password auth (RFC 1929).
+
+    Used for the local mesh chaining gateway (gateway/mesh_chain_proxy.py):
+    the username selects the mesh node to chain through; the password is
+    ignored by the gateway. Offers methods [0x02, 0x00]; if the server
+    picks no-auth the node selection would be silently dropped (the gateway
+    would fall back to its default node), so that is an error here.
+    """
+    reader, writer = await asyncio.wait_for(
+        asyncio.open_connection(proxy_host, proxy_port),
+        timeout=timeout
+    )
+    try:
+        # 1. Auth negotiation: offer username/password (0x02) first, no-auth (0x00) second.
+        writer.write(b"\x05\x02\x02\x00")
+        await writer.drain()
+        auth_resp = await asyncio.wait_for(reader.readexactly(2), timeout=timeout)
+        if auth_resp == b"\x05\x02":
+            user_b = username.encode("utf-8")
+            pass_b = password.encode("utf-8")
+            if len(user_b) > 255 or len(pass_b) > 255:
+                raise ValueError("SOCKS5 username/password exceed 255 bytes")
+            writer.write(b"\x01" + bytes([len(user_b)]) + user_b + bytes([len(pass_b)]) + pass_b)
+            await writer.drain()
+            sub_resp = await asyncio.wait_for(reader.readexactly(2), timeout=timeout)
+            if sub_resp != b"\x01\x00":
+                raise ConnectionError(f"Upstream SOCKS5 username/password auth rejected: {sub_resp.hex()}")
+        elif auth_resp == b"\x05\x00":
+            # Server picked no-auth: the username (node selection) would be
+            # silently dropped, so refuse rather than route via the wrong node.
+            raise ConnectionError("Upstream SOCKS5 picked no-auth; username/node selection would be lost")
+        else:
+            raise ConnectionError(f"Upstream SOCKS5 handshake rejected: {auth_resp.hex()}")
+
+        # 2. Connect request
+        await _socks5_send_connect_request(reader, writer, target_host, target_port, timeout=timeout)
+        return reader, writer
+    except BaseException:
+        # Same fd hygiene as socks5_connect: cancellation must close the socket.
         writer.close()
         try:
             await writer.wait_closed()

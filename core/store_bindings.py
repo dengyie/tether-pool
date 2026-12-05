@@ -7,7 +7,7 @@ import json
 import os
 import logging
 import threading
-from typing import List, Optional, Dict, Tuple, Any
+from typing import List, Optional, Dict, Tuple, Any, Set
 from datetime import datetime, timedelta
 from contextlib import contextmanager
 from core.models import (
@@ -471,6 +471,18 @@ class BindingStore:
                 GROUP BY node_name
             """, (service,)).fetchall()
             return {r["node_name"]: r["cnt"] for r in rows}
+
+    def list_bound_node_names(self) -> Set[str]:
+        """DISTINCT node_name 集合 (target 探活定向用, 2026-12-05):
+        目标类 steer 只对"实际承载账号"的节点有意义 —— 全池 1311 healthy ×
+        3 canary 的轮长 318~461s > 120s 间隔, 探活常驻饱和且绝大多数为噪声。
+        绑定点位 565 个, 定向后探测面砍 ~57%。"""
+        with self._get_conn() as conn:
+            rows = conn.execute(
+                "SELECT DISTINCT node_name FROM account_allocations "
+                "WHERE node_name IS NOT NULL AND node_name != ''"
+            ).fetchall()
+        return {r["node_name"] for r in rows}
 
     def count_allocations_per_exit(self, service: str) -> Dict[str, int]:
         """

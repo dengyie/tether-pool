@@ -7,6 +7,7 @@ import json
 import os
 import logging
 import threading
+import time
 from typing import List, Optional, Dict, Tuple, Any
 from datetime import datetime, timedelta
 from contextlib import contextmanager
@@ -47,6 +48,82 @@ class StorageBase:
         self._thread_local = threading.local()
         self._init_db()
 
+    def _quick_check_state_file(self) -> str:
+        return self.db_path + ".quick_check"
+
+    def _run_quick_check_fresh(self) -> str:
+        """在独立连接上执行 quick_check (不占用线程本地复用连接)。"""
+        conn = sqlite3.connect(self.db_path, timeout=10.0)
+        try:
+            row = conn.execute("PRAGMA quick_check").fetchone()
+            return row[0] if row else "unknown"
+        finally:
+            conn.close()
+
+    def _quick_check_cached(self) -> str:
+        """快速完整性体检 (非阻塞版, 2026-12-05):
+        345MB DB 上 PRAGMA quick_check 实测 92s, 同步跑在 _init_db 会让
+        :9101 晚 ~90s 才 bind —— 每次重启都放大成用户可见断流窗口。
+        改为 TTL 戳 + 后台线程: 默认 6h 内只体检一次, 其余启动直接放行;
+        戳文件兼作并发声明 (pending), 避免多个进程同时跑 92s 的扫描。
+        模式: IP_POOL_DB_QUICK_CHECK=background(默认)|startup|off。
+        """
+        logger = logging.getLogger("tetherpool.storage")
+        mode = os.environ.get("IP_POOL_DB_QUICK_CHECK", "background").strip().lower()
+        if mode == "off":
+            return "skipped"
+        ttl = float(os.environ.get("IP_POOL_QUICK_CHECK_TTL_SEC", "21600"))
+        now = time.time()
+        state_file = self._quick_check_state_file()
+        try:
+            with open(state_file, "r", encoding="utf-8") as fh:
+                stamp = json.load(fh)
+        except (OSError, ValueError):
+            stamp = {}
+        last_ts = float(stamp.get("checked_at") or 0)
+        if stamp.get("result") == "ok" and 0 <= now - last_ts < ttl:
+            return "cached-ok"
+        if stamp.get("result") == "pending" and 0 <= now - last_ts < 600:
+            return "in-progress"
+
+        def _check() -> bool:
+            started = time.monotonic()
+            try:
+                result = self._run_quick_check_fresh()
+            except Exception as exc:  # noqa: BLE001 — 体检自身失败不得抛进线程外
+                logger.error("SQLite quick_check error at startup: %s", exc)
+                result = f"error: {exc}"
+            elapsed = time.monotonic() - started
+            ok = result == "ok"
+            if ok:
+                logger.info("SQLite quick_check ok (%.1fs)", elapsed)
+            else:
+                logger.critical(
+                    "SQLite quick_check NOT ok (%.1fs): %s — DB 可能损坏, "
+                    "请从 data/snapshots/ 最近快照恢复", elapsed, result)
+            try:
+                with open(state_file, "w", encoding="utf-8") as fh:
+                    json.dump({"checked_at": time.time() if ok else 0,
+                               "result": "ok" if ok else "failed",
+                               "detail": str(result)[:200],
+                               "elapsed_sec": round(elapsed, 1)}, fh)
+            except OSError:
+                pass
+            return ok
+
+        if mode == "startup":
+            if not _check():
+                raise RuntimeError("DB integrity check failed: see startup log")
+            return "checked"
+        # 先落 pending 声明再起线程: 并发启动的其它进程/脚本看到后直接放行。
+        try:
+            with open(state_file, "w", encoding="utf-8") as fh:
+                json.dump({"checked_at": now, "result": "pending"}, fh)
+        except OSError:
+            pass
+        threading.Thread(target=_check, name="db-quick-check", daemon=True).start()
+        return "background"
+
     @contextmanager
     def _get_conn(self):
         conn = getattr(self._thread_local, "conn", None)
@@ -63,8 +140,23 @@ class StorageBase:
                 # init 线程的 5000 pragma 只作用于那一根连接, 其余连接的
                 # 实际锁等待由 connect timeout=10.0 决定, pragma 是误导)
                 conn.execute("PRAGMA busy_timeout = 10000;")
-            except sqlite3.OperationalError:
-                pass  # 只读连接/磁盘异常时不阻断建连
+                # 2026-12-05 性能 (mmap): 主库文件只读内存映射, 页由内核页缓存
+                # 共享 —— 免去每次读的 copy_to_user, 也让各线程本地连接不再各自
+                # 重复读同一批页。实测 7 天窗口 chronic GROUP BY 1.50s -> 1.09s
+                # (-27%)。WAL 页仍走普通读 (mmap 只覆盖主库文件); 映射长度自动
+                # 被文件大小封顶, 不会因库大于/小于 256MB 而报错。这里单独 try,
+                # 失败只降级为 debug —— 不做性能优化不该阻断建连。
+                try:
+                    conn.execute("PRAGMA mmap_size = 268435456;")
+                except sqlite3.OperationalError as _mmap_exc:
+                    logging.getLogger("tetherpool.storage").debug(
+                        "mmap_size unavailable on this connection: %s", _mmap_exc)
+            except sqlite3.OperationalError as e:
+                # 只读连接/磁盘异常时不阻断建连, 但不再无声降级 (2026-11-28 review
+                # P2): foreign_keys/wal_autocheckpoint/busy_timeout 任一失败都会
+                # 改变运行语义, 至少留痕一次 —— 同线程每根连接只建一次, 噪声可控。
+                logging.getLogger("tetherpool.storage").warning(
+                    "PRAGMA setup degraded on new connection: %s", e)
             self._thread_local.conn = conn
         try:
             yield conn
@@ -96,6 +188,10 @@ class StorageBase:
         with self._get_conn() as conn:
             conn.execute("PRAGMA journal_mode = WAL;")
             conn.execute("PRAGMA busy_timeout = 5000;")
+            # 启动期完整性快检 (HA 加固, 2026-11-28 review P1; 2026-12-05 改为
+            # 戳缓存 + 后台执行): 旧注释称 quick_check "毫秒级" —— 在 345MB /
+            # 1300+ 节点的 DB 上实测 1m32s, 且同步阻塞 start_server 的 bind。
+            self._quick_check_cached()
             conn.executescript("""
                 CREATE TABLE IF NOT EXISTS nodes (
                     name TEXT PRIMARY KEY,
@@ -238,7 +334,12 @@ class StorageBase:
                 CREATE INDEX IF NOT EXISTS idx_nodes_status ON nodes(status);
                 CREATE INDEX IF NOT EXISTS idx_nodes_egress ON nodes(egress_type);
                 CREATE INDEX IF NOT EXISTS idx_history_time ON probe_history(probed_at);
-                CREATE INDEX IF NOT EXISTS idx_circuit_events_node ON circuit_events(node_name);
+                -- 2026-12-05 性能: idx_circuit_events_node 全库零消费方
+                -- (metrics 走 SCAN circuit_events + nodes 主键 JOIN,
+                --  recovery_audit 全表顺序读, prune_event_tables 用 created_at),
+                -- 却让每次断路事件 INSERT 多付一次索引写, 常驻 16MB。
+                -- 老库下次启动自动清掉, 新库不再创建。
+                DROP INDEX IF EXISTS idx_circuit_events_node;
                 CREATE INDEX IF NOT EXISTS idx_circuit_events_time ON circuit_events(created_at);
                 CREATE INDEX IF NOT EXISTS idx_cooldown_lookup ON ip_cooldowns(exit_ip, target_service, cooled_until);
                 CREATE INDEX IF NOT EXISTS idx_battery_events_acc ON battery_events(account_id);
