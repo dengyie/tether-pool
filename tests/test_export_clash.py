@@ -158,3 +158,70 @@ def test_export_clash_requires_token_when_configured(client, monkeypatch):
     assert client.get("/v1/export/clash", headers={"Authorization": "Bearer wrong"}).status_code == 401
     res = client.get("/v1/export/clash", headers={"Authorization": "Bearer s3cret"})
     assert res.status_code == 200
+
+
+def test_export_clash_relay_rewrite_when_host_configured(client, monkeypatch):
+    """设 IP_POOL_EXPORT_RELAY_HOST 后: 条目改写为中继网关 HTTP 代理
+    (type=http, 网关入站是 forward-proxy 非 SOCKS5), username 是纯路由元数据
+    (dunder node_ 凭据, 网关 parse_proxy_credentials 可解析 pinned_node),
+    udp=false (网关 HTTP 入站不承载 UDP relay)。"""
+    monkeypatch.setattr(api.server, "_EXPORT_RELAY_HOST", "10.144.144.32")
+    monkeypatch.setattr(api.server, "_EXPORT_RELAY_PORT", 9101)
+    _seed(_node("relay-me", "127.0.0.1", 26704, 80, latency_ms=200))
+    res = client.get("/v1/export/clash")
+    assert res.status_code == 200
+    p = res.json()["proxies"][0]
+    assert p["server"] == "10.144.144.32"
+    assert p["port"] == 9101
+    assert p["type"] == "http"
+    assert p["udp"] is False
+    assert p["username"] == "clash-export__node_relay-me"
+
+    # 用户名必须能被网关凭据解析器还原出 pinned_node (导出↔网关契约)
+    from gateway.auth import parse_proxy_credentials
+    parsed = parse_proxy_credentials(p["username"])
+    assert parsed.pinned_node == "relay-me"
+
+
+def test_export_clash_never_leaks_gateway_password(client, monkeypatch):
+    """2026-12-04 口径: 导出体是路由元数据, 绝不携带 GATEWAY_PASSWORD ——
+    密码由 tebi 受信任 import 侧本地读取 secret 补入。即使网关密码已设,
+    响应中也无 password 字段、无明文 secret。"""
+    monkeypatch.setattr(api.server, "_EXPORT_RELAY_HOST", "10.144.144.32")
+    monkeypatch.setattr(api.server, "_EXPORT_RELAY_PORT", 9101)
+    monkeypatch.setenv("GATEWAY_PASSWORD", "gw-pass-topsecret-123")
+    _seed(_node("np", "127.0.0.1", 26704, 80, latency_ms=200))
+    res = client.get("/v1/export/clash")
+    p = res.json()["proxies"][0]
+    assert "password" not in p
+    assert "gw-pass-topsecret-123" not in res.text
+
+
+def test_export_clash_relay_rewrite_encodes_special_node_names(client, monkeypatch):
+    """编码契约: 节点名含 `__`/`%`/空格/`_`/大写时, username 里的 pinned token
+    必须被编码成 dunder 切分安全的形式, 且网关解析器能完整还原原节点名。"""
+    monkeypatch.setattr(api.server, "_EXPORT_RELAY_HOST", "10.144.144.32")
+    monkeypatch.setattr(api.server, "_EXPORT_RELAY_PORT", 9101)
+    tricky = "clash__25980 sub%033-X_9"
+    _seed(_node(tricky, "127.0.0.1", 26704, 80, latency_ms=200))
+    p = client.get("/v1/export/clash").json()["proxies"][0]
+
+    # 编码值内不得出现字面 `_` (否则 dunder 按 `node_` 前缀/`__` 切分会截断)
+    token = p["username"].split("__node_", 1)[1]
+    assert "_" not in token
+    from gateway.auth import parse_proxy_credentials
+    parsed = parse_proxy_credentials(p["username"])
+    assert parsed.pinned_node == tricky
+
+
+def test_export_clash_no_relay_rewrite_by_default(client, monkeypatch):
+    """未设 IP_POOL_EXPORT_RELAY_HOST (默认) 维持原样导出, 无凭据字段。"""
+    monkeypatch.setattr(api.server, "_EXPORT_RELAY_HOST", "")
+    monkeypatch.delenv("GATEWAY_PASSWORD", raising=False)
+    _seed(_node("direct-me", "127.0.0.1", 26704, 80, latency_ms=200))
+    p = client.get("/v1/export/clash").json()["proxies"][0]
+    assert p["server"] == "127.0.0.1"
+    assert p["port"] == 26704
+    assert p["type"] == "socks5"
+    assert "username" not in p
+    assert "password" not in p
