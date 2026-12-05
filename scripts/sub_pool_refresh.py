@@ -384,6 +384,11 @@ def normalize_source_proxies(proxies, src_idx):
             port = 0
         if not name or not server or port <= 1 or server in JUNK_SERVERS:
             continue
+        # 2026-12-03 SUB28 实证: 链式订阅 (dialer-proxy 指向源内 proxy-group,
+        # 如 Bright Data 静态 ISP 单网关 pinned-IP 型) 的 inline dialer 引用
+        # 在桥核/探活配置里不存在, mihomo -t 直接拒载整份配置 → 全池刷新失败。
+        # 摘除 inline dialer, 链式需求统一走 SUB<n>_RELAY (桥核已有代理名)。
+        p.pop("dialer-proxy", None)
         p["name"], p["server"], p["port"] = f"s{src_idx}-" + name, server, port
         out.append(p)
     return out
@@ -500,12 +505,12 @@ def main():
         print("[SUB_REFRESH_SKIP] another refresh is running", file=sys.stderr)
         return 0
     # 跨脚本写锁 (2026-11-23): sub/skyward/teleapi 都 read-modify-write 同一份
-    # huawei-bridge.yaml, 独立 flock 防不了互相丢更新。读 CFG 前获取, finally 释放。
+    # huawei-bridge.yaml, 独立 flock 防不了互相丢更新。finally 释放。
+    # 2026-12-05 临界区收缩: 以前在抓取前就取锁 -> 1300+ listener 探活(单轮
+    # 10~20min)全在锁内, 同窗口其它池刷新 busy>600s 被饿死。现在锁推到落盘前
+    # 才取(见 backup_with_rotation 之前), 网络/探活全程锁外。
     from atomic_yaml import acquire_bridge_writer_lock, release_bridge_writer_lock
-    bridge_wlock = acquire_bridge_writer_lock()
-    if bridge_wlock is None:
-        print("[SUB_REFRESH_SKIP] bridge writer lock busy >600s", file=sys.stderr)
-        return 0
+    bridge_wlock = None
     try:
         sources = _sub_sources()
         main = yaml.safe_load(CFG.read_text())
@@ -627,6 +632,19 @@ def main():
             print(f"[SUB_REFRESH_WARN] {len(alive)} alive > {slots} slots ({BASE_PORT}-{MAX_PORT}), "
                   f"truncating", file=sys.stderr)
             alive = alive[:slots]
+        import time as _t_lock
+        # 2026-12-05 临界区收缩: 抓取 + 探活(1300+ listener, 单轮 10~20min)已在
+        # 锁外完成; 这里才取 bridge-writer 写锁, 只覆盖「读 CFG -> 改 -> 写 ->
+        # mihomo -t -> 重启校验」(~20s)。原实现抓取前取锁, 同窗口其它池刷新
+        # busy>600s 被饿死(实测 pigeonw/skyward 被 SKIP)。
+        bridge_wlock = acquire_bridge_writer_lock()
+        if bridge_wlock is None:
+            print("[SUB_REFRESH_SKIP] bridge writer lock busy >600s at write phase", file=sys.stderr)
+            return 1
+        print("[LOCK] bridge writer acquired at %s (write phase)" % _t_lock.strftime("%H:%M:%S"))
+        # 锁内重读: 抓取/探活期间其它池可能已写入 huawei-bridge.yaml,
+        # 用最新快照改本命名空间, 避免整份覆盖别人的部署(丢更新)。
+        main = yaml.safe_load(CFG.read_text())
         backup_with_rotation()
 
         # 替换桥核 (sub 前缀条目)
@@ -634,7 +652,7 @@ def main():
         # s<n>- 前缀)。生产实证 778 个 sub listener 的 proxy 100% 带 sN- 前缀,
         # 中文标签只出现在 s1 命名空间 —— "【机房】/【商宽】" 裸匹配会误删其它
         # 池将来引入同名标签的代理 (另两池是本桥核共写者)。
-        is_sub = lambda name: bool(re.match(r"^s\d-", name or ""))
+        is_sub = lambda name: bool(re.match(r"^s\d+-", name or ""))
         main["proxies"] = [p for p in main["proxies"] if not is_sub(p["name"])]
         main["listeners"] = [l for l in main["listeners"] if not str(l.get("name", "")).startswith("sub-bridge-")]
         new_proxies, new_listeners, new_nodes = [], [], []
@@ -682,8 +700,23 @@ def main():
         except subprocess.TimeoutExpired:
             # 校验挂死 (mihomo -t 极端卡死): 新 CFG 已落盘但未验证, 必须回滚旧配置
             print("[SUB_REFRESH_FAIL] mihomo -t timed out (180s) -> rolling back", file=sys.stderr)
-            latest_cfg = sorted(glob.glob(str(BACKUP_DIR / "huawei-bridge.yaml.*")))[-1]
-            subprocess.run(["cp", latest_cfg, str(CFG)], timeout=30)
+            # 回滚 glob 圈定 sub 命名空间 (与下方 :713 同口径, 2026-11-28 review P1:
+            # 裸 `huawei-bridge.yaml.*` 也匹配 -skyward/-teleapisub 后缀备份)
+            _own_suffixes = ("-skyward", "-teleapisub", "-pigeonw", "-sub", "-genfix")
+            baks = [b for b in sorted(glob.glob(str(BACKUP_DIR / "huawei-bridge.yaml.*")))
+                    if not any(b.endswith(s) for s in _own_suffixes)]
+            if not baks:
+                # 2026-12-02 review P1: baks 空时旧版静默跳过 cp —— 失败配置残留
+                # 在 CFG 在位, keeper 一旦重启即拒载 (duplicate-name) 全桥核停摆,
+                # 且无任何日志线索。退路: data/snapshots/ 下最近的手工快照。
+                snaps = sorted(glob.glob("/opt/ip-pool/data/snapshots/*/huawei-bridge*.yaml"))
+                if snaps:
+                    baks = [snaps[-1]]
+                    print("[SUB_REFRESH_ROLLBACK] no namespace backup, falling back to manual snapshot", file=sys.stderr)
+            if baks:
+                subprocess.run(["cp", baks[-1], str(CFG)], timeout=30)
+            else:
+                print("[SUB_REFRESH_ROLLBACK_FAIL] no usable backup found — CFG left as failed config, MANUAL INTERVENTION REQUIRED", file=sys.stderr)
             raise
         if "successful" not in t.stdout + t.stderr:
             print("[SUB_REFRESH_FAIL] mihomo -t failed: rc=%s out=%r err=%r" % (t.returncode, t.stdout[-300:], t.stderr[-300:]), file=sys.stderr)
@@ -692,8 +725,22 @@ def main():
             _fd = os.open(_fc, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
             with os.fdopen(_fd, "w") as _ff:
                 _ff.write(Path(str(CFG)).read_text())
-            latest_cfg = sorted(glob.glob(str(BACKUP_DIR / "huawei-bridge.yaml.*")))[-1]
-            subprocess.run(["cp", latest_cfg, str(CFG)], timeout=30)
+            # 回滚 glob 圈定 sub 命名空间 (同上, 防别家池状态滚进来)
+            _own_suffixes = ("-skyward", "-teleapisub", "-pigeonw", "-sub", "-genfix")
+            baks = [b for b in sorted(glob.glob(str(BACKUP_DIR / "huawei-bridge.yaml.*")))
+                    if not any(b.endswith(s) for s in _own_suffixes)]
+            if not baks:
+                # 2026-12-02 review P1: baks 空时旧版静默跳过 cp —— 失败配置残留
+                # 在 CFG 在位, keeper 一旦重启即拒载 (duplicate-name) 全桥核停摆,
+                # 且无任何日志线索。退路: data/snapshots/ 下最近的手工快照。
+                snaps = sorted(glob.glob("/opt/ip-pool/data/snapshots/*/huawei-bridge*.yaml"))
+                if snaps:
+                    baks = [snaps[-1]]
+                    print("[SUB_REFRESH_ROLLBACK] no namespace backup, falling back to manual snapshot", file=sys.stderr)
+            if baks:
+                subprocess.run(["cp", baks[-1], str(CFG)], timeout=30)
+            else:
+                print("[SUB_REFRESH_ROLLBACK_FAIL] no usable backup found — CFG left as failed config, MANUAL INTERVENTION REQUIRED", file=sys.stderr)
             return 1
         atomic_write_text(NODES, yaml.safe_dump(nodes_d, allow_unicode=True, sort_keys=False))
 
@@ -777,8 +824,17 @@ def main():
         traceback.print_exc()
         return 1
     finally:
+        # 2026-11-28 review P1: 异常路径也清理失败转储 —— 旧版只在成功路径
+        # (:770) unlink, raise/回滚路径凭据会永久留在 /tmp。best-effort。
+        try:
+            os.unlink("/tmp/sub-refresh-failed-cfg.yaml")
+        except OSError:
+            pass
         fcntl.flock(lock_fd, fcntl.LOCK_UN)
-        release_bridge_writer_lock(bridge_wlock)
+        if bridge_wlock is not None:
+            release_bridge_writer_lock(bridge_wlock)
+            import time as _t_rel
+            print("[LOCK] bridge writer released at %s" % _t_rel.strftime("%H:%M:%S"))
 
 if __name__ == "__main__":
     sys.exit(main())
