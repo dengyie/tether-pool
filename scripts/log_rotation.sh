@@ -21,7 +21,12 @@ PATTERNS=("*-bridge.log" "gateway.log" "gateway-debug.log" "ip_pool.log" "relay-
 # macOS 无 flock: 用 mkdir 原子锁 (存在即持有, trap 清理; 残留超 10min 视为 stale 强制接管)
 LOCK="/tmp/ip-pool-log-rotate.lock"
 if [ -d "$LOCK" ]; then
-    age=$(( $(date +%s) - $(stat -f%m "$LOCK") ))
+    if stat -c %Y "$LOCK" >/dev/null 2>&1; then
+        lock_mtime=$(stat -c %Y "$LOCK")
+    else
+        lock_mtime=$(stat -f%m "$LOCK")
+    fi
+    age=$(( $(date +%s) - lock_mtime ))
     if [ "$age" -lt 600 ]; then
         echo "[LOG_ROTATE_SKIP] another rotation running (lock age ${age}s)"
         exit 0
@@ -35,7 +40,12 @@ rotated=0
 for pat in "${PATTERNS[@]}"; do
     for f in "$LOG_DIR"/$pat; do
         [ -f "$f" ] || continue
-        size_mb=$(( $(stat -f%z "$f") / 1024 / 1024 ))
+        if stat -c %s "$f" >/dev/null 2>&1; then
+            fsize=$(stat -c %s "$f")
+        else
+            fsize=$(stat -f%z "$f")
+        fi
+        size_mb=$(( fsize / 1024 / 1024 ))
         [ "$size_mb" -lt "$SIZE_MB" ] && continue
         base="$(basename "$f")"
         stem="${base%.log}"

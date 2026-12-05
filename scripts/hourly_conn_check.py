@@ -38,7 +38,9 @@ POOLS = [
     ("skyward", "tags LIKE '%skyward%'"),
     ("sub", "name GLOB 'clash-*-sub-*'"),
     ("pigeonw", "tags LIKE '%pigeonw%'"),
-    ("gen", "tags LIKE '%genproxy%'"),
+    # gen (genproxy): 2026-11-28 双端清零 (Mac 残留 2873 已剔除, tebi 迁移即未带),
+    # 该行只剩 NO-HEALTHY-NODES 假告警 —— 连 PERSISTENT_ALARMS 都常驻。池若重生
+    # 再加回。
     # cloud (teleapi 云端订阅): 出口共享网关 (实测 15 节点同一出口 IP), region
     # 比对无意义 (db per-node exit_ip 与实际出口对不上, 2026-11-15 复盘), 只验连通。
     ("cloud", "host='127.0.0.1' AND tags NOT LIKE '%genproxy%' AND tags NOT LIKE '%teleapisub%' AND tags NOT LIKE '%skyward%' AND tags NOT LIKE '%pigeonw%' AND name NOT GLOB 'clash-*-sub-*'"),
@@ -94,8 +96,10 @@ def gateway_probe():
     auth = base64.b64encode(f"gateway:{pw}".encode()).decode()
     ok = 0
     for _ in range(GATEWAY_N):
-        r = subprocess.run(["curl", "-sS", "-m", "15", "-x",
-                            f"http://gateway:{pw}@127.0.0.1:9101",
+        # 凭据经 -H Authorization 头传递 (2026-11-28 review P2: 旧版 URL 内嵌
+        # `user:pass@` 会出现在 `ps` argv 里, 本机其它用户/进程列表可读)。
+        r = subprocess.run(["curl", "-sS", "-m", "15", "-x", "http://127.0.0.1:9101",
+                            "-H", f"Proxy-Authorization: Basic {auth}",
                             "http://ip-api.com/json/?fields=countryCode,query"],
                            capture_output=True, text=True)
         try:

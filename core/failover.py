@@ -180,6 +180,8 @@ class FailureDomainIsolator:
             self._recent_trips[domain] = time.monotonic()
 
         # One bulk DEAD transition + ONE circuit event for the whole domain (R3).
+        # (2026-11-28 review 复核: mark_domain_dead 与 rehome 已在 _lock 外 ——
+        #  锁内仅 affected 集合与 trip 判定, 无需再收窄。)
         affected, event = self.storage.mark_domain_dead(domain, reason=reason)
         if not affected:
             return {

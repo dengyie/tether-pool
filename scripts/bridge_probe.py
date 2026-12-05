@@ -15,6 +15,7 @@ probe_via_listeners: 起临时 mihomo 核, 为每个 proxy 开一个本地 socks
 import json
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -288,3 +289,10 @@ def probe_via_listeners(
             core.wait(timeout=5)
         except Exception:
             core.kill()
+        # 凭据清理 (2026-11-28 review P1): probe.yaml 含全部节点明文凭据, 此前
+        # 探活结束后 /tmp/mihomo-probe-*/ 长期残留 (0600 也不能躺 /tmp)。核已
+        # 死, 目录可整体删除; 失败仅警告 —— 探活结果优先于清理失败。
+        try:
+            shutil.rmtree(str(pdir), ignore_errors=True)
+        except Exception as e:
+            print("probe: cleanup of %s failed: %s" % (pdir, e), file=sys.stderr)

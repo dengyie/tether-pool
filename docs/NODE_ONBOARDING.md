@@ -235,6 +235,47 @@ python3 scripts/import_standalone.py realize --group NAME
 7. **sub 刷新脚本二轮**：写入强制 `s1-` 前缀（裸名事故根治）；部署后 sleep 6 用 `ss -tln` 实数 listener 在位数（<预期-2 判 FAIL）；epoch 表无 node 列（SQL 绑定数不匹配会炸——`binding_epoch_state` 只有 service/epoch/changed_at）。
 8. **备份轮换兜底**：pull_deploy 保留 3 份逻辑本身正常（当日 310M 是手工 db bak 混入）；补每日 05:00 cron 兜底轮换防部署脚本不跑时堆积。
 
+## 十、单节点/小批量 VLESS 入池 SOP（tebi 生产 · 2026-11-28/30 沉淀，ukshare + arlong 两例验证）
+
+> **适用**：用户直接给一条（或几条）`vless://` URI 要入池，场景是 tebi 生产（supervisor 守护、非 git 管理）。§六工具链的浓缩变体：解析器 + import_standalone + bridge_keeper supervisor 模板，两例（ukshare §56 / arlong §59）一次通过。
+
+### 0. 评估（先实测后入池，测试凭据不落盘）
+
+1. **解析器支持确认**：`sub_pool_refresh._parse_uri_to_clash` 覆盖 vless（reality-opts public-key/short-id、client-fingerprint、flow）+ trojan + hysteria2 + ss + **xhttp**（path 走 `xhttp-opts`，塞 ws-opts 内核按 ws 拨号必败）。URI 的 `extra={...}` JSON 参数与重复 query 键不影响解析。
+2. **临时 mihomo 实弹**（4 坑全排）：专用目录 `chmod 700`、配置 `chmod 600`；端口先查 `/proc/net/tcp` (st=0A)；**必须 `mode: rule` + `MATCH,PROXY`**（global 模式走 GLOBAL=DIRECT）；tebi shell 全局 `http_proxy` 要 `NO_PROXY='127.0.0.1,localhost'`。3 次出口核对国家/ISP/IP 一致才继续。
+3. **后台化陷阱**：`cd X && nohup mihomo … &` 把整条复合命令变成子壳，`$!` 是子壳 PID——kill 它留下 mihomo 孤儿占端口。单命令 `nohup … &` 才直接得到 mihomo PID；兜底按 /proc/net/tcp 的 socket inode 反查 fd 属主再杀。清理 `pkill -f` 会匹配 ssh 命令自身（§56 坑），杀完用 `ls /proc/<pid>` 判活。
+
+### 1. 入池（凭据只落 tebi 0600 文件，不进 git）
+
+```bash
+# ① URI 写 clash yaml（0600）—— type=xhttp 用 network: xhttp + xhttp-opts
+# ② import（自动生成 <group>-bridge.yaml + mihomo -t 校验 + manifest 组 + nodes.yaml）
+cd /opt/ip-pool && .venv/bin/python scripts/import_standalone.py import     config/<name>.yaml --group <name> --region <实测出口区> --filter-type vless
+# ③ supervisor 桥核程序（复用 ip-pool-ukshare-bridge.conf 模板改三处路径）
+supervisorctl reread && supervisorctl update   # 拉起，核对 listener /proc/net/tcp
+# ④ api 重启加载（1457+ 节点需 ~30s 就绪，探活别过早）
+supervisorctl restart ip-pool-api && until curl -sm2 http://127.0.0.1:9100/health; do sleep 2; done
+```
+
+### 2. 验证门（三层）
+
+| 层 | 命令 | 期望 |
+|---|---|---|
+| listener 直连 | `curl --socks5-hostname 127.0.0.1:<port> http://ip-api.com/json` | 出口 IP = 评估实测值 |
+| 池内状态 | `sqlite3 data/ip_pool.db "SELECT status,region,port FROM nodes WHERE name LIKE '%<group>%'"` | healthy + region 正确 |
+| API 分配 | `POST /v1/acquire?account_id=<test>&service=<svc>&region=us-west&region_strict=true`（Bearer token + query 参数） | 200 落同区节点；**strict 钉区不钉单节点**；测完 `/v1/allocation/release` |
+
+**鉴权双件套（2026-11-30 实证）**：service token 必须 `Authorization: Bearer <tok>` **且** query/body 带 `service=<同 scope 名>`——middleware 先解析 scope 再比对 `SERVICE_TOKENS[svc]`，缺一或 scope 名不存在均 401；`/v1/acquire` 业务参数全走 query string（塞 JSON body 422）。`IP_POOL_SERVICE_TOKENS` 格式为逗号分隔 `svc=tok`。网关实弹用 secrets 的 `GATEWAY_PASSWORD` 重新 base64，手打必 407。
+
+### 3. 命名与标签约定
+
+- 节点名 `clash-<seq>-<group>-01`（import 自动取 next_free_seq）；region 用实测出口（us→`us-west`）；fault_domain 默认 `mac-<group>` 前缀（纯标签，与 tebi 的 huawei-* 不一致无行为影响，可后改）。
+- 桥核 listener 端口 11053+ 段（ukshare 11053 / arlong 11054，`--port-base` 可指）。
+
+### 4. 与订阅池（§八）的边界
+
+单节点分享不走 `SUB<n>_URL` 刷新链（那会每日全量替换 sub 前缀节点）；standalone manifest 组的凭据固化在本地 yaml，断路器+探活兜底，不自动更新。
+
 ## 九、pigeonw 订阅池每日刷新（2026-11-14 系统特性）
 
 > **与 §八的本质区别**：sub 池消费者是随机分配（可全量替换），pigeonw 池消费者（zcode-hub agent）**按节点编号钉节点**（`clash-301~320-pigeonw-XX` → 监听 12053–12072），刷新绝不能重建节点 —— **保号是第一设计约束**。

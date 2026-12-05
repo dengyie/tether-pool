@@ -98,6 +98,28 @@ def pick_proxies(proxies: list, filter_type: str, filter_server: str) -> list:
     return picked
 
 
+IP_LITERAL_RE = re.compile(r"^\d{1,3}(\.\d{1,3}){3}$|^\[[0-9a-fA-F:]+\]$")
+
+
+def harden_proxy(p: dict) -> dict:
+    """对上游订阅的脏字段做最小必要纠正 (不改协议语义, 只补/删键)。
+
+    1) IP 型 server + tls=true: 证书链不可能含 IP SAN, mihomo 默认校验必失败
+       (x509: cannot validate certificate for <ip> because it doesn't contain any
+       IP SANs)。这是 TLS 包裹的住宅代理常态, 补 skip-cert-verify 才可用。
+    2) vendor 把空凭据写成字符串 "null": mihomo 会真的把 "null" 当用户名发出去,
+       认证必然被拒。视为无凭据删键 (socks5/http 匿名或另需凭据)。
+    3) tls 与 sni: IP 型无需 sni; 域型保留 vendor 自带 sni 不动。
+    """
+    q = dict(p)
+    for k in ("username", "password"):
+        if str(q.get(k, "")).strip().lower() in ("null", "none", ""):
+            q.pop(k, None)
+    if q.get("tls") and IP_LITERAL_RE.match(str(q.get("server", ""))):
+        q.setdefault("skip-cert-verify", True)
+    return q
+
+
 def cmd_import(args):
     if not re.fullmatch(r"[a-z][a-z0-9_]*", args.group):
         log("[-] --group 必须匹配 ^[a-z][a-z0-9_]*$")
@@ -179,12 +201,22 @@ def cmd_import(args):
         "mode": "global", "log-level": "warning", "ipv6": False, "allow-lan": False,
         "external-controller": "", "unified-delay": False, "tcp-concurrent": False,
         "keep-alive-interval": 30, "disable-keep-alive": False,
+        # 域名型 server 的桥核必须自解析真实 IP: Mac 上 Clash Verge TUN 劫持全部
+        # UDP53 (Fake-IP 198.18.0.x), 桥核用系统解析器会把代理服务器域名解析成
+        # 假地址再经 TUN 中继 (xulie 2026-11-27 教训: REALITY 握手过但数据流被掐)。
+        # 纯 IP 型 server 无影响; DoH (TCP443) 绕开 UDP53 劫持拿真解。
+        "dns": {
+            "enable": True, "ipv6": False, "enhanced-mode": "redir-host",
+            "default-nameserver": ["223.5.5.5", "119.29.29.29"],
+            "nameserver": ["https://223.5.5.5/dns-query", "https://doh.pub/dns-query"],
+            "proxy-server-nameserver": ["https://223.5.5.5/dns-query", "https://doh.pub/dns-query"],
+        },
         # 原始定义透传（vless reality / hysteria2 / tuic 等协议字段不能按 http vendor
         # 假设重构——uuid/reality-opts/sni 丢了配置即无效；只重命名不改语义）。
         # 剥离导入期临时键 (_exit_ip/_city)；name 冲突免疫：mihomo duplicate name
         # 直接拒载（§八教训 3）。
         "proxies": [
-            {k: v for k, v in p.items() if not k.startswith("_")}
+            harden_proxy({k: v for k, v in p.items() if not k.startswith("_")})
             | {"name": n["name"]}
             for p, n in zip(parsed, group["nodes"])
         ],
@@ -201,12 +233,29 @@ def cmd_import(args):
         return 0
 
     log(f"[3/6] 写桥核配置 config/{args.group}-bridge.yaml (mihomo -t 校验)")
+    # 桥写锁 (2026-11-28 review P1): 本脚本对 nodes.yaml / manifest 做 read-modify-write,
+    # 与 sub/skyward/teleapi 刷新脚本、api 驱逐路径同抢一份配置 —— 不持
+    # BRIDGE_WRITER_LOCK 会被整份覆盖回旧状态 (丢更新竞态, 与 2026-11-23 S4 同型)。
+    from atomic_yaml import acquire_bridge_writer_lock, release_bridge_writer_lock
+    bridge_wlock = acquire_bridge_writer_lock(timeout_s=300)
+    if bridge_wlock is None:
+        log("[-] bridge-writer lock busy >300s, 跳过本轮 (与刷新脚本冲突, 稍后重试)")
+        return 3
+    try:
+        return _cmd_import_locked(args, manifest, parsed, region, ports, seq_start,
+                                  width, group, bridge_cfg)
+    finally:
+        release_bridge_writer_lock(bridge_wlock)
+
+
+def _cmd_import_locked(args, manifest, parsed, region, ports, seq_start, width, group, bridge_cfg):
+    log(f"[3/6] 写桥核配置 config/{args.group}-bridge.yaml (mihomo -t 校验)")
     bridge_path = REPO / f"config/{args.group}-bridge.yaml"
     np.atomic_write_text(bridge_path, yaml.dump(bridge_cfg, allow_unicode=True, sort_keys=False))
     home = REPO / f"config/{args.group}-bridge"
     home.mkdir(exist_ok=True)
     r = subprocess.run([str(REPO / "bin/mihomo"), "-d", str(home), "-t", "-f", str(bridge_path)],
-                       capture_output=True, text=True)
+                       capture_output=True, text=True, timeout=120)
     if r.returncode != 0:
         log(r.stderr[-400:])
         bridge_path.unlink(missing_ok=True)  # 残留无效核配置会让 keeper 无限退避重启

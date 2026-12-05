@@ -26,6 +26,7 @@ scripts/node_pipeline.py - TetherPool × 3x-ui(Clash Verge) 节点接入流水�
 from __future__ import annotations
 
 import argparse
+import base64
 import concurrent.futures
 import json
 import os
@@ -170,13 +171,16 @@ def curl_proxy_exit(proxy_args: list[str], timeout: int = 18) -> str:
 
 
 def probe_vendor_exit(node: dict, timeout: int = 18) -> str:
-    """直连 vendor HTTP 代理测出口 IP — curl -x + -U (凭据不进 URL, 规避 ?& 解析).
+    """直连 vendor HTTP 代理测出口 IP — curl -x + 凭据经 Proxy-Authorization 头.
 
-    无认证代理 (IP 白名单型) 自动省略 -U.
+    凭据不进 URL 也不进 argv (`-U user:pass` 会出现在 `ps` 输出, 2026-11-28
+    review P2 收敛); 无认证代理 (IP 白名单型) 自动省略认证头。
     """
     proxy_args = ["-x", f"{node['server']}:{node['port']}"]
     if node.get("username") or node.get("password"):
-        proxy_args += ["-U", f"{node.get('username', '')}:{node.get('password', '')}"]
+        cred = f"{node.get('username', '')}:{node.get('password', '')}"
+        tok = base64.b64encode(cred.encode()).decode()
+        proxy_args += ["-H", f"Proxy-Authorization: Basic {tok}"]
     return curl_proxy_exit(proxy_args, timeout)
 
 
@@ -817,8 +821,14 @@ def cmd_verify(args):
     if route:
         def gw(user):
             try:
+                # 凭据经 -H Proxy-Authorization 头传递 (2026-11-28 review P2: 旧版
+                # `-U user:pass` 会把网关密码放进 `ps` argv, 本机进程列表可读)。
+                import base64 as _b64
+                _tok = _b64.b64encode(user.encode()).decode()
                 r = subprocess.run(
-                    ["curl", "-s", "-x", GATEWAY, "-U", f"{user}:{GATEWAY_PASSWORD}", PROBE_URL, "--max-time", "35"],
+                    ["curl", "-s", "-x", GATEWAY,
+                     "-H", f"Proxy-Authorization: Basic {_tok}",
+                     PROBE_URL, "--max-time", "35"],
                     capture_output=True, text=True, timeout=40)
                 return r.stdout.strip() if r.returncode == 0 else ""
             except Exception:  # noqa: BLE001

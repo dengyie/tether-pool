@@ -278,3 +278,46 @@ def test_probe_coalesce_remaining_never_negative(monkeypatch):
         assert res["window_remaining_seconds"] == 0.0, res
 
     asyncio.run(scenario())
+
+
+# ── service-scoped node tiers（2026-11-30 zcode-hub tier 巡检根修端点）────────
+def test_service_node_tiers_scoped_to_own_allocations(client):
+    """端点只暴露本 service allocation 所占节点的 tier，返回 {node: tier} dict。
+
+    背景：/v1/nodes 是 admin-only，消费方（zcode-hub tier 巡检）需要自己
+    allocation 节点的 tier——本端点是合法消费面，不暴露全量节点清单。"""
+    from core.models import ProxyNode, EgressType, HealthStatus
+
+    api.server.storage.upsert_node(ProxyNode(
+        name="tier-prem-01", host="10.144.144.3", port=20001,
+        region="us-west", egress_type=EgressType.CLASH_PROXY.value,
+        tier="standard", status=HealthStatus.HEALTHY.value))
+    api.server.storage.upsert_node(ProxyNode(
+        name="tier-std-01", host="10.144.144.3", port=20002,
+        region="us-west", egress_type=EgressType.CLASH_PROXY.value,
+        tier="premium", status=HealthStatus.HEALTHY.value))
+    # 别家 service 的 allocation 节点不得出现
+    api.server.storage.upsert_node(ProxyNode(
+        name="tier-other-01", host="10.144.144.3", port=20003,
+        region="us-west", egress_type=EgressType.CLASH_PROXY.value,
+        tier="premium", status=HealthStatus.HEALTHY.value))
+    # 本 service：2 个 allocation；别家：1 个
+    from core.locks import BINDING_WRITE_LOCK
+    with BINDING_WRITE_LOCK:
+        api.server.storage.batch_save_allocations([
+            ("zcode-hub", "zh-a", "tier-prem-01", "2026-11-30T00:00:00"),
+            ("zcode-hub", "zh-b", "tier-std-01", "2026-11-30T00:00:00"),
+            ("other-svc", "zh-c", "tier-other-01", "2026-11-30T00:00:00"),
+        ])
+
+    res = client.get("/v1/allocation/node-tiers?service=zcode-hub")
+    assert res.status_code == 200
+    tiers = res.json()
+    assert tiers == {"tier-prem-01": "standard", "tier-std-01": "premium"}
+
+
+def test_service_node_tiers_empty_service(client):
+    """无 allocation 的 service 返回空 dict（endpoint 的 node None 守卫为纯
+    防御——FK ON 下孤儿 allocation 不可能存在，见 storage_base foreign_keys）。"""
+    assert client.get("/v1/allocation/node-tiers?service=zcode-hub").json() == {}
+    assert client.get("/v1/allocation/node-tiers?service=nobody").json() == {}

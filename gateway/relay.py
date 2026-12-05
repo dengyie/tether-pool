@@ -5,6 +5,10 @@ pump_streams 是网关热路径: 半关闭语义 + 失败来源分类 (read/writ
 """
 import asyncio
 
+import logging
+
+logger = logging.getLogger("tetherpool.gateway.relay")
+
 
 
 BUFFER_SIZE = 65536
@@ -86,7 +90,10 @@ async def pump_streams(r1: asyncio.StreamReader, w1: asyncio.StreamWriter, r2: a
             except asyncio.TimeoutError:
                 pass
             except Exception:
-                pass
+                # 2026-11-28 review P2: 宽限期后另一半泵的异常不再静默 —— write
+                # 半边故障细节曾无声消失, 干扰 upstream_reset 分类排查。debug 级
+                # 避免常态噪声 (常规路径多是对方已关连接)。
+                logger.debug("pump grace-period task failed: %s", task.exception() if task.done() else "cancelled", exc_info=task.done() and not task.cancelled())
     finally:
         for task in (t1, t2):
             if not task.done():

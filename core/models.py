@@ -154,6 +154,29 @@ class LeaseInfo(BaseModel):
         return self.node_name
 
 
+def lease_from_node(node, account_id: str, assigned_at: str, steered: bool = False) -> LeaseInfo:
+    """从节点对象构造 LeaseInfo 的唯一工厂 (2026-11-28 review P2: 原 router×3 +
+    api×1 四处逐字重复的字段列表收敛到一处 —— LeaseInfo 新增拨号类字段时只需
+    改这里, 四条路径自动携带)。node 需有 name/proxy_url/exit_ip/region/
+    egress_type/tier/host/port/relay_mode/relay_hop_node 属性 (ProxyNode 与
+    lease 均满足)。"""
+    return LeaseInfo(
+        account_id=account_id,
+        node_name=node.name,
+        proxy_url=node.proxy_url,
+        exit_ip=node.exit_ip,
+        region=node.region,
+        egress_type=node.egress_type,
+        assigned_at=assigned_at,
+        tier=node.tier,
+        host=node.host,
+        port=node.port,
+        relay_mode=node.relay_mode,
+        relay_hop_node=node.relay_hop_node,
+        steered=steered,
+    )
+
+
 class BindingEpochInfo(BaseModel):
     service: str
     epoch: int

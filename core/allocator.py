@@ -119,18 +119,10 @@ class AllocationEngine:
                 return _no_residential([n for n in snap if _matches(n, None, egress_preference, p_status, p_tier)])
             return _no_residential([n for n in snap if _matches(n, None, None, p_status, p_tier)])
 
-        if policy == TierPolicy.PREMIUM_ONLY.value:
-            tiers_order = [Tier.PREMIUM.value]
-            allow_cross_tier = False
-        elif policy == TierPolicy.STANDARD_ONLY.value:
-            tiers_order = [Tier.STANDARD.value]
-            allow_cross_tier = False
-        elif policy == TierPolicy.PREMIUM_FIRST.value:
-            tiers_order = [Tier.PREMIUM.value, Tier.STANDARD.value]
-            allow_cross_tier = True
-        else:  # STANDARD_FIRST (default)
-            tiers_order = [Tier.STANDARD.value, Tier.PREMIUM.value]
-            allow_cross_tier = True
+        # tier 策略解码共享化 (2026-11-28 review P2): 与 router 同源 core/tier_ladder,
+        # 防两侧漂移 (2026-11-19 事故类)。
+        from core.tier_ladder import decode_policy as _decode_policy
+        tiers_order, allow_cross_tier = _decode_policy(policy)
 
         nodes: List[ProxyNode] = []
         # 1. Healthy search

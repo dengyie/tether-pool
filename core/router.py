@@ -10,7 +10,8 @@ from typing import Optional, List, Dict, Any, Tuple
 from datetime import datetime
 from core.models import (
     ProxyNode, LeaseInfo, EgressType, HealthStatus, Tier, TierPolicy,
-    RegistrationLease, BatteryEventReport, BatteryEventType, RelayMode
+    RegistrationLease, BatteryEventReport, BatteryEventType, RelayMode,
+    lease_from_node
 )
 from core.ban import (
     node_isp,
@@ -291,20 +292,7 @@ class Router:
                                 self.storage.update_allocation_constraints(svc, account_id, call_c)
                             except Exception as c_err:
                                 print(f"[-] Constraint backfill failed for {account_id}: {c_err}")
-                        return LeaseInfo(
-                            account_id=account_id,
-                            node_name=node.name,
-                            proxy_url=node.proxy_url,
-                            exit_ip=node.exit_ip,
-                            region=node.region,
-                            egress_type=node.egress_type,
-                            assigned_at=alloc["allocated_at"],
-                            tier=node.tier,
-                            host=node.host,
-                            port=node.port,
-                            relay_mode=node.relay_mode,
-                            relay_hop_node=node.relay_hop_node
-                        )
+                        return lease_from_node(node, account_id, alloc["allocated_at"])
                     # Healthy binding that only fails this call's filter -> keep it.
                     binding_conflict = True
                 elif (
@@ -435,21 +423,10 @@ class Router:
                     # (§"只查名字会让健康粘性绑定绕过过滤"), 这里对齐, 违约宁可 None。
                     and not _ban_rejects(bound)
                 ):
-                    return LeaseInfo(
-                        account_id=account_id,
-                        node_name=bound.name,
-                        proxy_url=bound.proxy_url,
-                        exit_ip=bound.exit_ip,
-                        region=bound.region,
-                        egress_type=bound.egress_type,
+                    return lease_from_node(
+                        bound, account_id,
                         # legacy 镜像路径下 alloc 为 None, 直接取当前时间
-                        assigned_at=(alloc or {}).get("allocated_at") or datetime.now().isoformat(),
-                        tier=bound.tier,
-                        host=bound.host,
-                        port=bound.port,
-                        relay_mode=bound.relay_mode,
-                        relay_hop_node=bound.relay_hop_node
-                    )
+                        (alloc or {}).get("allocated_at") or datetime.now().isoformat())
             return None
 
         # Sort stably by node name
@@ -514,20 +491,7 @@ class Router:
             [(svc, account_id, selected_node.name, now_str)],
             constraints_by_account={(svc, account_id): honoured} if honoured else {},
         )
-        lease = LeaseInfo(
-            account_id=account_id,
-            node_name=selected_node.name,
-            proxy_url=selected_node.proxy_url,
-            exit_ip=selected_node.exit_ip,
-            region=selected_node.region,
-            egress_type=selected_node.egress_type,
-            assigned_at=now_str,
-            tier=selected_node.tier,
-            host=selected_node.host,
-            port=selected_node.port,
-            relay_mode=selected_node.relay_mode,
-            relay_hop_node=selected_node.relay_hop_node,
-        )
+        lease = lease_from_node(selected_node, account_id, now_str)
 
         return lease
 
@@ -578,18 +542,10 @@ class Router:
         # region 而破坏 *_only)。语义上等价于 AND, 无隐式优先级。
         allow_region_relax = not (region_strict and region)
 
-        if policy == TierPolicy.PREMIUM_ONLY.value:
-            tiers_order = [Tier.PREMIUM.value]
-            allow_cross_tier = False
-        elif policy == TierPolicy.STANDARD_ONLY.value:
-            tiers_order = [Tier.STANDARD.value]
-            allow_cross_tier = False
-        elif policy == TierPolicy.PREMIUM_FIRST.value:
-            tiers_order = [Tier.PREMIUM.value, Tier.STANDARD.value]
-            allow_cross_tier = True
-        else:  # STANDARD_FIRST (default)
-            tiers_order = [Tier.STANDARD.value, Tier.PREMIUM.value]
-            allow_cross_tier = True
+        # tier 策略解码共享化 (2026-11-28 review P2): 与 allocator 同源 core/tier_ladder,
+        # 防两侧漂移 (2026-11-19 事故类)。
+        from core.tier_ladder import decode_policy as _decode_policy
+        tiers_order, allow_cross_tier = _decode_policy(policy)
 
         # 1. Healthy search
         for t in tiers_order:
@@ -652,9 +608,8 @@ class Router:
                 return c_region_only
             if allow_region_relax:
                 return alive
-            c_region = [n for n in alive if _sel(n, region, None, None, None)]
-            if c_region:
-                return c_region
+            # (2026-11-28 review #9: 原 c_region 重复块已删 —— c_region_only 为空时
+            #  同表达式必然同样为空, 旧 :655-657 不可达。)
 
         return []
 

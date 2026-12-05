@@ -150,3 +150,32 @@ def test_uvicorn_access_log_redacts_query_token_and_launcher_uses_config():
     rendered = record.getMessage()
     assert "log-secret" not in rendered
     assert parse_qs(urlsplit(record.args[2]).query)["token"] == ["[REDACTED]"]
+
+
+def test_service_token_reads_own_node_tiers_but_not_admin_nodes(monkeypatch):
+    """2026-11-30 tier 巡检根修端点的鉴权契约：
+    - service token 可读 /v1/allocation/node-tiers（本 service scope 的 tier 快照）
+    - /v1/nodes（admin 路径）对 service token 依旧 401 —— 边界不松动
+    """
+    client = _client(monkeypatch, {
+        "zcode-hub": SERVICE_TOKEN,
+        "other-svc": OTHER_TOKEN,
+    })
+
+    granted = client.get(
+        "/v1/allocation/node-tiers?service=zcode-hub",
+        headers={"Authorization": f"Bearer {SERVICE_TOKEN}"},
+    )
+    assert granted.status_code == 200
+
+    wrong_scope = client.get(
+        "/v1/allocation/node-tiers?service=other-svc",
+        headers={"Authorization": f"Bearer {SERVICE_TOKEN}"},
+    )
+    assert wrong_scope.status_code == 401
+
+    admin_denied = client.get(
+        "/v1/nodes",
+        headers={"Authorization": f"Bearer {SERVICE_TOKEN}"},
+    )
+    assert admin_denied.status_code == 401
