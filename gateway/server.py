@@ -168,6 +168,28 @@ class NoPoolNodesError(RuntimeError):
     """No usable node in the pool: a capacity condition (503), not an upstream fault."""
 
 
+class MeshChainUnreachableError(RuntimeError):
+    """本地 mesh chain 网关 (MESH_CHAIN_HOST:PORT) 本身不可达 (ConnectionRefused)。
+
+    这是 chain 单点故障而非节点故障: chain 进程挂掉时**所有** mesh 节点的拨号
+    都会同样 ConnectionRefused (Errno 111/61), 逐节点写库会把整个 mesh 舰队
+    误标 dead。调用方必须单独识别本异常并跳过节点级 DB 反馈 (探活写 /
+    isolator.report_unreachable / 熔断 rehome), 只计数 + 换下一节点; 健康判定
+    留给 prober, 等 chain 进程恢复。仅 ConnectionRefused 归入此类 ——
+    timeout / 其他 OSError 仍是真实的节点级信号, 照常反馈。"""
+
+
+def _is_conn_refused(exc: BaseException) -> bool:
+    """ConnectionRefused 判定 (含 asyncio/OSError 包装形态)。
+
+    ConnectionRefusedError 在 Linux/macOS 均是 OSError 子类, 但经 asyncio
+    传输层包装后可能退化为带 errno 的裸 OSError —— errno 111 (Linux
+    ECONNREFUSED) / 61 (macOS ECONNREFUSED) 都算。"""
+    if isinstance(exc, ConnectionRefusedError):
+        return True
+    return isinstance(exc, OSError) and getattr(exc, "errno", None) in (111, 61)
+
+
 class UpstreamFailoverError(Exception):
     """
     Retry budget exhausted for this request (R6).
@@ -646,12 +668,34 @@ class ForwardProxyGateway:
         # pinned connect failed, chain 拨的正是 pinned 节点本身, 出口语义不变),
         # 不兜底到错误出口。chain 腿拿满整个 attempt 预算 (直连腿根本不存在)。
         if _is_mesh_host(node.host):
-            return await socks5_connect_auth(
-                MESH_CHAIN_HOST, MESH_CHAIN_PORT,
-                target_host, target_port,
-                username=node.name,
-                timeout=max(self.attempt_timeout, MESH_CHAIN_TIMEOUT),
-            )
+            # 2026-12-06 chain 单点故障护栏: 本地 chain 网关进程挂掉时, 这里
+            # 每次拨号都是 ConnectionRefused —— 若按节点失败照常写库, 一次
+            # chain 故障会把整个 mesh 舰队误标 dead。识别 refused 并改抛
+            # MeshChainUnreachableError, 由调用方跳过节点级 DB 反馈。
+            # 仅 ConnectionRefused 算 chain 故障; timeout/其他 OSError 仍按
+            # 节点失败正常反馈 (raise 穿透)。
+            try:
+                return await socks5_connect_auth(
+                    MESH_CHAIN_HOST, MESH_CHAIN_PORT,
+                    target_host, target_port,
+                    username=node.name,
+                    timeout=max(self.attempt_timeout, MESH_CHAIN_TIMEOUT),
+                )
+            except Exception as exc:
+                if not _is_conn_refused(exc):
+                    raise
+                self._record_mesh_chain_unreachable()
+                logger.error(
+                    "[MESH_CHAIN_UNREACHABLE] mesh chain gateway %s:%s refused "
+                    "the dial (node=%s, target=%s:%s); skipping node-level DB "
+                    "feedback — chain-level outage, all mesh nodes affected",
+                    MESH_CHAIN_HOST, MESH_CHAIN_PORT, node.name,
+                    target_host, target_port,
+                )
+                raise MeshChainUnreachableError(
+                    f"mesh chain gateway {MESH_CHAIN_HOST}:{MESH_CHAIN_PORT} "
+                    f"unreachable (connection refused); not a node fault"
+                ) from exc
 
         # 热路径上 resolve_relay_hop 含同步 sqlite 查询 (busy 等待可达 10s),
         # 必须移出事件环 —— 否则 DB 抖动会冻结全部并发连接 (2026-11-28 review P0)。
@@ -735,6 +779,20 @@ class ForwardProxyGateway:
             self._metrics_buffer = buffer
         buffer.extend(entries)
 
+    def _record_mesh_chain_unreachable(self):
+        """chain 单点故障计数 (2026-12-06): 独立于节点级失败指标, 供运维区分
+        「chain 网关进程挂了」与「mesh 节点死了」。与 _record_attempts 同款
+        内存缓冲 + 5s 批量落库, 惰性初始化兼容测试裸实例。"""
+        entries = [(
+            "ip_pool_mesh_chain_unreachable_total",
+            {"chain": f"{MESH_CHAIN_HOST}:{MESH_CHAIN_PORT}"}, 1.0,
+        )]
+        buffer = getattr(self, "_metrics_buffer", None)
+        if buffer is None:
+            buffer = []
+            self._metrics_buffer = buffer
+        buffer.extend(entries)
+
     async def _open_pinned_upstream(
         self,
         pinned_node: str,
@@ -774,13 +832,33 @@ class ForwardProxyGateway:
                 f"Pinned node {pinned_node} is {node.status}; refusing to fail over "
                 "to a different exit (pinned semantics)",
             )
+        # mesh 节点走本地 chain 网关, chain 腿预算是 max(attempt_timeout,
+        # MESH_CHAIN_TIMEOUT) (connect_upstream_adaptive 内部) —— 外层 wait_for
+        # 必须不小于腿预算, 否则 chain 正常慢拨 (mesh RTT 300ms+) 会被提前击穿,
+        # 失败归因错乱。非 mesh 节点预算不变。
+        _pinned_budget = (
+            max(self.attempt_timeout, MESH_CHAIN_TIMEOUT)
+            if _is_mesh_host(node.host) else self.attempt_timeout
+        )
         try:
             streams = await asyncio.wait_for(
                 self.connect_upstream_adaptive(
                     node=node, target_host=target_host, target_port=target_port,
                     allow_emergency_bridge=False,
                 ),
-                timeout=self.attempt_timeout,
+                timeout=_pinned_budget,
+            )
+        except MeshChainUnreachableError:
+            # chain 单点故障 (2026-12-06): 全 mesh 节点拨号都会同样 refused,
+            # 不是本节点的错 —— 跳过探活写库 (避免舰队误标 dead)。pinned 语义
+            # 不变: 不换节点, 直接报错。
+            self._record_attempts(1)
+            logger.error("pinned upstream %s connect failed: mesh chain gateway "
+                         "%s:%s unreachable; node feedback skipped (chain-level outage)",
+                         node.name, MESH_CHAIN_HOST, MESH_CHAIN_PORT)
+            raise UpstreamFailoverError(
+                ERR_NO_HEALTHY_TARGET,
+                f"Pinned node {node.name} connect failed; no failover (pinned semantics)",
             )
         except Exception as exc:
             # 可观测性: 失败喂断路器 (与常规路径同规), 但绝不换节点。
@@ -804,7 +882,9 @@ class ForwardProxyGateway:
             )
         self._record_attempts(1)
         try:
-            self.isolator.note_success(node.name)
+            # note_success 是同步 sqlite 调用 (failover.py), 移出事件环 ——
+            # 否则一次 DB 抖动会冻结全部并发连接。
+            await asyncio.to_thread(self.isolator.note_success, node.name)
         except Exception as note_err:
             print(f"[-] Isolator note_success failed for {node.name}: {note_err}")
         self._record_relay(f"pinned:{node.name}", node.name, f"{target_host}:{target_port}")
@@ -952,18 +1032,27 @@ class ForwardProxyGateway:
 
             last_node_name = node.name
             attempts += 1
+            # mesh 节点的腿预算是 max(attempt_timeout, MESH_CHAIN_TIMEOUT)
+            # (connect_upstream_adaptive 内部), 外层 wait_for 必须同下限 ——
+            # 否则 chain 正常慢拨会被提前击穿并把节点误记失败。非 mesh 不变。
+            _attempt_budget = (
+                max(self.attempt_timeout, MESH_CHAIN_TIMEOUT)
+                if _is_mesh_host(node.host) else self.attempt_timeout
+            )
             try:
                 streams = await asyncio.wait_for(
                     self.connect_upstream_adaptive(
                         node=node, target_host=target_host, target_port=target_port
                     ),
-                    timeout=self.attempt_timeout,
+                    timeout=_attempt_budget,
                 )
                 self._record_attempts(attempts)
                 # A listener answered: re-arm its domain so a genuine second outage is not
                 # swallowed by the trip cooldown left over from the previous one.
                 try:
-                    self.isolator.note_success(node.name)
+                    # note_success 是同步 sqlite 调用 (failover.py), 移出事件环
+                    # —— 成功路径也不能让一次 DB 抖动冻结全部并发连接。
+                    await asyncio.to_thread(self.isolator.note_success, node.name)
                 except Exception as note_err:
                     print(f"[-] Isolator note_success failed for {node.name}: {note_err}")
                 # Per-account attribution for the unified gateway (ops hotfix carried over
@@ -979,7 +1068,16 @@ class ForwardProxyGateway:
 
                 # 2026-11-27 反馈抑制 (临时缓解): mesh 节点 + 抑制开启时跳过
                 # 本轮全部三步 (探活写库/隔离器/重绑), 健康判定只留给 prober。
-                _suppress_mesh_feedback = SUPPRESS_MESH_FEEDBACK and _is_mesh_host(node.host)
+                # 2026-12-06 chain 单点故障护栏: MeshChainUnreachableError 一律
+                # 并入同口径跳过, **不受 SUPPRESS_MESH_FEEDBACK 开关控制** ——
+                # 生产已关抑制 (GATEWAY_SUPPRESS_MESH_FEEDBACK=0), 但 chain 进程
+                # 挂掉时的 ConnectionRefused 仍不是节点信号, 误写库会把整个
+                # mesh 舰队标 dead。timeout/其他 OSError 不在此列, 照常反馈。
+                _chain_unreachable = isinstance(exc, MeshChainUnreachableError)
+                _suppress_mesh_feedback = (
+                    (SUPPRESS_MESH_FEEDBACK or _chain_unreachable)
+                    and _is_mesh_host(node.host)
+                )
                 if _suppress_mesh_feedback:
                     event = None
                     domain_result: Dict[str, object] = {"action": "suppressed_mesh_feedback"}
@@ -1525,7 +1623,11 @@ class ForwardProxyGateway:
                 # 2026-12-05: 探活/刷新区并发写时 database is locked 瞬时抖动,
                 # 整批回灌会等到下个 5s 周期才再试 —— 加重锁竞争。锁类错误
                 # 短退避原地重试, 其它错误立即回灌。
-                if attempt < 2 and ("locked" in str(exc).lower() or "busy" in str(exc).lower()):
+                # 2026-12-06: 字符串匹配升级为 _is_db_lock_error 类型闸门
+                # (sqlite3.OperationalError 且文案含 locked/busy) —— 与
+                # _to_thread_lock_safe 同一判定函数, 文本碰巧含 locked 的
+                # 非 DB 异常 (如 ValueError("locked up")) 不再原地空转。
+                if attempt < 2 and _is_db_lock_error(exc):
                     await asyncio.sleep(delay)
                     delay *= 2
                     continue
