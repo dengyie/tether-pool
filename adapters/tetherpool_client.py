@@ -6,6 +6,7 @@ Supports batch account allocation, zero-config parametric gateway URLs, and batt
 
 import json
 import os
+import time
 import urllib.request
 import urllib.error
 from urllib.parse import urlparse, urlencode, quote
@@ -42,7 +43,7 @@ class TetherPoolClient:
         self,
         api_base: str = "http://127.0.0.1:9100",
         gateway_base: str = "http://127.0.0.1:9101",
-        timeout: float = 15.0,
+        timeout: float = 8.0,
         api_token: Optional[str] = None,
         service_tokens: Optional[Dict[str, str]] = None,
     ):
@@ -58,12 +59,20 @@ class TetherPoolClient:
                     if service.strip() and token.strip():
                         self.service_tokens[service.strip()] = token.strip()
 
+    # 2026-12-06 重试加固: 仅幂等请求 (全部 GET 与 acquire 类 POST) 对网络错误
+    # (URLError/socket 超时) 与 HTTP 5xx 做 3 次指数退避重试 (0.5s/1s/2s);
+    # report 等写操作声明 idempotent=False 绝不重试 (防重复上报), 4xx 是
+    # 确定性失败 (鉴权/参数) 也不重试。默认 timeout 15s -> 8s (构造参数可覆盖)。
+    RETRY_ATTEMPTS = 3
+    RETRY_BACKOFF = (0.5, 1.0, 2.0)
+
     def _http_request(
         self,
         method: str,
         path: str,
         params: Optional[Dict[str, Any]] = None,
-        data: Optional[Dict[str, Any]] = None
+        data: Optional[Dict[str, Any]] = None,
+        idempotent: bool = False
     ) -> Dict[str, Any]:
         url = f"{self.api_base}{path}"
         if params:
@@ -84,20 +93,32 @@ class TetherPoolClient:
             headers["Content-Type"] = "application/json"
             req_body = json.dumps(data).encode("utf-8")
 
-        req = urllib.request.Request(url, data=req_body, headers=headers, method=method)
-        try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                resp_data = resp.read().decode("utf-8")
-                return json.loads(resp_data) if resp_data else {}
-        except urllib.error.HTTPError as e:
-            err_body = e.read().decode("utf-8")
+        last_error: Optional[BaseException] = None
+        for attempt in range(self.RETRY_ATTEMPTS):
+            if attempt:
+                time.sleep(self.RETRY_BACKOFF[min(attempt - 1, len(self.RETRY_BACKOFF) - 1)])
+            req = urllib.request.Request(url, data=req_body, headers=headers, method=method)
             try:
-                detail = json.loads(err_body).get("detail", err_body)
-            except Exception:
-                detail = err_body
-            raise RuntimeError(f"TetherPool API Error [{e.code}]: {detail}") from e
-        except Exception as e:
-            raise RuntimeError(f"Failed to connect to TetherPool API at {url}: {e}") from e
+                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                    resp_data = resp.read().decode("utf-8")
+                    return json.loads(resp_data) if resp_data else {}
+            except urllib.error.HTTPError as e:
+                if idempotent and e.code >= 500 and attempt < self.RETRY_ATTEMPTS - 1:
+                    last_error = e
+                    continue
+                err_body = e.read().decode("utf-8")
+                try:
+                    detail = json.loads(err_body).get("detail", err_body)
+                except Exception:
+                    detail = err_body
+                raise RuntimeError(f"TetherPool API Error [{e.code}]: {detail}") from e
+            except Exception as e:
+                if idempotent and attempt < self.RETRY_ATTEMPTS - 1:
+                    last_error = e
+                    continue
+                raise RuntimeError(f"Failed to connect to TetherPool API at {url}: {e}") from e
+        # 不可达: 最后一轮要么 return 要么 raise; 兜底保类型完备
+        raise RuntimeError(f"Failed to connect to TetherPool API at {url}: {last_error}")
 
     # --- Allocation & Egress Management ---
 
@@ -154,26 +175,30 @@ class TetherPoolClient:
             params["tier"] = tier
         if tier_policy:
             params["tier_policy"] = tier_policy
-        return self._http_request("POST", "/v1/allocation/acquire", params=params)
+        # acquire 类 POST 幂等: 重复提交只重定位同一 account 的绑定, 可安全重试
+        return self._http_request("POST", "/v1/allocation/acquire", params=params,
+                                  idempotent=True)
 
     def release_account(self, account_id: str, service: str = "default") -> bool:
         """
         Releases an account's IP allocation.
         """
-        res = self._http_request("POST", "/v1/allocation/release", params={"service": service, "account_id": account_id})
+        res = self._http_request("POST", "/v1/allocation/release",
+                                 params={"service": service, "account_id": account_id})
         return res.get("success", False)
 
     def get_status(self) -> Dict[str, Any]:
         """
         Retrieves cluster-wide allocation metrics and load per node.
         """
-        return self._http_request("GET", "/v1/allocation/status")
+        return self._http_request("GET", "/v1/allocation/status", idempotent=True)
 
     def list_service_accounts(self, service: str) -> List[Dict[str, Any]]:
         """
         Lists all assigned accounts for a given service.
         """
-        return self._http_request("GET", "/v1/allocation/accounts", params={"service": service})
+        return self._http_request("GET", "/v1/allocation/accounts",
+                                  params={"service": service}, idempotent=True)
 
     # --- Zero-Config Gateway URL Generation ---
 
@@ -231,4 +256,6 @@ class TetherPoolClient:
             "target_service": service,
             "force_rebind": force_rebind
         }
+        # report 类写操作绝不重试 (idempotent 默认 False): 重复上报会触发多次
+        # hot-swap/battery 事件
         return self._http_request("POST", "/v1/battery/event", data=payload)

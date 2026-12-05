@@ -8,6 +8,8 @@
 
 判定: 任一池样本全失败 / 网关 3 连败 / 抽样错配率 >50% => 打 [HOURLY_CONN_FAIL]
 并退出 1 (grep 告警用); 否则落一行 [HOURLY_CONN_OK] 摘要。
+分级 (2026-12-06): 同一链连续 >=6 轮非 OK 标 [CRITICAL]; 返回码 全灭 rc=2 /
+多数链降级 (>=半数) rc=1 / 个别链降级 rc=1, 正常 rc=0 (cron 不看, 人工 grep 便利)。
 
 约束: 系统 python3 (无 pydantic) —— 不 import core.*; 只读 sqlite; 凭据走环境变量。
 """
@@ -17,6 +19,10 @@ DB = "/opt/ip-pool/data/ip_pool.db"
 STATE = "/tmp/hourly_conn_prev_fail"   # 上一轮失败池名单 (小样本瞬时抖动防误报)
 FAIL_DETAIL = "/tmp/hourly_conn_fail_detail"  # 上一轮各失败池的失败 detail (判定 listener 级)
 LAST_RESTART = "/tmp/hourly_conn_last_restart"  # 限频: 距上次自动重启 >= 60min 才允许
+# 2026-12-06 慢性告警分级: 各链连续非 OK 轮数 (JSON {链名: 轮数}); 同一链连续
+# >= CRITICAL_STREAK 轮非 OK 在告警文案标 [CRITICAL], 人工 grep 一眼分辨慢性故障
+STREAK = "/tmp/hourly_conn_streaks"
+CRITICAL_STREAK = 6
 RESTART_MIN_INTERVAL = 3600
 RESTART_LOCK = "/tmp/hourly_conn_restart.lock"
 # listener 级失败特征 (TCP/SOCKS5 握手都过不去) vs 应用层失败 (region mismatch /
@@ -116,6 +122,10 @@ def main():
     conn = sqlite3.connect(f"file:{DB}?mode=ro", uri=True)
     cur = conn.cursor()
     report, alarms, pool_details = [], [], {}
+    try:
+        streaks = json.load(open(STREAK))
+    except Exception:
+        streaks = {}
     for pool, where in POOLS:
         rows = cur.execute(
             f"SELECT name, port, region, exit_ip FROM nodes "
@@ -143,7 +153,15 @@ def main():
             details.append(f"{name}:{'OK' if ok else detail}")
         pool_details[pool] = details
         tag = "OK" if oks > 0 else "FAIL"
-        report.append(f"{pool}: {oks}/{len(rows)} alive [{tag}]")
+        line = f"{pool}: {oks}/{len(rows)} alive [{tag}]"
+        # 2026-12-06 慢性分级: 连续非 OK 轮数累计, >= CRITICAL_STREAK 标 [CRITICAL]
+        if oks == 0 or oks < len(rows) // 2:
+            streaks[pool] = streaks.get(pool, 0) + 1
+            if streaks[pool] >= CRITICAL_STREAK:
+                line += f" [CRITICAL x{streaks[pool]}r]"
+        else:
+            streaks.pop(pool, None)
+        report.append(line)
         if oks == 0:
             alarms.append(f"{pool}:0/{len(rows)}-alive")
         elif oks < len(rows) // 2:
@@ -153,6 +171,16 @@ def main():
     report.append(f"gateway: {gw_ok}/{GATEWAY_N} ok")
     if gw_ok == 0:
         alarms.append("gateway:0/3")
+        streaks["gateway"] = streaks.get("gateway", 0) + 1
+        if streaks["gateway"] >= CRITICAL_STREAK:
+            report[-1] += f" [CRITICAL x{streaks['gateway']}r]"
+    else:
+        streaks.pop("gateway", None)
+    # 落盘连续非 OK 轮数 (慢性分级状态), 所有退出路径共享
+    try:
+        json.dump(streaks, open(STREAK, "w"))
+    except OSError:
+        pass
 
     stamp = time.strftime("%Y-%m-%d %H:%M:%S")
     if alarms:
@@ -169,6 +197,19 @@ def main():
             prev_details = {}
         curr = {a.split(":")[0] for a in alarms}
         persistent = prev & curr
+        # 2026-12-06 分级返回码: 六链 (len(POOLS)+1, gen 下线后 5 池+网关) 全灭
+        # rc=2 / 多数链降级 (>=半数) rc=1 / 个别链降级 rc=1。cron 不看 rc, 纯人工
+        # grep 便利: `echo $?` 一眼分辨事故量级。
+        total_chains = len(POOLS) + 1
+        non_ok = len(curr)
+        if non_ok >= total_chains:
+            severity, rc = f"ALL_DOWN({non_ok}/{total_chains})", 2
+        elif non_ok * 2 >= total_chains:
+            severity, rc = f"MAJORITY_DEGRADED({non_ok}/{total_chains})", 1
+        else:
+            severity, rc = f"PARTIAL({non_ok}/{total_chains})", 1
+        chronic = {p: streaks[p] for p in sorted(curr) if streaks.get(p, 0) >= CRITICAL_STREAK}
+        critical_tag = f" :: [CRITICAL] chronic={chronic}" if chronic else ""
         # 落本轮失败 detail, 供下一轮判定 listener 级故障
         try:
             json.dump(pool_details, open(FAIL_DETAIL, "w"))
@@ -176,8 +217,8 @@ def main():
             pass
         if persistent:
             print(f"[HOURLY_CONN_FAIL] {stamp} :: {'; '.join(report)} :: "
-                  f"PERSISTENT_ALARMS={sorted(persistent)} (2nd consecutive round)", file=sys.stderr)
-            rc = 1
+                  f"PERSISTENT_ALARMS={sorted(persistent)}{critical_tag} "
+                  f"SEVERITY={severity} (2nd consecutive round)", file=sys.stderr)
             # 自动重启 (listener 级自愈): 同池连续两轮 FAIL + 失败 detail 里
             # TCP/握手级占比 >=80% + 距上次重启 >=60min。节点级故障 (部分死/
             # region 错配) 不重启 —— 重启只治 listener 假死, 治不了单节点。
@@ -214,17 +255,24 @@ def main():
                 try:
                     print(f"[CONN_RESTART] {stamp} restarting {service} for pool={pool} "
                           f"(listener-level failure {listener_lvl}/{len(fails)})", file=sys.stderr)
+                    # 2026-12-06 收敛: 只重启判坏链对应的单个程序/单元。不再调
+                    # refresh_common.restart_services —— 那会连带重启 api/gateway
+                    # (三程序组), 链路判坏只治桥核, 无辜单元不该陪 restart。
+                    # 容器无独立 pigeonw-bridge 程序 (slots 由 huawei-bridge 承载),
+                    # 归一到承载程序。
+                    unit = service
                     if _IN_CONTAINER:
-                        # supervisorctl 不存在 per-service pigeonw-bridge, 直接整组重启
-                        from refresh_common import restart_services
-                        restart_services()
+                        if unit == "pigeonw-bridge":
+                            unit = DEFAULT_BRIDGE
+                        subprocess.run(["supervisorctl", "restart", unit],
+                                       check=False, timeout=120)
                         time.sleep(10)
                         # 复验: supervisor 状态 + 该池抽样 3 个节点握手
-                        active = subprocess.run(["supervisorctl", "status", "ip-pool-huawei-bridge"],
+                        active = subprocess.run(["supervisorctl", "status", unit],
                                                 capture_output=True, text=True).stdout.strip()
                         active = "active" if "RUNNING" in active else active
                     else:
-                        subprocess.run(["systemctl", "restart", service], check=False)
+                        subprocess.run(["systemctl", "restart", service], check=False, timeout=120)
                         time.sleep(10)
                         # 复验: 服务 active + 该池抽样 3 个节点握手
                         active = subprocess.run(["systemctl", "is-active", service],
@@ -237,20 +285,32 @@ def main():
                         ok, _ = socks5_probe("127.0.0.1", rp, "hk", region_check=False)
                         re_ok += ok
                     verify = "ok" if (active == "active" and re_ok > 0) else f"still-bad(active={active},re_ok={re_ok})"
-                    print(f"[CONN_RESTART] pool={pool} service={service} verify={verify}", file=sys.stderr)
-                    open(LAST_RESTART, "w").write(str(time.time()))
-                    restarted.append(f"{pool}:{service}:{verify}")
+                    print(f"[CONN_RESTART] pool={pool} service={unit} verify={verify}", file=sys.stderr)
+                    if verify == "ok":
+                        # 2026-12-06: 重启有效才写限频时间戳; still-bad 不写 ——
+                        # 升级判断能看到「重启无效」, 且限频窗口不被无效重启续期
+                        open(LAST_RESTART, "w").write(str(time.time()))
+                    restarted.append(f"{pool}:{unit}:{verify}")
                 finally:
                     fcntl.flock(lock_fd, fcntl.LOCK_UN)
                     lock_fd.close()
             if restarted:
-                # 重启动作已做: 清两轮失败状态, 下一轮重新累计 (避免下轮立刻又触发)
-                try:
-                    os.unlink(STATE)
-                except OSError:
-                    pass
+                still_bad = [r for r in restarted if "still-bad" in r]
+                if still_bad:
+                    # 重启无效的池: STATE 只保留 still-bad 名单 (不清状态) ——
+                    # 下一轮继续按 persistent 处理, 重启无效对升级路径可见
+                    try:
+                        open(STATE, "w").write(" ".join(sorted({r.split(":")[0] for r in still_bad})))
+                    except OSError:
+                        pass
+                else:
+                    # 重启动作全部有效: 清两轮失败状态, 下一轮重新累计 (避免下轮立刻又触发)
+                    try:
+                        os.unlink(STATE)
+                    except OSError:
+                        pass
                 conn.close()
-                return 1 if any("still-bad" in r for r in restarted) else 0
+                return 1 if still_bad else 0
             open(STATE, "w").write(" ".join(curr))
             conn.close()
             return rc
