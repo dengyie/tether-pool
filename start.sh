@@ -65,6 +65,21 @@ if [ -n "$PYTEST_CURRENT_TEST" ]; then
     exit 1
 fi
 
+# 2026-12-05 迁移闸门: IP-Pool 生产逻辑已全量迁至 tebi 远端 (/opt/ip-pool,
+# Supervisor 守护)。本地再拉起 :9100/:9101 会与远端生产分裂 (本地旧库/旧
+# 网关接管请求 = 数据分叉 + 出口指纹漂移), 默认拒绝; 离线开发/测试需显式
+# IP_POOL_ALLOW_LOCAL_DEV=1 绕过 (仅限 loopback 绑定, 上面的非 loopback
+# token 校验仍然生效)。
+if [ "${IP_POOL_ALLOW_LOCAL_DEV:-}" != "1" ]; then
+    cat >&2 <<'EOF'
+[-] IP-Pool 生产已迁移 tebi 远端 (/opt/ip-pool, Supervisor 守护)。
+    本机不再承担 API/gateway/bridge 职责; 此脚本仅保留给离线开发测试。
+    确需本地起服务: IP_POOL_ALLOW_LOCAL_DEV=1 ./start.sh   (仅限 loopback)
+    远端操作: ssh tebi; supervisorctl status
+EOF
+    exit 1
+fi
+
 # Guard against inherited ephemeral test database paths
 case "${IP_POOL_DB:-}" in
     *pytest*|*tmp*|*test_isolated.db*)
@@ -73,6 +88,17 @@ case "${IP_POOL_DB:-}" in
 esac
 
 mkdir -p "$LOG_DIR" "$DATA_DIR"
+
+# 并发启动锁 (2026-11-28 review P1): 两个 start.sh 同时跑会双拉 uvicorn 抢 :9100,
+# 后者启动失败但 PID 文件互相覆盖, 状态不可判。持有期 = 整个 start/stop 命令。
+# macOS 无 flock(1): 用 lockf(1) 的 fd 形式 —— 锁挂脚本自身的 fd, 进程退出
+# 内核自动释放 (无陈锁残留); fd 形式隐含 -k (文件保留但锁随 fd 消亡)。
+LOCK_FILE="$DATA_DIR/ip-pool-start.lock"
+exec 9>>"$LOCK_FILE"
+if ! lockf -s -t 0 /dev/fd/9 true 2>/dev/null; then
+    echo "[-] Another start.sh instance holds $LOCK_FILE — refusing concurrent run." >&2
+    exit 1
+fi
 
 wait_for_pid_exit() {
     local pid=$1
@@ -161,27 +187,32 @@ start_services() {
         fi
     done
 
-    # 1. Start Control Plane (FastAPI) on :9100
+    # 1. Start Control Plane (FastAPI) on :9100 — keeper 守护 (2026-11-28 review P0:
+    #    裸 nohup 崩溃即静默停服; 复用 bridge_keeper 退避语义, 2s→60s 封顶)
     if [ -f "$PID_API" ] && ps -p "$(cat "$PID_API")" > /dev/null 2>&1; then
         echo "[*] Control Plane already running with PID $(cat "$PID_API")"
     else
-        echo "[*] Starting Control Plane on $HOST:$PORT..."
-        nohup "$DIR/.venv/bin/uvicorn" api.server:app --host "$HOST" --port "$PORT" --workers 1 \
-            --log-config "$DIR/config/uvicorn-logging.json" > "$LOG_API" 2>&1 &
+        echo "[*] Starting Control Plane on $HOST:$PORT (keeper-supervised)..."
+        nohup "$DIR/scripts/service_keeper.sh" api \
+            "$LOG_API" \
+            "$DIR/.venv/bin/uvicorn" api.server:app --host "$HOST" --port "$PORT" --workers 1 \
+            --log-config "$DIR/config/uvicorn-logging.json" > /dev/null 2>&1 &
         echo $! > "$PID_API"
         sleep 1
     fi
 
-    # 2. Start Unified Forward Proxy Gateway on :9101
+    # 2. Start Unified Forward Proxy Gateway on :9101 — keeper 守护 (同上)
     if [ -f "$PID_GW" ] && ps -p "$(cat "$PID_GW")" > /dev/null 2>&1; then
         echo "[*] Forward Gateway already running with PID $(cat "$PID_GW")"
     else
-        echo "[*] Starting Unified Forward Gateway on $GATEWAY_HOST:$GATEWAY_PORT..."
+        echo "[*] Starting Unified Forward Gateway on $GATEWAY_HOST:$GATEWAY_PORT (keeper-supervised)..."
         # GATEWAY_ATTEMPT_TIMEOUT: 单次上游拨号总预算。AWS 中转家宽链
         # (网关→桥→mihomo→AWS→vendor) CONNECT 建立需 1.5–4s, 默认 2.0s 必超时。
         GATEWAY_HOST="$GATEWAY_HOST" GATEWAY_PORT="$GATEWAY_PORT" \
             GATEWAY_ATTEMPT_TIMEOUT="${GATEWAY_ATTEMPT_TIMEOUT:-8}" \
-            nohup "$VENV_PYTHON" gateway/server.py > "$LOG_GW" 2>&1 &
+            nohup "$DIR/scripts/service_keeper.sh" gateway \
+            "$LOG_GW" \
+            "$VENV_PYTHON" gateway/server.py > /dev/null 2>&1 &
         echo $! > "$PID_GW"
         sleep 1
     fi

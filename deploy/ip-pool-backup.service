@@ -1,0 +1,16 @@
+[Unit]
+Description=IP Pool daily DB snapshot (VACUUM INTO + KEEP rotation)
+Documentation=file:///opt/ip-pool/scripts/backup_db.py
+After=network.target
+
+[Service]
+Type=oneshot
+User=root
+WorkingDirectory=/opt/ip-pool
+Environment=IP_POOL_BACKUP_KEEP=7
+ExecStart=/opt/ip-pool/.venv/bin/python3 /opt/ip-pool/scripts/backup_db.py
+Nice=10
+IOSchedulingClass=idle
+# VACUUM INTO 在 500MB 库上通常 <10s；busy 时 sqlite busy_timeout 会等 60s，
+# 留足余量。失败不重试（下个周期再补），避免与生产写者抢锁。
+TimeoutStartSec=300

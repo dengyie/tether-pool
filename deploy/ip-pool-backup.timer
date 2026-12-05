@@ -1,0 +1,13 @@
+[Unit]
+Description=IP Pool daily DB snapshot timer
+
+[Timer]
+# 与 Mac 实例 backup_db.sh 的每日 04:10 同一时刻。
+# 避开 :00 整点（其它 timer 集中）与 decidex-deploy-sync 的 15min 节奏。
+OnCalendar=*-*-* 04:10:00
+# 关机错过的补跑（补跑只出一份快照，轮转保证总量不涨）。
+Persistent=true
+RandomizedDelaySec=300
+
+[Install]
+WantedBy=timers.target
