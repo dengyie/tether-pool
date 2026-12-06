@@ -19,10 +19,11 @@ from core.store_bindings import BindingStore
 from core.store_events import EventStore
 from core.store_bans import BanStore
 from core.store_metrics import MetricsStore
+from core.store_entries import EntryStore
 
 DB_PATH = _BASE_DB_PATH  # 兼容旧导入 (环境变量 IP_POOL_DB 在 storage_base 求值)
 
 
-class Storage(StorageBase, NodeStore, BindingStore, EventStore, BanStore, MetricsStore):
+class Storage(StorageBase, NodeStore, BindingStore, EventStore, BanStore, MetricsStore, EntryStore):
     """组合门面: MRO 沿用各域 mixin 的方法; 事务辅助 (_immediate_txn) 在基座。"""
     pass

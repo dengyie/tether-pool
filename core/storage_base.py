@@ -330,6 +330,25 @@ class StorageBase:
                     PRIMARY KEY (name, labels)
                 );
 
+                -- 接入层入口注册表 (Mango Backbone P0, 2026-12-06): 仅公开参数
+                -- (server/port/sni/public_key/short_id), 不含 uuid/密码/私钥。
+                CREATE TABLE IF NOT EXISTS backbone_entries (
+                    entry_id TEXT PRIMARY KEY,
+                    region TEXT NOT NULL,
+                    mesh_ip TEXT NOT NULL,
+                    protocol TEXT NOT NULL,
+                    server TEXT NOT NULL,
+                    port INTEGER NOT NULL,
+                    sni TEXT NOT NULL,
+                    public_key TEXT,
+                    short_id TEXT,
+                    enabled INTEGER NOT NULL DEFAULT 0,
+                    health TEXT NOT NULL DEFAULT 'unprobed',
+                    health_checked_at TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_nodes_region ON nodes(region);
                 CREATE INDEX IF NOT EXISTS idx_nodes_status ON nodes(status);
                 CREATE INDEX IF NOT EXISTS idx_nodes_egress ON nodes(egress_type);
@@ -349,6 +368,9 @@ class StorageBase:
                 CREATE INDEX IF NOT EXISTS idx_allocations_node ON account_allocations(node_name);
                 CREATE INDEX IF NOT EXISTS idx_allocations_account ON account_allocations(account_id);
                 CREATE INDEX IF NOT EXISTS idx_leases_node ON leases(node_name);
+                CREATE INDEX IF NOT EXISTS idx_backbone_entries_region ON backbone_entries(region);
+                CREATE INDEX IF NOT EXISTS idx_backbone_entries_publish
+                    ON backbone_entries(enabled, health, health_checked_at);
             """)
 
             # Migration for existing databases

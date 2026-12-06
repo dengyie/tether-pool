@@ -407,6 +407,74 @@ http://<account_id>:<gateway_password>@<gateway_host>:9101
 
 ---
 
+## 六·补充、接入层入口注册表 API (Backbone Ingress Registry — P0)
+
+用于维护 Mango Backbone 接入层入口（`vless_reality` / `hysteria2`）。每个入口只保存
+**公开连接参数** `server / port / sni / public_key / short_id`；**不保存** uuid、密码、
+私钥等用户凭据。`mesh_ip` 为内网私有地址，仅管理面可见，绝不会出现在公开清单中。
+
+### 鉴权契约（新接口 fail-closed）
+
+| 端点 | 允许的凭据 |
+|---|---|
+| 管理面 `/v1/entries*` | `IP_POOL_API_TOKEN` **或** `IP_POOL_ADMIN_TOKEN` |
+| 公开清单 `GET /v1/backbone/entries` | `IP_POOL_API_TOKEN` **或** `IP_POOL_SERVICE_TOKENS=backbone=<token>` |
+
+- **未配置任何令牌**：新接口直接返回 `503`，不沿用旧读端点的 mesh 内网 fail-open。
+- **`IP_POOL_ADMIN_TOKEN` 不能读取公开清单**：既有 bearer 中间件只在管理路径前缀上识别
+  admin token，因此清单契约明确只认全局 token 或 `backbone` service token。仅配置 admin
+  token 的部署可管理入口，但清单返回 `503`（需要另行配置全局 token 或 backbone 服务令牌）。
+- **同时配置全局 token 与 service token 时**，使用 backbone service token 调用清单需带
+  `?service=backbone`（既有中间件按 service scope 校验）；仅配 service token 的部署可直接
+  用 `Authorization: Bearer <backbone-token>`。
+- 旧端点（`/v1/nodes`、`/v1/acquire` 等）的授权语义与 fail-open 行为**不变**。
+
+### 1. 管理端点
+
+- `GET /v1/entries?limit=100` — 列出全部入口（含禁用/不健康），`limit` 上限 500。
+- `POST /v1/entries` — 创建或幂等 upsert 入口（`entry_id` 已存在则更新配置）。
+- `GET /v1/entries/{entry_id}` — 单条详情，缺失返回 404。
+- `PUT /v1/entries/{entry_id}` — **全量替换**（不提供 PATCH）；`enabled` 在同一文档中更新。
+- `DELETE /v1/entries/{entry_id}` — 删除，缺失返回 404。
+- `POST /v1/entries/{entry_id}/health` — 仅上报健康 `{"health": "healthy|degraded|dead"}`；
+  **只改健康，永远不会启用入口**，时间戳由服务端以 UTC 写入。
+
+请求体示例（`vless_reality`）：
+
+```json
+{
+  "entry_id": "hk-reality-01",
+  "region": "hk",
+  "mesh_ip": "10.144.144.2",
+  "protocol": "vless_reality",
+  "server": "hk.example.com",
+  "port": 443,
+  "sni": "www.microsoft.com",
+  "public_key": "jNXHt1yRo0vDuchQlIP6Z0ZvjT3KtzVI-T4E7RoLJS0",
+  "short_id": "a1b2c3d4",
+  "enabled": false
+}
+```
+
+校验规则（`extra=forbid`，未知字段一律 422）：
+- `server` 必须是**裸 host**（域名 / IPv4 / IPv6），不能带 `scheme://`、端口或路径。
+- `mesh_ip` 必须是 RFC1918 或 IPv6 ULA 私有地址。
+- `port` 为严格整数，范围 `1..65535`。
+- `vless_reality` 必须提供 `sni` 与 `public_key`；`public_key` 必须是规范 base64url
+  编码的 32 字节 x25519 公钥；`short_id` 为偶数长度十六进制（≤16 字符）。
+- `hysteria2` 必须提供 TLS `sni`，且不得携带 `public_key` / `short_id`。
+- `enabled` 默认 `false`；`health` 初始为 `unprobed`，只能由健康上报端点修改。
+
+### 2. 公开清单（仅可用入口）
+
+- **方法**：`GET /v1/backbone/entries?limit=100`（上限 500）
+- **返回**：仅 `entry_id / region / protocol / server / port / sni / public_key / short_id`。
+- **过滤条件**：`enabled=true` **且** `health ∈ {healthy, degraded}` **且** 健康检查时间在
+  **300 秒 TTL** 内；禁用、未探活、dead 或过期的入口不会下发。
+- 响应中**不包含** `mesh_ip`、健康时间戳、uuid、密码或私钥。
+
+---
+
 ## 七、故障域与死节点自愈指标 (R3 / R7)
 
 以下指标由网关进程写入共享的 `runtime_metrics` 表，由控制面 `/metrics` 端点统一渲染，因此**只需抓取控制面一个端点**。

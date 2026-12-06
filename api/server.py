@@ -24,6 +24,7 @@ from core.models import (
     lease_from_node
 )
 from core.storage import Storage
+from api.backbone import build_router, make_auth_dependency
 from core.prober import Prober
 from core.router import Router, CapacityExhaustedError
 from core.ban import node_isp
@@ -61,7 +62,9 @@ for _pair in os.environ.get("IP_POOL_SERVICE_TOKENS", "").split(","):
 # 无尾斜杠条目按「精确匹配或子路径」语义 (与旧 6 段 or 条件逐字等价 ——
 # /v1/nodesfoo 不会因 startswith('/v1/nodes') 被误判为管理路径);
 # 尾斜杠条目按 startswith 前缀语义。
-ADMIN_PATH_PREFIXES = ("/v1/nodes", "/v1/config/", "/v1/probe", "/v1/circuit/")
+ADMIN_PATH_PREFIXES = (
+    "/v1/nodes", "/v1/config/", "/v1/probe", "/v1/circuit/", "/v1/entries",
+)
 
 
 def _is_admin_path(path: str) -> bool:
@@ -610,6 +613,20 @@ app = FastAPI(
     description="Unified Global Egress IP Pool System with Dual-Stack Health Probing & Sticky Routing",
     version="1.0.0",
     lifespan=lifespan
+)
+
+# Backbone ingress registry (P0): built from a factory, never capturing globals.
+# The storage accessor reads api.server.storage per request so conftest's isolated
+# storage is honoured without import-time binding. Auth scopes: admin and manifest.
+app.include_router(
+    build_router(
+        get_storage=lambda: storage,
+        auth_dependency=make_auth_dependency(
+            get_api_token=lambda: API_TOKEN,
+            get_admin_token=lambda: ADMIN_TOKEN,
+            get_service_tokens=lambda: SERVICE_TOKENS,
+        ),
+    )
 )
 
 
