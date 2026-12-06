@@ -41,7 +41,7 @@ def test_retired_binding_cleanup_advances_epoch_preserves_history_and_clears_lea
 
     removed = teleapi_pool_refresh.cleanup_retired_bindings(db_path, {"retired-a"})
 
-    assert removed == 2
+    assert removed == 4  # svc-a/svc-b + 2 default bindings on retired-a
     assert storage.get_binding_epoch("svc-a")["epoch"] == epoch_a + 1
     assert storage.get_binding_epoch("svc-b")["epoch"] == epoch_b + 1
     assert storage.get_allocation("svc-a", "account-a") is None

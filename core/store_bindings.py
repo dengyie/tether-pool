@@ -24,35 +24,27 @@ class BindingStore:
     """绑定域: leases 镜像 / account_allocations 权威表 / epoch 与变更流。"""
 
     def set_lease(self, account_id: str, node_name: str, rebind_reason: Optional[str] = None) -> LeaseInfo:
-        """[test-only legacy primitive] 只写 leases 镜像、不写权威表。
-
-        生产绑定路径一律走 batch_save_allocations (权威行+镜像同事务)。
-        本方法 2026-11-22 review 确认生产 0 调用, 仅为测试构造「历史崩溃
-        残留的孤儿镜像行」而保留 (test_constraint_persistence /
-        test_failover_hardening 的 lease-adopt 用例)。新代码禁用。"""
+        """Compatibility helper backed directly by account_allocations (service='default')."""
         now_str = datetime.now().isoformat()
         with self._get_conn() as conn:
-            # 读改写原子化 (2026-11-15 review storage#3): rebind 计数基线 SELECT
-            # 与 INSERT 并发下必须同快照
             with self._immediate_txn(conn):
-                # A rebind (as opposed to a first bind) bumps the account's counter so the
-                # "hot account" signal in R2 is observable.
                 existing = conn.execute(
-                    "SELECT node_name FROM leases WHERE account_id = ?", (account_id,)
+                    "SELECT node_name FROM account_allocations WHERE service = 'default' AND account_id = ?",
+                    (account_id,),
                 ).fetchone()
                 is_rebind = bool(existing and existing["node_name"] != node_name)
                 conn.execute("""
-                    INSERT INTO leases (account_id, node_name, assigned_at, rebind_count, last_rebind_reason)
-                    VALUES (?, ?, ?, ?, ?)
-                    ON CONFLICT(account_id) DO UPDATE SET
+                    INSERT INTO account_allocations (service, account_id, node_name, allocated_at, rebind_count, last_rebind_reason)
+                    VALUES ('default', ?, ?, ?, ?, ?)
+                    ON CONFLICT(service, account_id) DO UPDATE SET
                         node_name = excluded.node_name,
-                        assigned_at = excluded.assigned_at,
-                        rebind_count = leases.rebind_count + CASE WHEN leases.node_name != excluded.node_name THEN 1 ELSE 0 END,
-                        last_rebind_reason = CASE WHEN leases.node_name != excluded.node_name THEN excluded.last_rebind_reason ELSE leases.last_rebind_reason END
+                        allocated_at = excluded.allocated_at,
+                        rebind_count = account_allocations.rebind_count + CASE WHEN account_allocations.node_name != excluded.node_name THEN 1 ELSE 0 END,
+                        last_rebind_reason = CASE WHEN account_allocations.node_name != excluded.node_name THEN excluded.last_rebind_reason ELSE account_allocations.last_rebind_reason END
                 """, (account_id, node_name, now_str, 1 if is_rebind else 0, rebind_reason or ""))
                 row = conn.execute(
-                    "SELECT rebind_count, last_rebind_reason FROM leases WHERE account_id = ?",
-                    (account_id,)
+                    "SELECT rebind_count, last_rebind_reason FROM account_allocations WHERE service = 'default' AND account_id = ?",
+                    (account_id,),
                 ).fetchone()
 
         node = self.get_node(node_name)
@@ -72,11 +64,11 @@ class BindingStore:
     def get_lease(self, account_id: str) -> Optional[LeaseInfo]:
         with self._get_conn() as conn:
             row = conn.execute("""
-                SELECT l.account_id, l.node_name, l.assigned_at, l.rebind_count, l.last_rebind_reason,
+                SELECT a.account_id, a.node_name, a.allocated_at AS assigned_at, a.rebind_count, a.last_rebind_reason,
                        n.host, n.port, n.protocol, n.exit_ip, n.region, n.egress_type, n.tier
-                FROM leases l
-                JOIN nodes n ON l.node_name = n.name
-                WHERE l.account_id = ?
+                FROM account_allocations a
+                JOIN nodes n ON a.node_name = n.name
+                WHERE a.service = 'default' AND a.account_id = ?
             """, (account_id,)).fetchone()
             if row:
                 return LeaseInfo(
@@ -96,11 +88,11 @@ class BindingStore:
     def get_leases_for_node(self, node_name: str) -> List[LeaseInfo]:
         with self._get_conn() as conn:
             rows = conn.execute("""
-                SELECT l.account_id, l.node_name, l.assigned_at, l.rebind_count, l.last_rebind_reason,
+                SELECT a.account_id, a.node_name, a.allocated_at AS assigned_at, a.rebind_count, a.last_rebind_reason,
                        n.host, n.port, n.protocol, n.exit_ip, n.region, n.egress_type, n.tier
-                FROM leases l
-                JOIN nodes n ON l.node_name = n.name
-                WHERE l.node_name = ?
+                FROM account_allocations a
+                JOIN nodes n ON a.node_name = n.name
+                WHERE a.service = 'default' AND a.node_name = ?
             """, (node_name,)).fetchall()
             return [
                 LeaseInfo(
@@ -126,8 +118,8 @@ class BindingStore:
     ):
         """
         Atomically upserts account allocations: List of (service, account_id, node_name, allocated_at).
-        When a binding's node changes, its rebind counter is incremented, the legacy lease
-        mirror is updated, the service binding epoch is advanced and a change-log row is
+        When a binding's node changes, its rebind counter is incremented,
+        the service binding epoch is advanced and a change-log row is
         appended — all in the same transaction so rehomes are all-or-nothing and a
         downstream reconciler can never observe a half-migrated binding (R2/R3/R5).
 
@@ -248,40 +240,7 @@ class BindingStore:
                         for service, account_id, old, new in changed
                     ])
 
-                    # `leases` is an account-keyed compatibility mirror and therefore can
-                    # only represent the default namespace.  Service-scoped allocations
-                    # must never overwrite it with an ambiguous binding.
-                    lease_moves: Dict[str, Tuple[str, int]] = {
-                        account_id: (new, 1 if old is not None else 0)
-                        for service, account_id, old, new in changed
-                        if service == "default"
-                    }
-                    if lease_moves:
-                        conn.executemany("""
-                            INSERT INTO leases (account_id, node_name, assigned_at, rebind_count, last_rebind_reason,
-                                                bound_region, bound_region_strict, bound_egress_type, bound_tier, bound_tier_policy)
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                            ON CONFLICT(account_id) DO UPDATE SET
-                                node_name = excluded.node_name,
-                                assigned_at = excluded.assigned_at,
-                                rebind_count = leases.rebind_count + CASE WHEN leases.node_name != excluded.node_name THEN 1 ELSE 0 END,
-                                last_rebind_reason = CASE WHEN leases.node_name != excluded.node_name THEN excluded.last_rebind_reason ELSE leases.last_rebind_reason END,
-                                bound_region = CASE WHEN ?=1 THEN ? ELSE leases.bound_region END,
-                                bound_region_strict = CASE WHEN ?=1 THEN ? ELSE leases.bound_region_strict END,
-                                bound_egress_type = CASE WHEN ?=1 THEN ? ELSE leases.bound_egress_type END,
-                                bound_tier = CASE WHEN ?=1 THEN ? ELSE leases.bound_tier END,
-                                bound_tier_policy = CASE WHEN ?=1 THEN ? ELSE leases.bound_tier_policy END
-                        """, [
-                            (account_id, node, now_str, initial, reason,
-                             _c(("default", account_id))[1], _c(("default", account_id))[2],
-                             _c(("default", account_id))[3], _c(("default", account_id))[4], _c(("default", account_id))[5],
-                             _c(("default", account_id))[0], _c(("default", account_id))[1],
-                             _c(("default", account_id))[0], _c(("default", account_id))[2],
-                             _c(("default", account_id))[0], _c(("default", account_id))[3],
-                             _c(("default", account_id))[0], _c(("default", account_id))[4],
-                             _c(("default", account_id))[0], _c(("default", account_id))[5])
-                            for account_id, (node, initial) in lease_moves.items()
-                        ])
+
 
 
     def find_allocation_by_account(self, account_id: str, service: Optional[str] = None) -> Optional[Dict[str, Any]]:
@@ -394,16 +353,7 @@ class BindingStore:
                     DELETE FROM account_allocations
                     WHERE service = ? AND account_id = ?
                 """, (service, account_id))
-                if service == "default":
-                    conn.execute("DELETE FROM leases WHERE account_id = ?", (account_id,))
-                else:
-                    default_binding = conn.execute(
-                        "SELECT 1 FROM account_allocations "
-                        "WHERE service = 'default' AND account_id = ?",
-                        (account_id,),
-                    ).fetchone()
-                    if not default_binding:
-                        conn.execute("DELETE FROM leases WHERE account_id = ?", (account_id,))
+
                 epoch = self._advance_binding_epochs(conn, {service}, now_str)[service]
                 conn.execute("""
                     INSERT INTO binding_changes (service, epoch, account_id, from_node, to_node, reason, created_at)
@@ -413,12 +363,14 @@ class BindingStore:
 
     def migrate_legacy_leases(self, service: str = "default") -> int:
         """
-        Backfills `account_allocations` from `leases` rows that have no allocation.
-
-        Keeps the invariant "a lease row implies at least one allocation row" so that
-        capacity accounting, monitoring and re-homing all agree. Idempotent.
+        Backfills `account_allocations` from a legacy `leases` table if present. Idempotent.
         """
         with self._get_conn() as conn:
+            has_leases = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='leases'"
+            ).fetchone() is not None
+            if not has_leases:
+                return 0
             rows = conn.execute("""
                 SELECT l.account_id, l.node_name, l.assigned_at
                 FROM leases l
@@ -681,19 +633,6 @@ class BindingStore:
                         rebind_count = account_allocations.rebind_count + 1,
                         last_rebind_reason = ?
                 """, (service, account_id, new_node_name, now_str, reason))
-
-                # The legacy mirror has no service column and is only meaningful for
-                # the default namespace.
-                if service == "default":
-                    conn.execute("""
-                        INSERT INTO leases (account_id, node_name, assigned_at, rebind_count, last_rebind_reason)
-                        VALUES (?, ?, ?, 1, ?)
-                        ON CONFLICT(account_id) DO UPDATE SET
-                            node_name = excluded.node_name,
-                            assigned_at = excluded.assigned_at,
-                            rebind_count = leases.rebind_count + CASE WHEN leases.node_name != excluded.node_name THEN 1 ELSE 0 END,
-                            last_rebind_reason = CASE WHEN leases.node_name != excluded.node_name THEN excluded.last_rebind_reason ELSE leases.last_rebind_reason END
-                    """, (account_id, new_node_name, now_str, reason))
 
                 epoch = self._advance_binding_epochs(conn, {service}, now_str)[service]
                 conn.execute("""

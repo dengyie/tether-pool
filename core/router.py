@@ -342,64 +342,12 @@ class Router:
                     steer_transient = True
                     steer_sticky_node = node.name
 
-            # 1b. Legacy lease table check — only for accounts that have NO universal
-            # allocation at all. `batch_save_allocations` now maintains this mirror in the
-            # same transaction as the authoritative allocation, so a lease row can belong
-            # to a *different* service. Adopting it here would leak that service's binding
-            # into the requested one and skip persisting the new allocation.
-            existing = (
-                None if self.storage.find_allocation_by_account(account_id)
-                else self.storage.get_lease(account_id)
-            )
-            if existing:
-                node = self.storage.get_node(existing.node_name)
-                # 封禁排除先于一切 (同 1a): 完整 ban 谓词拒绝的绑定绝不走 fast path。
-                if node and node.status == HealthStatus.HEALTHY.value and _cn_rejects(node):
-                    cn_rebind = True
-                    excluded.add(node.name)
-                elif node and node.status == HealthStatus.HEALTHY.value and _ban_rejects(node):
-                    binding_conflict = True
-                # Ensure existing node is HEALTHY (Closed)
-                elif node and node.status == HealthStatus.HEALTHY.value and node.name not in excluded:
-                    if _node_matches_constraints(node):
-                        # 孤儿镜像自愈 (2026-11-18 review F2 根修): set_lease 与
-                        # batch_save_allocations 是两个事务, 崩在中间会留下只写
-                        # 了 leases 的孤儿行 —— auto_rehome 扫 allocations 表,
-                        # 孤儿账号静默脱离 rehome 保护网。采纳时补建权威行,
-                        # reason=lease_adopt; 本调用的约束集一并落 (bound_*)。
-                        # 写失败不拦请求: 下一请求会再次尝试补建。
-                        try:
-                            honoured = _honoured_constraints(node)
-                            self.storage.batch_save_allocations(
-                                [(svc, account_id, node.name, existing.assigned_at or datetime.now().isoformat())],
-                                reason="lease_adopt",
-                                constraints_by_account={(svc, account_id): honoured} if honoured else {},
-                            )
-                        except Exception as adopt_err:
-                            print(f"[-] lease_adopt persistence failed for {account_id}: {adopt_err}")
-                        return existing
-                    binding_conflict = True
-                elif (
-                    node
-                    and node.status == HealthStatus.HEALTHY.value
-                    and node.name in excluded
-                    and exclude_transient
-                ):
-                    # 软排除对 legacy 镜像账户同语义: 临时改道, lease 行不动。
-                    steer_transient = True
-                    steer_sticky_node = node.name
-
         # A forced rebind must actually change nodes; the deterministic CRC32 hash below
         # would otherwise re-select the current sticky node (the documented
         # `__rebind_true` no-op fixed in production on 2026-11-05). The binding is only
         # consulted here, so the steady-state path keeps its single query.
         if force_rebind:
             current_node_name = alloc["node_name"] if alloc and alloc.get("node_name") else None
-            if current_node_name is None:
-                current_lease = self.storage.get_lease(account_id)
-                if current_lease and not self.storage.find_allocation_by_account(account_id):
-                    # Pre-migration accounts bound only through the legacy lease mirror.
-                    current_node_name = current_lease.node_name
             if current_node_name:
                 excluded.add(current_node_name)
 
@@ -902,9 +850,8 @@ class Router:
             print(f"[-] Failed to record rehome_blocked metrics (batch): {metric_err}")
 
     def _rehome_leases_for_node(self, broken_node_name: str) -> Dict[str, Any]:
-        leases = self.storage.get_leases_for_node(broken_node_name)
         stale_allocations = self.storage.get_allocations_for_node(broken_node_name)
-        if not leases and not stale_allocations:
+        if not stale_allocations:
             return {"rehomed_count": 0, "allocations_rehomed_count": 0, "details": []}
 
         broken_node = self.storage.get_node(broken_node_name)
@@ -919,15 +866,9 @@ class Router:
         units: Dict[Tuple[str, str], Dict[str, Any]] = {}
         for a in stale_allocations:
             units[(a["service"], a["account_id"])] = {"constraints": self._constraints_from_alloc(a)}
-        allocated_account_ids = {acc for (_, acc) in units}
-        # Both the legacy lease table and the universal allocation table can point at
-        # the dead node; accounts present only in the lease table predate the
-        # universal table and are adopted into `default` with no constraints on
-        # record (availability-first, same invariant migrate_legacy_leases keeps).
-        for lease in leases:
-            if lease.account_id not in allocated_account_ids:
-                units.setdefault(("default", lease.account_id), {"constraints": {}})
-        lease_accounts = {lease.account_id for lease in leases}
+        lease_accounts = {
+            a["account_id"] for a in stale_allocations if a["service"] == "default"
+        }
 
         now_str = datetime.now().isoformat()
 
@@ -1099,12 +1040,9 @@ class Router:
         # Accounts that only exist in the legacy lease table are adopted into the
         # `default` namespace (same invariant `migrate_legacy_leases` maintains: a
         # lease implies an allocation), so the whole domain move is still ONE batch.
-        lease_accounts: Dict[str, str] = {}
         stale_allocs: Dict[Tuple[str, str], str] = {}
         units: Dict[Tuple[str, str], Dict[str, Any]] = {}
         for node_name in sorted(broken_names):
-            for lease in self.storage.get_leases_for_node(node_name):
-                lease_accounts.setdefault(lease.account_id, lease.node_name)
             for a in self.storage.get_allocations_for_node(node_name):
                 stale_allocs[(a["service"], a["account_id"])] = a["node_name"]
                 c = self._constraints_from_alloc(a)
@@ -1118,11 +1056,6 @@ class Router:
                 # (2026-11-16, 127 cpa bindings on native-v4 nodes).
                 if c.get("region") or c.get("egress_type"):
                     units[(a["service"], a["account_id"])]["constraints"] = c
-        allocated_account_ids = {acc for (_, acc) in stale_allocs}
-        for acc in lease_accounts:
-            if acc not in allocated_account_ids:
-                units.setdefault(("default", acc), {"constraints": {}})
-
         if not units:
             return {"rehomed_count": 0, "allocations_rehomed_count": 0, "details": []}
 
@@ -1229,7 +1162,7 @@ class Router:
         return {
             "rehomed_count": len(new_node_by_unit),
             "rehome_blocked_count": len(blocked_units),
-            "leases_rehomed_count": len(set(lease_accounts) & rehomed_account_ids),
+            "leases_rehomed_count": len({acc for (s, acc) in new_node_by_unit if s == "default"}),
             "allocations_rehomed_count": len(allocation_records),
             "details": rehomed_details
         }
@@ -1560,27 +1493,6 @@ class Router:
                     target_tier = old_node.tier
                     previous_node_name = old_node.name
                     previous_exit_ip = old_node.exit_ip
-            else:
-                # F2 guard (二轮 review #4): lease 表没有 service 列, 但不变量是
-                # "lease 行必有 allocation 行"。本服务无 allocation 而其他服务有,
-                # 该 lease 就属于其他服务 —— 其 region/egress/tier 约束不得泄入
-                # 本服务的换电重绑 (否则 B 服务换电会被 A 服务的区域钉死)。
-                # 仅当全库无任何 allocation (纯 legacy 账号, 隐属 default) 且本
-                # 服务就是 default 时才采纳 lease 的约束提示。
-                legacy_only = (
-                    svc == "default"
-                    and self.storage.find_allocation_by_account(report.account_id) is None
-                )
-                if legacy_only:
-                    existing_lease = self.storage.get_lease(report.account_id)
-                    if existing_lease:
-                        old_node = self.storage.get_node(existing_lease.node_name)
-                        if old_node:
-                            target_region = old_node.region
-                            target_egress = old_node.egress_type
-                            target_tier = old_node.tier
-                            previous_node_name = old_node.name
-                            previous_exit_ip = old_node.exit_ip
 
             # 同出口兄弟节点排除 (二轮 review #5): 只按名字排除旧节点不够 ——
             # pigeonw/sub 池同一上游出口挂多个 listener, 换电会精确落回同网段的

@@ -47,21 +47,23 @@ def storage(tmp_path):
 # ------------------------------------------------- dual state source convergence
 
 def test_release_clears_legacy_lease_when_last_binding_is_removed(storage):
-    """Releasing the last binding must drop the lease mirror too, or the account
-    would stay bound forever while no longer counting against capacity."""
+    """Phase 3: releasing service='default' clears compatibility get_lease(); deleting
+    another service leaves default isolated and intact."""
     storage.upsert_node(_node("rel-node", exit_ip="2a09:bac5:aa::1"))
     storage.set_lease("acc-rel", "rel-node")
     storage.batch_save_allocations([("svc", "acc-rel", "rel-node", "2026-11-04T00:00:00")])
 
     assert storage.delete_allocation("svc", "acc-rel") is True
-
     assert storage.get_allocation("svc", "acc-rel") is None
-    assert storage.get_lease("acc-rel") is None
     assert storage.count_allocations_per_node("svc") == {}
+    assert storage.get_lease("acc-rel").node_name == "rel-node"
+
+    assert storage.delete_allocation("default", "acc-rel") is True
+    assert storage.get_lease("acc-rel") is None
 
 
 def test_release_keeps_lease_while_another_service_binding_remains(storage):
-    """The lease mirror may only be dropped when *no* service still holds the account."""
+    """Multi-service allocations remain independent; deleting svcA leaves svcB & default intact."""
     storage.upsert_node(_node("multi-rel", exit_ip="2a09:bac5:aa::2"))
     storage.batch_save_allocations([
         ("svcA", "acc-multi", "multi-rel", "2026-11-04T00:00:00"),
@@ -73,15 +75,23 @@ def test_release_keeps_lease_while_another_service_binding_remains(storage):
 
     assert storage.get_allocation("svcA", "acc-multi") is None
     assert storage.get_allocation("svcB", "acc-multi") is not None
-    # A non-default service has no legacy mirror to preserve.
-    assert storage.get_lease("acc-multi") is None
+    assert storage.get_lease("acc-multi").node_name == "multi-rel"
 
 
 def test_migrate_legacy_leases_backfills_and_is_idempotent(storage):
-    """Pre-universal leases (46 vs 119 in production) must be adopted, not orphaned."""
+    """Pre-universal leases table rows must be backfilled cleanly if legacy table exists."""
+    import sqlite3
     storage.upsert_node(_node("mig-node", exit_ip="2a09:bac5:aa::3"))
-    storage.set_lease("acc-old-1", "mig-node")
-    storage.set_lease("acc-old-2", "mig-node")
+    with sqlite3.connect(storage.db_path) as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS leases (
+                account_id TEXT PRIMARY KEY,
+                node_name TEXT NOT NULL,
+                assigned_at TEXT NOT NULL
+            )
+        """)
+        conn.execute("INSERT INTO leases (account_id, node_name, assigned_at) VALUES ('acc-old-1', 'mig-node', '2026-11-01T00:00:00')")
+        conn.execute("INSERT INTO leases (account_id, node_name, assigned_at) VALUES ('acc-old-2', 'mig-node', '2026-11-01T00:00:00')")
     # Already migrated account must not be touched again
     storage.batch_save_allocations([("default", "acc-old-2", "mig-node", "2026-11-04T00:00:00")])
 

@@ -133,7 +133,7 @@ rm -f "$TMP" "${TMP}.gz"
 if ! timeout 600 rsync -a --timeout=120 -e "ssh $SSH_OPTS" \
     --exclude "__pycache__" --exclude "config/backups" --exclude "cache.db" \
     /opt/ip-pool/api /opt/ip-pool/core /opt/ip-pool/gateway /opt/ip-pool/adapters \
-    /opt/ip-pool/web /opt/ip-pool/config /opt/ip-pool/scripts \
+    /opt/ip-pool/web /opt/ip-pool/config /opt/ip-pool/scripts /opt/ip-pool/deploy \
     /opt/ip-pool/requirements.txt /opt/ip-pool/start.sh \
     "root@${REMOTE_HOST}:/opt/ip-pool/" >> "$LOG" 2>&1; then
   log "code/config rsync failed (DB snapshot landed, code stale)"

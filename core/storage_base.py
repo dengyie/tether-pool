@@ -152,7 +152,7 @@ class StorageBase:
                 # WAL 自动 checkpoint 上限 (HA 加固): 默认 1000 页在长事务读者
                 # (探活线程池) 存在时可能压不住, WAL 无限增长最终打满磁盘
                 # (97% 事故同型)。10000 页 ≈ 40MB, checkpoint 由后续写自然触发。
-                conn.execute("PRAGMA wal_autocheckpoint = 10000;")
+                conn.execute("PRAGMA wal_autocheckpoint = 1000;")
                 # busy_timeout 必须每连接设置 (2026-11-15 review storage#6:
                 # init 线程的 5000 pragma 只作用于那一根连接, 其余连接的
                 # 实际锁等待由 connect timeout=10.0 决定, pragma 是误导)
@@ -210,7 +210,7 @@ class StorageBase:
             try:
                 conn.execute("PRAGMA journal_mode = WAL;")
                 conn.execute("PRAGMA synchronous = NORMAL;")
-                conn.execute("PRAGMA wal_autocheckpoint = 4000;")
+                conn.execute("PRAGMA wal_autocheckpoint = 2000;")
                 conn.execute("PRAGMA busy_timeout = 10000;")
             except sqlite3.OperationalError as e:
                 logging.getLogger("tetherpool.storage").warning(
@@ -346,20 +346,6 @@ class StorageBase:
                     last_probe_error TEXT
                 );
 
-                CREATE TABLE IF NOT EXISTS leases (
-                    account_id TEXT PRIMARY KEY,
-                    node_name TEXT NOT NULL,
-                    assigned_at TEXT NOT NULL,
-                    rebind_count INTEGER DEFAULT 0,
-                    last_rebind_reason TEXT DEFAULT '',
-                    bound_region TEXT DEFAULT '',
-                    bound_region_strict INTEGER DEFAULT 0,
-                    bound_egress_type TEXT DEFAULT '',
-                    bound_tier TEXT DEFAULT '',
-                    bound_tier_policy TEXT DEFAULT '',
-                    FOREIGN KEY (node_name) REFERENCES nodes(name)
-                );
-
                 CREATE TABLE IF NOT EXISTS table_versions (
                     table_name TEXT PRIMARY KEY,
                     version INTEGER NOT NULL DEFAULT 0
@@ -478,7 +464,6 @@ class StorageBase:
                 CREATE INDEX IF NOT EXISTS idx_allocations_service ON account_allocations(service);
                 CREATE INDEX IF NOT EXISTS idx_allocations_node ON account_allocations(node_name);
                 CREATE INDEX IF NOT EXISTS idx_allocations_account ON account_allocations(account_id);
-                CREATE INDEX IF NOT EXISTS idx_leases_node ON leases(node_name);
                 CREATE INDEX IF NOT EXISTS idx_backbone_entries_region ON backbone_entries(region);
                 CREATE INDEX IF NOT EXISTS idx_backbone_entries_publish
                     ON backbone_entries(enabled, health, health_checked_at);
@@ -551,21 +536,6 @@ class StorageBase:
             if backfilled:
                 print(f"[schema] backfilled dead_since anchor for {backfilled} legacy dead node(s)")
 
-            lease_cols = [r["name"] for r in conn.execute("PRAGMA table_info(leases)").fetchall()]
-            for col, col_type, default_val in [
-                ("rebind_count", "INTEGER", "0"),
-                ("last_rebind_reason", "TEXT", "''"),
-                # Binding-constraint set persisted with the lease mirror (auto_rehome must
-                # respect the constraints the credential declared when the binding was made).
-                ("bound_region", "TEXT", "''"),
-                ("bound_region_strict", "INTEGER", "0"),
-                ("bound_egress_type", "TEXT", "''"),
-                ("bound_tier", "TEXT", "''"),
-                ("bound_tier_policy", "TEXT", "''"),
-            ]:
-                if col not in lease_cols:
-                    conn.execute(f"ALTER TABLE leases ADD COLUMN {col} {col_type} DEFAULT {default_val}")
-
             alloc_cols = [r["name"] for r in conn.execute("PRAGMA table_info(account_allocations)").fetchall()]
             for col, col_type, default_val in [
                 ("rebind_count", "INTEGER", "0"),
@@ -578,6 +548,43 @@ class StorageBase:
             ]:
                 if col not in alloc_cols:
                     conn.execute(f"ALTER TABLE account_allocations ADD COLUMN {col} {col_type} DEFAULT {default_val}")
+
+            has_legacy_leases = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='leases'"
+            ).fetchone() is not None
+            if has_legacy_leases:
+                lcols = {r["name"] for r in conn.execute("PRAGMA table_info(leases)").fetchall()}
+                opt_cols = [
+                    ("rebind_count", "0"),
+                    ("last_rebind_reason", "''"),
+                    ("bound_region", "''"),
+                    ("bound_region_strict", "0"),
+                    ("bound_egress_type", "''"),
+                    ("bound_tier", "''"),
+                    ("bound_tier_policy", "''"),
+                ]
+                select_exprs = ["l.account_id", "l.node_name", "l.assigned_at"]
+                for cname, default_expr in opt_cols:
+                    select_exprs.append(
+                        f"COALESCE(l.{cname}, {default_expr})" if cname in lcols else default_expr
+                    )
+                cur = conn.execute(f"""
+                    INSERT INTO account_allocations (
+                        service, account_id, node_name, allocated_at,
+                        rebind_count, last_rebind_reason,
+                        bound_region, bound_region_strict, bound_egress_type, bound_tier, bound_tier_policy
+                    )
+                    SELECT 'default', {', '.join(select_exprs)}
+                    FROM leases l
+                    JOIN nodes n ON l.node_name = n.name
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM account_allocations a WHERE a.account_id = l.account_id
+                    )
+                    ON CONFLICT(service, account_id) DO NOTHING
+                """)
+                migrated_orphans = max(0, cur.rowcount or 0)
+                conn.execute("DROP TABLE IF EXISTS leases;")
+                print(f"[schema] retired legacy leases table (migrated {migrated_orphans} orphan row(s) into account_allocations)")
 
             conn.execute("CREATE INDEX IF NOT EXISTS idx_nodes_tier ON nodes(tier);")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_nodes_status_tier_region ON nodes(status, tier, region);")

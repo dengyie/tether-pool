@@ -87,19 +87,6 @@ def cleanup_retired_bindings(db_path, retired_nodes):
             return 0
         conn.execute(
             f"DELETE FROM account_allocations WHERE node_name IN ({placeholders})", names)
-        for account_id in {row[1] for row in orphaned}:
-            remaining = conn.execute(
-                "SELECT node_name, allocated_at FROM account_allocations "
-                "WHERE account_id = ? ORDER BY allocated_at DESC LIMIT 1",
-                (account_id,),
-            ).fetchone()
-            if remaining:
-                conn.execute(
-                    "UPDATE leases SET node_name = ?, assigned_at = ? WHERE account_id = ?",
-                    (remaining[0], remaining[1], account_id),
-                )
-            else:
-                conn.execute("DELETE FROM leases WHERE account_id = ?", (account_id,))
         now_str = _dt.now().isoformat()
         services = sorted({row[0] for row in orphaned})
         for service in services:

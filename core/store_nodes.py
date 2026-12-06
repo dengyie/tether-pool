@@ -797,7 +797,6 @@ class NodeStore:
                     ).fetchall()
                 ]
                 placeholders = ",".join("?" * len(stale))
-                conn.execute(f"DELETE FROM leases WHERE node_name IN ({placeholders})", stale)
                 conn.execute(f"DELETE FROM account_allocations WHERE node_name IN ({placeholders})", stale)
                 conn.execute(f"DELETE FROM nodes WHERE name IN ({placeholders})", stale)
                 if orphaned:
@@ -838,7 +837,6 @@ class NodeStore:
                             "WHERE node_name = ?", (name,)
                         ).fetchall()
                     ]
-                    conn.execute("DELETE FROM leases WHERE node_name = ?", (name,))
                     conn.execute("DELETE FROM account_allocations WHERE node_name = ?", (name,))
                 conn.execute("DELETE FROM nodes WHERE name = ?", (name,))
                 if orphaned:

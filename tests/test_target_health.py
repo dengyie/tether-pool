@@ -219,7 +219,6 @@ def test_exclude_transient_legacy_lease_steers_without_persist(temp_router):
     router, storage = temp_router
     # 仅 lease 镜像, 无 universal allocation -> 走 1b 分支
     storage.set_lease("acc_legacy", "pigeonw-01")
-    assert storage.find_allocation_by_account("acc_legacy") is None
 
     lease = router.acquire_for_account(
         "acc_legacy", exclude_nodes={"pigeonw-01"}, exclude_transient=True

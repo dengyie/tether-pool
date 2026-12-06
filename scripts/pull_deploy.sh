@@ -97,13 +97,12 @@ fi
 echo "$PREV" > "backups/$TAG/prev_commit.txt"
 
 echo "[4/6] systemd restart"
-systemctl restart ip-pool-api ip-pool-gateway
+systemctl restart ip-pool-core
 sleep 5
 
 healthy() {
     curl -sf --max-time 10 http://127.0.0.1:9100/health >/dev/null \
-        && systemctl is-active --quiet ip-pool-api \
-        && systemctl is-active --quiet ip-pool-gateway
+        && systemctl is-active --quiet ip-pool-core
 }
 
 echo "[5/6] 健康门禁"
@@ -127,7 +126,7 @@ if [ "$gate_ok" = "1" ]; then
 else
     echo "[-] 健康门禁失败 → 自动回退 $PREV + 重启"
     git reset --hard "$PREV"
-    systemctl restart ip-pool-api ip-pool-gateway
+    systemctl restart ip-pool-core
     sleep 5
     rollback_ok=0
     for _ in 1 2 3 4 5 6; do

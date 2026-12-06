@@ -271,12 +271,6 @@ def load_initial_nodes():
         print(f"[+] Loaded/upserted {len(nodes_data)} nodes into storage "
               f"in {time.perf_counter() - _t_load:.2f}s (batch txn).")
 
-        # Legacy `leases` rows without an allocation predate the universal layer; backfill
-        # them so capacity accounting, monitoring and re-homing share one source of truth.
-        migrated = storage.migrate_legacy_leases()
-        if migrated:
-            print(f"[+] Migrated {migrated} legacy lease(s) into account_allocations.")
-
         # Nodes absent from the authority config are marked DEAD so the existing self-healing
         # path can re-home their bindings. Hard deletion is destructive (it cascades to
         # account_allocations and leases) and therefore requires an explicit opt-in.
@@ -1182,14 +1176,6 @@ def get_bound_lease(
     alloc = storage.find_allocation_by_account(account_id, service=svc)
     lease = _lease_from_allocation(account_id, alloc) if alloc else None
     if not lease:
-        # 2026-11-19 review P3: legacy leases 表无 service 维度, 仅当该账号在
-        # 任何 service 下都没有 allocation 时才可信 —— 否则会把 B 服务的绑定
-        # 以 A 服务的名义泄露 (与 _resolve_ban_node 的守卫同口径)。
-        if storage.find_allocation_by_account(account_id) is None:
-            legacy = storage.get_lease(account_id)
-            if legacy:
-                lease = legacy
-    if not lease:
         raise HTTPException(status_code=404, detail=f"No binding for account '{account_id}' in service '{svc}'")
     return lease
 
@@ -1713,12 +1699,6 @@ def _resolve_ban_node(report: BanReportRequest) -> ProxyNode:
         node = storage.get_node(alloc["node_name"])
         if node:
             return node
-    if storage.find_allocation_by_account(report.account) is None:
-        lease = storage.get_lease(report.account)
-        if lease:
-            node = storage.get_node(lease.node_name)
-            if node:
-                return node
     raise HTTPException(status_code=400, detail="No node_id given and no binding found for service+account")
 
 
@@ -1950,14 +1930,6 @@ def get_account_allocation_status(
     if alloc and alloc.get("node_name"):
         node = storage.get_node(alloc["node_name"])
         bound_at = alloc.get("allocated_at")
-    if node is None and storage.find_allocation_by_account(account) is None:
-        # lease 兜底与 _resolve_ban_node 同守卫 (review F2): 该 account 在别的
-        # service 有 allocation 时, lease 的 service 归属不明, 宁可 node_id=None
-        # 也不跨 service 泄漏绑定。
-        lease = storage.get_lease(account)
-        if lease:
-            node = storage.get_node(lease.node_name)
-            bound_at = lease.assigned_at
     quarantined = [
         {
             "node_id": q.node_name,

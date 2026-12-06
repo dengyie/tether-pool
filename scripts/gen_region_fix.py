@@ -139,7 +139,7 @@ def main():
             "SELECT service, node_name FROM account_allocations WHERE account_id = ?", (acct,)
         ).fetchall()
         leases = conn.execute(
-            "SELECT node_name FROM leases WHERE account_id = ?", (acct,)
+            "SELECT node_name FROM account_allocations WHERE account_id = ? ORDER BY CASE WHEN service = 'default' THEN 0 ELSE 1 END, allocated_at DESC LIMIT 1", (acct,)
         ).fetchall()
         r3_rows.append((acct, [dict(r) for r in allocs], [r["node_name"] for r in leases]))
         print("\n== R3 账号 %s ==" % acct)

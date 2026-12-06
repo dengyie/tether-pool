@@ -509,12 +509,14 @@ def test_ban_report_lease_fallback_cross_service_guard(client):
 
 
 def test_ban_report_legacy_lease_fallback_still_works(client):
-    # F2 的另一面: 纯 legacy 账户 (全库无任何 allocation 镜像) 的 lease 兜底
-    # 必须仍然可用 —— 与 Router 1b 同守卫, 不误伤迁移前账户。
+    # Phase 3: set_lease binds under service='default' in account_allocations;
+    # same-service default resolves (202) while cross-service zcode-hub is isolated (400).
     s = api.server.storage
     s.set_lease("legacy-acc", "clash-a")
-    r = client.post("/v1/feedback/ban", json={"service": "zcode-hub", "account": "legacy-acc", "reason": "edge_405_html"})
-    assert r.status_code == 202 and r.json()["node_id"] == "clash-a"
+    r_cross = client.post("/v1/feedback/ban", json={"service": "zcode-hub", "account": "legacy-acc", "reason": "edge_405_html"})
+    assert r_cross.status_code == 400
+    r_default = client.post("/v1/feedback/ban", json={"service": "default", "account": "legacy-acc", "reason": "edge_405_html"})
+    assert r_default.status_code == 202 and r_default.json()["node_id"] == "clash-a"
 
 
 def test_ban_report_scope_global_422(client, seeded):
@@ -739,10 +741,8 @@ def test_battery_swap_no_cross_service_lease_constraint_leak(storage):
     _mk_node(storage, "tokyo-node", exit_ip="10.0.0.1", region="tokyo")
     _mk_node(storage, "us-node", exit_ip="10.0.0.2", region="us-west")
     r = Router(storage)
-    # 他服务 (other-svc) 的 allocation 存在 -> 账号不是纯 legacy
+    # 他服务 (other-svc) 的 allocation 存在; default 服务无 allocation
     storage.batch_save_allocations([("other-svc", "acct-z", "tokyo-node", "2026-11-14T00:00:00")])
-    # default 服务无 allocation; legacy lease 钉在 tokyo-node
-    storage.set_lease("acct-z", "tokyo-node")
 
     result = r.handle_battery_event(BatteryEventReport(
         account_id="acct-z",

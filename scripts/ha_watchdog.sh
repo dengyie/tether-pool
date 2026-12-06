@@ -5,7 +5,7 @@ STATE=/tmp/ip_pool_watchdog_state
 declare -A FAIL
 
 # ① 服务 (pigeonw-bridge 是独立生产桥核, 2026-11-14 review 补入守护)
-for svc in ip-pool-api ip-pool-gateway ip-pool-huawei-bridge pigeonw-bridge; do
+for svc in ip-pool-core ip-pool-dynamic-sub-bridge ip-pool-static-standalone-bridge; do
   systemctl is-active --quiet "$svc" || FAIL[$svc]=1
 done
 # ② 桥核 listener (mihomo 静默跳过冲突端口的教训 -> 必须数端口)
@@ -18,7 +18,7 @@ done
 #   11[12][0-9]{2} = 11000-11299 / 120[5-9][0-9] = 12050-12099 /
 #   2[1-4][0-9]{3} = 21000-24999 / 2[5-9][0-9]{3} = 25000-29999 /
 #   30[0-6][0-9]{2} = 30000-30699
-if [ -z "${FAIL[ip-pool-huawei-bridge]:-}" ]; then
+if [ -z "${FAIL[ip-pool-dynamic-sub-bridge]:-}" ]; then
   L=$(ss -tln | grep -cE ":(11[12][0-9]{2}|120[5-9][0-9]|2[1-4][0-9]{3}|2[5-9][0-9]{3}|30[0-6][0-9]{2}) ")
   if [ "${L:-0}" -lt 3000 ]; then FAIL[bridge_listeners]="$L"; fi
 fi
@@ -47,7 +47,7 @@ fi
 # (3000 节点 × 重试 + 超时), 15min 窗口 + 重启会造成 降级->重启->更慢->循环重启;
 # 挂死的探活循环 30min 内必无日志, 足以区分。且重启 api 无法治愈降级,
 # 只会清空内存态 (target_health 坏集缓存等) 恶化恢复 —— 故本项只告警。
-LAST=$(journalctl -u ip-pool-api --since "30 min ago" --no-pager 2>/dev/null | grep -c "probe finished")
+LAST=$(journalctl -u ip-pool-core --since "30 min ago" --no-pager 2>/dev/null | grep -c "probe finished")
 if [ "${LAST:-0}" -eq 0 ]; then FAIL[probe_stale_alert_only]=1; fi
 
 if [ "${#FAIL[@]}" -eq 0 ]; then
@@ -79,11 +79,9 @@ if [ -z "$PREV" ]; then
   RESTART=()
   for k in "${!FAIL[@]}"; do
     case "$k" in
-      ip-pool-api)      RESTART+=("ip-pool-api") ;;
-      ip-pool-gateway)  RESTART+=("ip-pool-gateway") ;;
-      ip-pool-huawei-bridge|bridge_listeners) RESTART+=("ip-pool-huawei-bridge") ;;
-      pigeonw-bridge)   RESTART+=("pigeonw-bridge") ;;
-      api_health)       RESTART+=("ip-pool-api") ;;
+      ip-pool-core|api_health) RESTART+=("ip-pool-core") ;;
+      ip-pool-dynamic-sub-bridge|bridge_listeners) RESTART+=("ip-pool-dynamic-sub-bridge") ;;
+      ip-pool-static-standalone-bridge) RESTART+=("ip-pool-static-standalone-bridge") ;;
       disk|tmp_disk|wal_giant)
         echo "[HA_ALERT] $k=${FAIL[$k]} — resource alert only, NOT restarting services"
         ;;

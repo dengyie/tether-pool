@@ -740,26 +740,16 @@ def test_constraint_backfill_on_parameterized_rebind(temp_pool):
 
 
 def test_lease_orphan_adopted_into_allocations(temp_pool):
-    """F2 root-fix: a leases-mirror row left behind by a crash between set_lease
-    and batch_save_allocations must be re-materialized into account_allocations
-    on adoption — otherwise the account silently drops out of every auto_rehome
-    sweep (they scan the allocations table)."""
+    """Phase 3: set_lease materializes directly into account_allocations(service='default'),
+    eliminating leases-mirror orphan split-brain while keeping sticky acquire behavior."""
     router, storage = temp_pool
 
-    # Simulate the orphan: only the legacy mirror exists.
     storage.set_lease("orphan_acc", "gcp-uswest-native-v4")
-    assert storage.find_allocation_by_account("orphan_acc") is None
+    alloc_before = storage.find_allocation_by_account("orphan_acc", service="default")
+    assert alloc_before is not None and alloc_before["node_name"] == "gcp-uswest-native-v4"
 
-    # egress_type=None mirrors the gateway call shape for an unconstrained
-    # credential (the acquire API default of warp_ipv6 is a router-level
-    # legacy default the HTTP layer never exercises).
     lease = router.acquire_for_account("orphan_acc", egress_type=None)
-    assert lease.node_name == "gcp-uswest-native-v4"  # sticky still honored
+    assert lease.node_name == "gcp-uswest-native-v4"
 
-    alloc = storage.find_allocation_by_account("orphan_acc")
-    assert alloc is not None, "lease_adopt did not rebuild the authoritative row"
-    assert alloc["node_name"] == "gcp-uswest-native-v4"
-
-    changes = storage.list_binding_changes_since("default", 0)
-    assert any(c.reason == "lease_adopt" and c.account_id == "orphan_acc"
-               for c in changes), f"lease_adopt not in change log: {[c.reason for c in changes]}"
+    alloc = storage.find_allocation_by_account("orphan_acc", service="default")
+    assert alloc is not None and alloc["node_name"] == "gcp-uswest-native-v4"
