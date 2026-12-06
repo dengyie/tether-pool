@@ -427,6 +427,8 @@ http://<account_id>:<gateway_password>@<gateway_host>:9101
 - **同时配置全局 token 与 service token 时**，使用 backbone service token 调用清单需带
   `?service=backbone`（既有中间件按 service scope 校验）；仅配 service token 的部署可直接
   用 `Authorization: Bearer <backbone-token>`。
+- 新接口的凭据来源是 `Authorization: Bearer` 或 `ip_pool_token` Cookie；**不支持**
+  `?token=`（该查询参数仅为 `/dashboard` 保留）。从 dashboard 复制链接时请改用 Header。
 - 旧端点（`/v1/nodes`、`/v1/acquire` 等）的授权语义与 fail-open 行为**不变**。
 
 ### 1. 管理端点
@@ -470,8 +472,12 @@ http://<account_id>:<gateway_password>@<gateway_host>:9101
 - **方法**：`GET /v1/backbone/entries?limit=100`（上限 500）
 - **返回**：仅 `entry_id / region / protocol / server / port / sni / public_key / short_id`。
 - **过滤条件**：`enabled=true` **且** `health ∈ {healthy, degraded}` **且** 健康检查时间在
-  **300 秒 TTL** 内；禁用、未探活、dead 或过期的入口不会下发。
+  **发布 TTL 内**（默认 300 秒，可用 `IP_POOL_BACKBONE_PUBLISH_TTL` 调整，范围 30–86400）；
+  禁用、未探活、dead 或过期的入口不会下发。
 - 响应中**不包含** `mesh_ip`、健康时间戳、uuid、密码或私钥。
+- **健康上报是发布的必要条件**：进程内没有探活器，必须由 `scripts/backbone/health_reporter.py`
+  以**短于 TTL** 的周期（建议 cron/systemd timer 每 2 分钟）对各入口做 TCP 可达性探测并上报；
+  否则清单会因健康时间戳过期而永远为空。
 
 ---
 

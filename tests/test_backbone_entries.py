@@ -7,7 +7,7 @@ from starlette.testclient import TestClient
 import api.server
 from core.backbone_models import EntryCreate
 from core.storage import Storage
-from core.store_entries import PUBLISH_TTL_SECONDS
+from core.store_entries import PUBLISH_TTL_SECONDS, publish_ttl_seconds
 
 REALITY_KEY = "jNXHt1yRo0vDuchQlIP6Z0ZvjT3KtzVI-T4E7RoLJS0"
 TOKEN = "admin-secret-01"
@@ -212,6 +212,15 @@ def test_manifest_ttl_expiry(monkeypatch):
     r = c.get("/v1/backbone/entries", headers=headers)
     assert r.status_code == 200
     assert r.json() == []
+
+
+def test_publish_ttl_env_override_is_clamped():
+    assert publish_ttl_seconds({}) == PUBLISH_TTL_SECONDS
+    assert publish_ttl_seconds({"IP_POOL_BACKBONE_PUBLISH_TTL": "600"}) == 600
+    assert publish_ttl_seconds({"IP_POOL_BACKBONE_PUBLISH_TTL": "1"}) == 30
+    assert publish_ttl_seconds({"IP_POOL_BACKBONE_PUBLISH_TTL": "999999"}) == 86400
+    assert publish_ttl_seconds({"IP_POOL_BACKBONE_PUBLISH_TTL": "abc"}) == PUBLISH_TTL_SECONDS
+    assert publish_ttl_seconds({"IP_POOL_BACKBONE_PUBLISH_TTL": ""}) == PUBLISH_TTL_SECONDS
 
 
 def test_manifest_excludes_private_and_credentials(monkeypatch):

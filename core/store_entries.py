@@ -1,16 +1,37 @@
 """Backbone ingress registry; uses StorageBase connections and write transactions."""
 
+import os
 from datetime import datetime, timedelta, timezone
 
 from core.backbone_models import BackboneEntry, EntryCreate, EntryHealthReport, PublicBackboneEntry
 
-PUBLISH_TTL_SECONDS = 300
+PUBLISH_TTL_SECONDS = 300          # default freshness window for the manifest
+PUBLISH_TTL_ENV = "IP_POOL_BACKBONE_PUBLISH_TTL"
+PUBLISH_TTL_MIN = 30
+PUBLISH_TTL_MAX = 86400
 MAX_ENTRY_LIST_LIMIT = 500
 _CONFIG_FIELDS = ("region", "mesh_ip", "protocol", "server", "port", "sni", "public_key", "short_id")
 
 
 def utc_now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def publish_ttl_seconds(env=None) -> int:
+    """Freshness window for ``/v1/backbone/entries``, env-overridable and clamped.
+
+    The gate only publishes entries whose health was reported inside this
+    window, so an entry host MUST have a health reporter running more often
+    than the TTL (``scripts/backbone_health.py`` under a systemd timer/cron).
+    300s keeps a dead pilot entry out of client configs within minutes; a
+    longer value trades that for less probing traffic.
+    """
+    raw = (env if env is not None else os.environ).get(PUBLISH_TTL_ENV)
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return PUBLISH_TTL_SECONDS
+    return max(PUBLISH_TTL_MIN, min(PUBLISH_TTL_MAX, value))
 
 
 def _bounded_limit(limit: int) -> int:
@@ -85,7 +106,7 @@ class EntryStore:
 
     def list_public_entries(self, limit: int = 100) -> list[PublicBackboneEntry]:
         now = utc_now()
-        cutoff = (now - timedelta(seconds=PUBLISH_TTL_SECONDS)).isoformat()
+        cutoff = (now - timedelta(seconds=publish_ttl_seconds())).isoformat()
         with self._get_conn() as conn:
             rows = conn.execute("""
                 SELECT entry_id, region, protocol, server, port, sni, public_key, short_id
