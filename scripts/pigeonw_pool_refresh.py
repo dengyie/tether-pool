@@ -22,8 +22,8 @@ def _sub_url() -> str:
     from refresh_common import sub_url  # 2026-11-23 优化 9
     return sub_url("PIGEONW_SUB_URL", "PIGEONW_REFRESH_FAIL")
 
-CFG = Path("/opt/ip-pool/config/pigeonw-bridge.yaml")
-CFG_DIR = Path("/opt/ip-pool/config/pigeonw-bridge")
+CFG = Path("/opt/ip-pool/config/dynamic-sub-bridge.yaml")
+CFG_DIR = Path("/opt/ip-pool/config/dynamic-sub-bridge")
 NODES = Path("/opt/ip-pool/config/nodes.yaml")
 DB = Path("/opt/ip-pool/data/ip_pool.db")
 LOCK = Path("/tmp/pigeonw_pool_refresh.lock")
@@ -317,7 +317,7 @@ def main():
         except subprocess.TimeoutExpired:
             # 校验挂死: 新 CFG 已落盘但未验证, 必须回滚旧配置
             print("[PIGEONW_REFRESH_FAIL] mihomo -t timed out (180s) -> rolling back", file=sys.stderr)
-            latest = _latest_backup_or_fail(str(BACKUP_DIR / "pigeonw-bridge.yaml.*-pigeonw"))
+            latest = _latest_backup_or_fail(str(BACKUP_DIR / f"{CFG.name}.*-pigeonw"))
             if latest is None:
                 return 1
             subprocess.run(["cp", latest, str(CFG)], timeout=30)
@@ -325,7 +325,7 @@ def main():
         if "successful" not in t.stdout + t.stderr:
             print("[PIGEONW_REFRESH_FAIL] mihomo -t failed: rc=%s out=%r err=%r" % (
                 t.returncode, t.stdout[-300:], t.stderr[-300:]), file=sys.stderr)
-            latest = _latest_backup_or_fail(str(BACKUP_DIR / "pigeonw-bridge.yaml.*-pigeonw"))
+            latest = _latest_backup_or_fail(str(BACKUP_DIR / f"{CFG.name}.*-pigeonw"))
             if latest is None:
                 return 1
             subprocess.run(["cp", latest, str(CFG)], timeout=30)
@@ -336,29 +336,20 @@ def main():
         # pigeonw 桥核拓扑 (tebi 实证): 无独立 pigeonw-bridge 进程, 其 slots 由
         # huawei-bridge 主桥核承载 —— 容器侧只重启共用 api/gateway。
         from refresh_common import count_listeners, restart_services
-        import subprocess as _sp, os as _os
-        if _os.path.isdir("/run/systemd/system"):
-            _sp.run(["systemctl", "restart", "pigeonw-bridge.service"], check=False, timeout=120)
-            restart_services()
-        else:
-            restart_services()
+        restart_services()
         time.sleep(6)
         listening = count_listeners([slot_key(idx)["port"] for idx in assign])
         if listening < len(assign) - 2:
             # 新状态已生效, 报 FAIL 会误导 (以为旧状态还在) —— 真回滚到部署前备份再重启。
             print("[PIGEONW_REFRESH_FAIL] listeners missing: %d/%d up -> rolling back" % (
                 listening, len(assign)), file=sys.stderr)
-            cfg_bak = _latest_backup_or_fail(str(BACKUP_DIR / "pigeonw-bridge.yaml.*-pigeonw"))
+            cfg_bak = _latest_backup_or_fail(str(BACKUP_DIR / f"{CFG.name}.*-pigeonw"))
             nodes_bak = _latest_backup_or_fail(str(BACKUP_DIR / "nodes.yaml.*-pigeonw"))
             if cfg_bak is None or nodes_bak is None:
                 return 1
             for latest, dst in ((cfg_bak, CFG), (nodes_bak, NODES)):
                 subprocess.run(["cp", latest, str(dst)], check=False, timeout=30)
-            if _os.path.isdir("/run/systemd/system"):
-                _sp.run(["systemctl", "restart", "pigeonw-bridge.service"], check=False, timeout=120)
-                restart_services()
-            else:
-                restart_services()
+            restart_services()
             time.sleep(6)
             listening2 = count_listeners([slot_key(idx)["port"] for idx in assign])
             print("[PIGEONW_REFRESH_ROLLBACK] restored pre-refresh state, listeners=%d/%d" % (

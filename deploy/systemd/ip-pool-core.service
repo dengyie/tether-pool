@@ -1,0 +1,25 @@
+[Unit]
+Description=IP-Pool Core (API + Embedded Gateway, standby)
+After=network.target easytier.service
+
+[Service]
+WorkingDirectory=/opt/ip-pool
+ExecStart=/opt/ip-pool/scripts/supervise-run.sh /opt/ip-pool/.venv/bin/uvicorn api.server:app --host 0.0.0.0 --port 9100 --workers 1
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=15
+LimitNOFILE=65535
+Environment=IP_POOL_EMBED_GATEWAY=1
+Environment=GATEWAY_HOST=0.0.0.0
+Environment=GATEWAY_PORT=9101
+Environment=GATEWAY_SUPPRESS_MESH_FEEDBACK=0
+Environment=IP_POOL_PRUNE_MISSING_NODES=1
+Environment=PYTHONUNBUFFERED=1
+Environment=IP_POOL_EXPORT_RELAY_HOST=10.144.144.32
+Environment=IP_POOL_EXPORT_RELAY_PORT=9101
+Environment=IP_POOL_PROBE_HISTORY_KEEP_DAYS=5
+StandardOutput=append:/opt/ip-pool/logs/ip-pool-core.log
+StandardError=append:/opt/ip-pool/logs/ip-pool-core.log
+
+[Install]
+WantedBy=multi-user.target

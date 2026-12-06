@@ -1603,17 +1603,28 @@ class ForwardProxyGateway:
             await self.server.wait_closed()
 
 
-async def main():
-    logging.basicConfig(
-        level=os.environ.get("GATEWAY_LOG_LEVEL", "INFO").upper(),
-        format="%(asctime)s %(levelname)s %(name)s %(message)s",
-    )
+def configure_gateway_logging() -> None:
+    """Configure gateway & noisy HTTP client loggers for both standalone and embedded core modes."""
     # 探活每请求一行 httpx INFO ("HTTP Request: CONNECT ...") 曾占日志 99%
     # (20k 行样本中 19,920 行), 1h ~41MB 无信息量写盘。降到 WARNING。
     for _noisy in ("httpx", "httpcore"):
         logging.getLogger(_noisy).setLevel(logging.WARNING)
-    storage = Storage()
-    router = Router(storage)
+    gw_logger = logging.getLogger("tetherpool.gateway")
+    gw_logger.setLevel(os.environ.get("GATEWAY_LOG_LEVEL", "INFO").upper())
+    if not gw_logger.handlers:
+        handler = logging.StreamHandler()
+        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s"))
+        gw_logger.addHandler(handler)
+    gw_logger.propagate = False
+
+
+def build_gateway(
+    storage: Storage,
+    router: Router,
+    host: Optional[str] = None,
+    port: Optional[int] = None,
+) -> ForwardProxyGateway:
+    """Build a ForwardProxyGateway bound to the given Storage and Router instances."""
     isolator = FailureDomainIsolator(storage, router)
 
     mesh_overrides: Dict[str, str] = {}
@@ -1632,7 +1643,23 @@ async def main():
         host_by_mesh_ip=mesh_overrides,
     )
 
-    gateway = ForwardProxyGateway(storage, router, isolator=isolator, peer_monitor=peer_monitor)
+    gw_host = host if host is not None else os.environ.get("GATEWAY_HOST", DEFAULT_GATEWAY_HOST)
+    gw_port = port if port is not None else int(os.environ.get("GATEWAY_PORT", str(DEFAULT_GATEWAY_PORT)))
+    return ForwardProxyGateway(
+        storage,
+        router,
+        host=gw_host,
+        port=gw_port,
+        isolator=isolator,
+        peer_monitor=peer_monitor,
+    )
+
+
+async def main():
+    configure_gateway_logging()
+    storage = Storage()
+    router = Router(storage)
+    gateway = build_gateway(storage, router)
     await gateway.start()
     try:
         await asyncio.Event().wait()

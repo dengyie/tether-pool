@@ -584,11 +584,27 @@ def _background_task_guard(name: str, task: "asyncio.Task") -> None:
         print(f"[!!] CRITICAL: background loop '{name}' exited unexpectedly (no exception)")
 
 
+embedded_gateway = None
+
+
+def _embed_gateway_enabled() -> bool:
+    return os.environ.get("IP_POOL_EMBED_GATEWAY", "0").strip().lower() in ("1", "true", "yes")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    global embedded_gateway
     # 2026-11-28 review P1: load_initial_nodes 是 800+ 节点 × 逐条 sqlite 事务的
     # 同步操作, 直接在事件环上跑会阻塞所有启动期请求 —— 移到线程池。
     await asyncio.to_thread(load_initial_nodes)
+    gw = None
+    if _embed_gateway_enabled():
+        from gateway.server import build_gateway, configure_gateway_logging
+        configure_gateway_logging()
+        gw = build_gateway(storage, router)
+        await gw.start()
+        embedded_gateway = gw
+        app.state.gateway = gw
     # Initial probe in background on startup
     probe_task = asyncio.create_task(background_probe_loop())
     sick_task = asyncio.create_task(background_sick_probe_loop())
@@ -597,15 +613,23 @@ async def lifespan(app: FastAPI):
                          ("sick_probe", sick_task),
                          ("janitor", janitor_task)):
         _task.add_done_callback(lambda t, n=_name: _background_task_guard(n, t))
-    yield
-    # Await the cancellation so in-flight probe sockets are closed before shutdown
-    # instead of being torn down mid-await during interpreter exit.
-    probe_task.cancel()
-    sick_task.cancel()
-    janitor_task.cancel()
-    await asyncio.gather(probe_task, sick_task, janitor_task, return_exceptions=True)
-    # 2026-12-03 client 池: 关停复用的 httpx.AsyncClient (SOCKS 连接池)
-    await prober.close_clients()
+    try:
+        yield
+    finally:
+        if gw is not None:
+            try:
+                await gw.stop()
+            finally:
+                embedded_gateway = None
+                app.state.gateway = None
+        # Await the cancellation so in-flight probe sockets are closed before shutdown
+        # instead of being torn down mid-await during interpreter exit.
+        probe_task.cancel()
+        sick_task.cancel()
+        janitor_task.cancel()
+        await asyncio.gather(probe_task, sick_task, janitor_task, return_exceptions=True)
+        # 2026-12-03 client 池: 关停复用的 httpx.AsyncClient (SOCKS 连接池)
+        await prober.close_clients()
 
 
 app = FastAPI(
@@ -790,6 +814,28 @@ def get_dashboard():
 
 @app.api_route("/health", methods=["GET", "HEAD"])
 def health():
+    if _embed_gateway_enabled():
+        listening = bool(
+            embedded_gateway
+            and embedded_gateway.server
+            and embedded_gateway.server.is_serving()
+        )
+        if listening:
+            return {
+                "status": "ok",
+                "service": "ip-pool",
+                "mode": "core",
+                "gateway_listening": True,
+            }
+        return JSONResponse(
+            {
+                "status": "degraded",
+                "service": "ip-pool",
+                "mode": "core",
+                "gateway_listening": False,
+            },
+            status_code=503,
+        )
     return {"status": "ok", "service": "ip-pool"}
 
 

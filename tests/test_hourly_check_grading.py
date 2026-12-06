@@ -152,7 +152,7 @@ def test_restart_single_unit_and_still_bad_keeps_state(script_env, monkeypatch, 
     err = capsys.readouterr().err
 
     restarts = [c for c in calls if c[:2] == ["supervisorctl", "restart"]]
-    assert restarts == [["supervisorctl", "restart", "ip-pool-huawei-bridge"]]
+    assert restarts == [["supervisorctl", "restart", "ip-pool-dynamic-sub-bridge"]]
     assert "still-bad" in err and "[CONN_RESTART]" in err
     # still-bad: 限频时间戳不被无效重启续期
     assert (tmp_path / "last_restart").read_text() == "0.0"

@@ -25,7 +25,8 @@ def _sub_url() -> str:
     from refresh_common import sub_url  # 2026-11-23 优化 9
     return sub_url("TELEAPISUB_URL", "TELEAPISUB_REFRESH_FAIL")
 
-CFG = Path("/opt/ip-pool/config/huawei-bridge.yaml")
+CFG = Path("/opt/ip-pool/config/dynamic-sub-bridge.yaml")
+CFG_DIR = Path("/opt/ip-pool/config/dynamic-sub-bridge")
 NODES = Path("/opt/ip-pool/config/nodes.yaml")
 DB = Path("/opt/ip-pool/data/ip_pool.db")
 LOCK = Path("/tmp/teleapisub_pool_refresh.lock")
@@ -346,7 +347,7 @@ def main():
             yaml.safe_dump(nodes_d, allow_unicode=True, sort_keys=False),
         )
         try:
-            t = subprocess.run(["/opt/ip-pool/bin/mihomo", "-t", "-d", "/opt/ip-pool/config/huawei-bridge",
+            t = subprocess.run(["/opt/ip-pool/bin/mihomo", "-t", "-d", str(CFG_DIR),
                                 "-f", str(CFG)], capture_output=True, text=True, timeout=180)
         except subprocess.TimeoutExpired:
             # 校验挂死: 新 CFG 已落盘但未验证, 必须回滚 (teleapi 是 config_pair 原子换)

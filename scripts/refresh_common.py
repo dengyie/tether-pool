@@ -76,18 +76,25 @@ def sub_url(env_name: str, fail_tag: str) -> str:
     return url
 
 
+DYNAMIC_BRIDGE_CFG = Path("/opt/ip-pool/config/dynamic-sub-bridge.yaml")
+DYNAMIC_BRIDGE_DIR = Path("/opt/ip-pool/config/dynamic-sub-bridge")
+DYNAMIC_BRIDGE_UNIT = "ip-pool-dynamic-sub-bridge"
+STATIC_BRIDGE_UNIT = "ip-pool-static-standalone-bridge"
+CORE_UNIT = "ip-pool-core"
+
+
 def restart_services():
     """2026-11-28 P0: 容器 (tebi, PID1 非 systemd) 无 systemctl/ss —— 硬编码
     调用让 04:30 刷新链自迁移起每轮 FAIL 在部署验证段。容器走 supervisorctl,
-    有 systemd 的主机走 systemctl。"""
+    有 systemd 的主机走 systemctl。Phase 2 收敛为 dynamic-sub-bridge + core。"""
     import subprocess
     if os.path.isdir("/run/systemd/system"):
-        subprocess.run(["systemctl", "restart", "ip-pool-huawei-bridge.service",
-                        "ip-pool-api.service", "ip-pool-gateway.service"],
+        subprocess.run(["systemctl", "restart",
+                        f"{DYNAMIC_BRIDGE_UNIT}.service", f"{CORE_UNIT}.service"],
                        check=False, timeout=120)
     else:
-        subprocess.run(["supervisorctl", "restart", "ip-pool-huawei-bridge",
-                        "ip-pool-api", "ip-pool-gateway"],
+        subprocess.run(["supervisorctl", "restart",
+                        DYNAMIC_BRIDGE_UNIT, CORE_UNIT],
                        check=False, timeout=120)
 
 

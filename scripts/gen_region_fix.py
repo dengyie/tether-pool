@@ -63,7 +63,9 @@ def geo_sample():
     """经桥核 gen listener 逐节点查 ip-api, 返回 {node_name: country_code}。
     采样失败的节点不在返回里 (调用方保持原标签, 宁缺勿错)。"""
     import yaml
-    cfg_path = ROOT / "config" / "huawei-bridge.yaml"
+    cfg_path = ROOT / "config" / "dynamic-sub-bridge.yaml"
+    if not cfg_path.exists():
+        cfg_path = ROOT / "config" / "huawei-bridge.yaml"
     main = yaml.safe_load(cfg_path.read_text())
     proxies_by_name = {p["name"]: p for p in main.get("proxies", [])}
     gen_listeners = [l for l in main.get("listeners", [])
@@ -229,7 +231,7 @@ def main():
     print("nodes.yaml synced: %d entries region-updated" % y_fixed)
 
     conn.close()
-    print("\n[GEN_FIX_OK] done. 建议重启 api 使内存态刷新: systemctl restart ip-pool-api")
+    print("\n[GEN_FIX_OK] done. 建议重启 api 使内存态刷新: supervisorctl restart ip-pool-core (or systemctl restart ip-pool-core)")
     return 0
 
 

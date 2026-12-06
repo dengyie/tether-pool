@@ -47,7 +47,8 @@ def _sub_sources():
         sys.exit(1)
     return sorted(found)
 
-CFG = Path("/opt/ip-pool/config/huawei-bridge.yaml")
+CFG = Path("/opt/ip-pool/config/dynamic-sub-bridge.yaml")
+CFG_DIR = Path("/opt/ip-pool/config/dynamic-sub-bridge")
 NODES = Path("/opt/ip-pool/config/nodes.yaml")
 DB = Path("/opt/ip-pool/data/ip_pool.db")
 LOCK = Path("/tmp/sub_pool_refresh.lock")
@@ -695,7 +696,7 @@ def main():
         from atomic_yaml import atomic_write_text
         atomic_write_text(CFG, yaml.safe_dump(main, allow_unicode=True, sort_keys=False))
         try:
-            t = subprocess.run(["/opt/ip-pool/bin/mihomo", "-t", "-d", "/opt/ip-pool/config/huawei-bridge",
+            t = subprocess.run(["/opt/ip-pool/bin/mihomo", "-t", "-d", str(CFG_DIR),
                                 "-f", str(CFG)], capture_output=True, text=True, timeout=180)
         except subprocess.TimeoutExpired:
             # 校验挂死 (mihomo -t 极端卡死): 新 CFG 已落盘但未验证, 必须回滚旧配置
@@ -703,13 +704,13 @@ def main():
             # 回滚 glob 圈定 sub 命名空间 (与下方 :713 同口径, 2026-11-28 review P1:
             # 裸 `huawei-bridge.yaml.*` 也匹配 -skyward/-teleapisub 后缀备份)
             _own_suffixes = ("-skyward", "-teleapisub", "-pigeonw", "-sub", "-genfix")
-            baks = [b for b in sorted(glob.glob(str(BACKUP_DIR / "huawei-bridge.yaml.*")))
+            baks = [b for b in sorted(glob.glob(str(BACKUP_DIR / f"{CFG.name}.*")))
                     if not any(b.endswith(s) for s in _own_suffixes)]
             if not baks:
                 # 2026-12-02 review P1: baks 空时旧版静默跳过 cp —— 失败配置残留
                 # 在 CFG 在位, keeper 一旦重启即拒载 (duplicate-name) 全桥核停摆,
                 # 且无任何日志线索。退路: data/snapshots/ 下最近的手工快照。
-                snaps = sorted(glob.glob("/opt/ip-pool/data/snapshots/*/huawei-bridge*.yaml"))
+                snaps = sorted(glob.glob(f"/opt/ip-pool/data/snapshots/*/{CFG.stem}*.yaml"))
                 if snaps:
                     baks = [snaps[-1]]
                     print("[SUB_REFRESH_ROLLBACK] no namespace backup, falling back to manual snapshot", file=sys.stderr)
@@ -727,13 +728,13 @@ def main():
                 _ff.write(Path(str(CFG)).read_text())
             # 回滚 glob 圈定 sub 命名空间 (同上, 防别家池状态滚进来)
             _own_suffixes = ("-skyward", "-teleapisub", "-pigeonw", "-sub", "-genfix")
-            baks = [b for b in sorted(glob.glob(str(BACKUP_DIR / "huawei-bridge.yaml.*")))
+            baks = [b for b in sorted(glob.glob(str(BACKUP_DIR / f"{CFG.name}.*")))
                     if not any(b.endswith(s) for s in _own_suffixes)]
             if not baks:
                 # 2026-12-02 review P1: baks 空时旧版静默跳过 cp —— 失败配置残留
                 # 在 CFG 在位, keeper 一旦重启即拒载 (duplicate-name) 全桥核停摆,
                 # 且无任何日志线索。退路: data/snapshots/ 下最近的手工快照。
-                snaps = sorted(glob.glob("/opt/ip-pool/data/snapshots/*/huawei-bridge*.yaml"))
+                snaps = sorted(glob.glob(f"/opt/ip-pool/data/snapshots/*/{CFG.stem}*.yaml"))
                 if snaps:
                     baks = [snaps[-1]]
                     print("[SUB_REFRESH_ROLLBACK] no namespace backup, falling back to manual snapshot", file=sys.stderr)
@@ -758,7 +759,7 @@ def main():
             # sub 自身备份无后缀 (纯时间戳), 排除任何带 "-" 后缀的文件
             # (与 refresh_common.backup_with_rotation 的轮转过滤同一口径)。
             _own_suffixes = ("-skyward", "-teleapisub", "-pigeonw", "-sub", "-genfix")
-            for pattern, dst in (("huawei-bridge.yaml.*", CFG), ("nodes.yaml.*", NODES)):
+            for pattern, dst in ((f"{CFG.name}.*", CFG), ("nodes.yaml.*", NODES)):
                 baks = [b for b in sorted(glob.glob(str(BACKUP_DIR / pattern)))
                         if not any(b.endswith(s) for s in _own_suffixes)]
                 if baks:

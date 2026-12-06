@@ -21,7 +21,8 @@ def _sub_url() -> str:
     from refresh_common import sub_url  # 2026-11-23 优化 9
     return sub_url("SKYWARD_SUB_URL", "SKYWARD_REFRESH_FAIL")
 
-CFG = Path("/opt/ip-pool/config/huawei-bridge.yaml")
+CFG = Path("/opt/ip-pool/config/dynamic-sub-bridge.yaml")
+CFG_DIR = Path("/opt/ip-pool/config/dynamic-sub-bridge")
 NODES = Path("/opt/ip-pool/config/nodes.yaml")
 DB = Path("/opt/ip-pool/data/ip_pool.db")
 LOCK = Path("/tmp/skyward_pool_refresh.lock")
@@ -321,12 +322,12 @@ def main():
         from atomic_yaml import atomic_write_text
         atomic_write_text(CFG, yaml.safe_dump(main_cfg, allow_unicode=True, sort_keys=False))
         try:
-            t = subprocess.run(["/opt/ip-pool/bin/mihomo", "-t", "-d", "/opt/ip-pool/config/huawei-bridge",
+            t = subprocess.run(["/opt/ip-pool/bin/mihomo", "-t", "-d", str(CFG_DIR),
                                 "-f", str(CFG)], capture_output=True, text=True, timeout=180)
         except subprocess.TimeoutExpired:
             # 校验挂死: 新 CFG 已落盘但未验证, 必须回滚旧配置
             print("[SKYWARD_REFRESH_FAIL] mihomo -t timed out (180s) -> rolling back", file=sys.stderr)
-            latest = _latest_backup_or_fail(str(BACKUP_DIR / "huawei-bridge.yaml.*-skyward"))
+            latest = _latest_backup_or_fail(str(BACKUP_DIR / f"{CFG.name}.*-skyward"))
             if latest is None:
                 return 1
             subprocess.run(["cp", latest, str(CFG)], timeout=30)
@@ -334,7 +335,7 @@ def main():
         if "successful" not in t.stdout + t.stderr:
             print("[SKYWARD_REFRESH_FAIL] mihomo -t failed: rc=%s out=%r err=%r" % (
                 t.returncode, t.stdout[-300:], t.stderr[-300:]), file=sys.stderr)
-            latest = _latest_backup_or_fail(str(BACKUP_DIR / "huawei-bridge.yaml.*-skyward"))
+            latest = _latest_backup_or_fail(str(BACKUP_DIR / f"{CFG.name}.*-skyward"))
             if latest is None:
                 return 1
             subprocess.run(["cp", latest, str(CFG)], timeout=30)
@@ -349,7 +350,7 @@ def main():
         if listening < len(assign) - 2:
             print("[SKYWARD_REFRESH_FAIL] listeners missing: %d/%d up -> rolling back" % (
                 listening, len(assign)), file=sys.stderr)
-            cfg_bak = _latest_backup_or_fail(str(BACKUP_DIR / "huawei-bridge.yaml.*-skyward"))
+            cfg_bak = _latest_backup_or_fail(str(BACKUP_DIR / f"{CFG.name}.*-skyward"))
             nodes_bak = _latest_backup_or_fail(str(BACKUP_DIR / "nodes.yaml.*-skyward"))
             if cfg_bak is None or nodes_bak is None:
                 return 1

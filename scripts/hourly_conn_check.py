@@ -28,12 +28,12 @@ RESTART_LOCK = "/tmp/hourly_conn_restart.lock"
 # listener 级失败特征 (TCP/SOCKS5 握手都过不去) vs 应用层失败 (region mismatch /
 # JSONDecodeError / ip-api 限流) —— 只有前者才值得重启整个桥核服务
 LISTENER_LEVEL = ("connectionrefused", "timeout", "handshake", "oserror", "connectionreset")
-POOL_SERVICE = {"pigeonw": "pigeonw-bridge"}  # 其余池都挂在 huawei-bridge
+POOL_SERVICE = {}  # Phase 2: 动态池统一收归 ip-pool-dynamic-sub-bridge
 # 2026-11-28: tebi 容器 (PID1 非 systemd) 无 systemctl/ss —— 统一走
 # refresh_common.restart_services (supervisorctl), 且容器内无独立 pigeonw-bridge
 # 进程 (slots 由 huawei-bridge 承载), pigeonw 重启同样落在三程序组。
 _IN_CONTAINER = not os.path.isdir("/run/systemd/system")
-DEFAULT_BRIDGE = "ip-pool-huawei-bridge"
+DEFAULT_BRIDGE = "ip-pool-dynamic-sub-bridge"
 SAMPLES_PER_POOL = 5        # 每池抽样数; api 内部探活已 4min 全覆盖, 这里求独立验证
 GATEWAY_N = 3
 TIMEOUT = 8
@@ -262,7 +262,7 @@ def main():
                     # 归一到承载程序。
                     unit = service
                     if _IN_CONTAINER:
-                        if unit == "pigeonw-bridge":
+                        if unit in ("pigeonw-bridge", "ip-pool-huawei-bridge"):
                             unit = DEFAULT_BRIDGE
                         subprocess.run(["supervisorctl", "restart", unit],
                                        check=False, timeout=120)
