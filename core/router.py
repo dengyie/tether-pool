@@ -271,10 +271,14 @@ class Router:
                     return True
             return False
 
+        def _cn_rejects(node: ProxyNode) -> bool:
+            return svc in SERVICE_CN_EXCLUDED_SERVICES and is_cn_region(node.region)
+
         # 1. Check existing lease if not forcing rebind
         alloc = self.storage.find_allocation_by_account(account_id, service=svc)
         steer_transient = False
         steer_sticky_node: Optional[str] = None
+        cn_rebind = False
         if not force_rebind:
             # 1a. Universal Allocation Engine bindings check first
             if alloc:
@@ -282,6 +286,14 @@ class Router:
                 # 封禁排除先于一切: 绑定节点被完整 ban 谓词 (名字 ∨ /24 ∨ isp) 拒绝时
                 # 绝不走 fast path 返回 (先于 healthy/excluded 分支判断)。
                 if (
+                    node
+                    and node.status == HealthStatus.HEALTHY.value
+                    and _cn_rejects(node)
+                ):
+                    # CN 区域红线: 登记服务不得继续复用 CN 粘性绑定, 强制切至非 CN 并落库。
+                    cn_rebind = True
+                    excluded.add(node.name)
+                elif (
                     node
                     and node.status == HealthStatus.HEALTHY.value
                     and _ban_rejects(node)
@@ -337,7 +349,10 @@ class Router:
             if existing:
                 node = self.storage.get_node(existing.node_name)
                 # 封禁排除先于一切 (同 1a): 完整 ban 谓词拒绝的绑定绝不走 fast path。
-                if node and node.status == HealthStatus.HEALTHY.value and _ban_rejects(node):
+                if node and node.status == HealthStatus.HEALTHY.value and _cn_rejects(node):
+                    cn_rebind = True
+                    excluded.add(node.name)
+                elif node and node.status == HealthStatus.HEALTHY.value and _ban_rejects(node):
                     binding_conflict = True
                 # Ensure existing node is HEALTHY (Closed)
                 elif node and node.status == HealthStatus.HEALTHY.value and node.name not in excluded:
@@ -440,6 +455,7 @@ class Router:
                     # ISP 封禁与 steer 排除同级) —— fast path 同类洞已修
                     # (§"只查名字会让健康粘性绑定绕过过滤"), 这里对齐, 违约宁可 None。
                     and not _ban_rejects(bound)
+                    and not _cn_rejects(bound)
                 ):
                     return lease_from_node(
                         bound, account_id,
@@ -494,9 +510,11 @@ class Router:
         #    existing bound_* columns instead of stripping them (F2 review root fix —
         #    a plain force_rebind must never erase a pinned binding's promise).
         honoured = _honoured_constraints(selected_node)
+        persist_kwargs = {"reason": "cn_guard_rebind"} if cn_rebind else {}
         self.storage.batch_save_allocations(
             [(svc, account_id, selected_node.name, now_str)],
             constraints_by_account={(svc, account_id): honoured} if honoured else {},
+            **persist_kwargs,
         )
         lease = lease_from_node(selected_node, account_id, now_str)
 
@@ -781,7 +799,8 @@ class Router:
             # availability-first ladder.
             cands = self._find_rehome_candidates(
                 fallback_region, fallback_egress, fallback_tier, exclude_names,
-                service=svc
+                service=svc,
+                cn_guard=(svc in SERVICE_CN_EXCLUDED_SERVICES),
             )
             return (cands or None), None
 
@@ -1257,7 +1276,8 @@ class Router:
                 candidates = self._find_rehome_candidates(
                     failed.region, failed.egress_type, failed.tier,
                     exclude_names={failed_node_name} | domain_peers,
-                    service=svc
+                    service=svc,
+                    cn_guard=(svc in SERVICE_CN_EXCLUDED_SERVICES),
                 )
                 if not candidates:
                     return {"rehomed": False, "reason": "no_healthy_target"}

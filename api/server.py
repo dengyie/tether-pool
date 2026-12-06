@@ -1764,7 +1764,8 @@ def batch_allocate_accounts(request: BatchAllocationRequest):
 def acquire_account_allocation(
     service: str = Query(..., description="Service identifier, e.g. grok2api"),
     account_id: str = Query(..., description="Unique account ID or email"),
-    egress_preference: Optional[str] = Query("warp_ipv6", description="Preferred egress type"),
+    egress_preference: Optional[str] = Query(None, description="Preferred egress type (defaults to warp_ipv6 unless `type` is provided)"),
+    type: Optional[str] = Query(None, description="Optional alias of egress_preference (accepted when egress_preference is omitted)"),
     region: Optional[str] = Query(None, description="Optional region preference"),
     region_strict: bool = Query(False, description="Treat region as a hard constraint: never relax it to another region (empty candidate set / 503 instead). 需求 §4.2 硬边界"),
     tier: Optional[str] = Query(None, description="Optional tier filter: premium or standard"),
@@ -1772,6 +1773,7 @@ def acquire_account_allocation(
     force_rebalance: bool = Query(False, description="Force reallocating to a different node"),
     # 2026-11-19 review P2: 与 /v1/acquire 的 force_rebind 同语义, 两个端点互认别名
     force_rebind: bool = Query(False, description="Alias of force_rebalance (accepted on both endpoints to kill the param drift)"),
+    exclude_node: Optional[str] = Query(None, description="Comma-separated node names to exclude for this call"),
     avoid_banned: bool = Query(False, description="Exclude quarantined (banned) nodes and their /24 for this service"),
     avoid_cidr: Optional[str] = Query(None, description="Comma-separated CIDR list to exclude, e.g. 23.230.200.0/24"),
     avoid_same_isp: bool = Query(False, description="Cross-ISP selection: skip nodes whose isp=<name> tag matches a banned node's ISP"),
@@ -1800,11 +1802,18 @@ def acquire_account_allocation(
                 raise HTTPException(status_code=422, detail=f"invalid CIDR in avoid_cidr: '{c}'")
             avoid_cidrs.append(c)
 
+    effective_egress = egress_preference if egress_preference is not None else (type or "warp_ipv6")
+    exclude_nodes = (
+        {n.strip() for n in exclude_node.split(",") if n.strip()} or None
+        if exclude_node
+        else None
+    )
+
     try:
         result = allocator.acquire_single(
             service=service,
             account_id=account_id,
-            egress_preference=egress_preference,
+            egress_preference=effective_egress,
             region=region,
             tier=tier,
             tier_policy=tier_policy,
@@ -1813,7 +1822,8 @@ def acquire_account_allocation(
             avoid_cidrs=avoid_cidrs,
             avoid_same_isp=avoid_same_isp,
             exclusive=exclusive,
-            region_strict=region_strict
+            region_strict=region_strict,
+            exclude_nodes=exclude_nodes,
         )
         # 防汛告警 (需求 §5.5): 该 service 的 active quarantine 打穿健康池 30% 时
         # 响应加 warning (语义照常返回, 告警走 metrics + 此字段)。
@@ -1829,8 +1839,13 @@ def acquire_account_allocation(
         raise HTTPException(status_code=400, detail=str(ve))
     except CapacityExhaustedError as ce:
         # 专用容量异常 (2026-12-06 异常归一): isinstance 判定, 不再字符串匹配。
-        # 503 语义 = 容量耗尽; hub 侧读 X-Exhausted-Reason 排障 (既有契约)。
+        # 503 语义 = 容量耗尽; exclusive 耗尽携带 X-Exhausted-Reason: mutex_exhausted。
         print(f"[-] allocation acquire capacity exhausted: {ce}")
+        if "No eligible nodes available" in str(ce) and not exclusive:
+            raise HTTPException(
+                status_code=503,
+                detail="no available node for this constraint set (see api logs for cause)",
+            ) from ce
         raise HTTPException(
             status_code=503,
             detail=("one-account-one-node mutex exhausted: all eligible nodes "

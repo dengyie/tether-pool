@@ -83,15 +83,17 @@ class CircuitBreaker:
         的证据 = 同主机窗口内已有多个 dead —— 此时缩短新触发节点的退避,
         让下一轮 sweep 尽快复核 (失败会再退避, 不会探活风暴)。
         """
-        if not host:
+        normalized_host = (host or "").strip().lower()
+        if not normalized_host or normalized_host in ("127.0.0.1", "::1", "localhost"):
+            # loopback 是全部本地代理桥的共享绑定地址, 不是单一物理故障域;
+            # 把 127.0.0.1 当同主机收敛会导致任意 5 个异构机场节点抖动就把全池退避打 1/4。
             return cooldown_sec
         try:
             window_start = (datetime.now()
                             - timedelta(minutes=HOST_FAILURE_WINDOW_MINUTES)).isoformat()
             row = conn.execute(
-                "SELECT COUNT(DISTINCT ph.node_name) FROM probe_history ph "
-                "JOIN nodes n ON n.name = ph.node_name "
-                "WHERE n.host = ? AND ph.success = 0 AND ph.probed_at >= ?",
+                "SELECT COUNT(*) FROM nodes "
+                "WHERE host = ? AND status IN ('degraded', 'dead') AND last_probed_at >= ?",
                 (host, window_start),
             ).fetchone()
             recent_failures = row[0] if row else 0

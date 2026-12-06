@@ -9,7 +9,7 @@ import hashlib
 import heapq
 import zlib
 from datetime import datetime
-from typing import List, Dict, Optional, Any, Tuple
+from typing import List, Dict, Optional, Set, Any, Tuple
 from urllib.parse import urlparse, quote
 
 from core.models import (
@@ -19,8 +19,9 @@ from core.models import (
 )
 from core.storage import Storage
 from core.locks import BINDING_WRITE_LOCK
+from core.router import CapacityExhaustedError
 from core.ban import node_isp, ip_in_excluded_nets, collect_ban_exclusions
-from core.region_guard import filter_cn_for_service
+from core.region_guard import SERVICE_CN_EXCLUDED_SERVICES, filter_cn_for_service, is_cn_region
 from adapters.tetherpool_client import gateway_password
 
 
@@ -423,7 +424,8 @@ class AllocationEngine:
         # 账号占用即剔除 (不再是 least-loaded 容忍共占), 占满 -> RuntimeError
         # (503)。zcode-hub 风控红线专用: 同一出口 IP 多账号 = 405 封 IP 面锭。
         exclusive: bool = False,
-        region_strict: bool = False
+        region_strict: bool = False,
+        exclude_nodes: Optional[Set[str]] = None,
     ) -> AccountAllocationItem:
         """
         On-demand acquisition for a single account.
@@ -433,7 +435,8 @@ class AllocationEngine:
             return self._acquire_single(
                 service, account_id, egress_preference, region, tier, tier_policy, force_rebalance, gateway_base,
                 avoid_banned=avoid_banned, avoid_cidrs=avoid_cidrs, avoid_same_isp=avoid_same_isp,
-                exclusive=exclusive, region_strict=region_strict
+                exclusive=exclusive, region_strict=region_strict,
+                exclude_nodes=exclude_nodes,
             )
 
     def _acquire_single(
@@ -450,7 +453,8 @@ class AllocationEngine:
         avoid_cidrs: Optional[List[str]] = None,
         avoid_same_isp: bool = False,
         exclusive: bool = False,
-        region_strict: bool = False
+        region_strict: bool = False,
+        exclude_nodes: Optional[Set[str]] = None,
     ) -> AccountAllocationItem:
         # quarantine 集合组装: 节点名让 fast path 视为 mismatch, /24 与 isp 集在
         # 候选过滤生效。与 Router 共用 core/ban.collect_ban_exclusions (单一事实源)。
@@ -475,14 +479,26 @@ class AllocationEngine:
         # fast path 是否仅因封禁排除被跳过: 是 -> 本次改道是 per-call 过滤结果,
         # 与 Router binding_conflict 同语义, 不得落库迁移绑定 (opt-in 语义)。
         ban_skipped_existing = False
+        excluded_set = set(exclude_nodes or ())
 
         if not force_rebalance:
             existing = self.storage.get_allocation(service, account_id)
             if existing:
                 node = self.storage.get_node(existing["node_name"])
-                if node and node.status == HealthStatus.HEALTHY.value and not _ban_node_ok(node):
+                if (
+                    node
+                    and node.status == HealthStatus.HEALTHY.value
+                    and service in SERVICE_CN_EXCLUDED_SERVICES
+                    and is_cn_region(node.region)
+                ):
+                    # CN 红线: 不得复用已绑定的 CN 节点, 并允许后续覆盖落库
+                    excluded_set.add(node.name)
+                elif node and node.status == HealthStatus.HEALTHY.value and not _ban_node_ok(node):
                     # 绑定节点健康但被本次 ban 过滤拒绝: 记旗, 候选选择照常,
                     # 结果临时返回、绑定原地保留 (与 Router._acquire_for_account 对齐)。
+                    ban_skipped_existing = True
+                elif node and node.status == HealthStatus.HEALTHY.value and node.name in excluded_set:
+                    # 调用方显式传入 exclude_node 避让本次粘性绑定: 临时改道而不覆盖原绑定
                     ban_skipped_existing = True
                 elif node and node.status == HealthStatus.HEALTHY.value and _ban_node_ok(node):
                     matches = True
@@ -522,22 +538,24 @@ class AllocationEngine:
         # 封禁感知硬过滤 (需求 §5.2/§5.3): 被封节点名、同 /24、同 ISP 剔除。
         if ban_node_names or ban_excluded_nets or (avoid_same_isp and ban_excluded_isps):
             nodes = [n for n in nodes if _ban_node_ok(n)]
+        if excluded_set:
+            nodes = [n for n in nodes if n.name not in excluded_set]
         # CN 区域红线 (2026-11-23): 登记服务的控制面分配同样不得落国内出口。
         nodes = filter_cn_for_service(service, nodes)
         # 一号一节点硬互斥 (exclusive 2026-11-21): 本 service 其它账号现占节点
-        # 剔除。占满 -> RuntimeError(503), 绝不放松硬塞 —— 与 avoid_banned 同级
+        # 剔除。占满 -> CapacityExhaustedError(503), 绝不放松硬塞 —— 与 avoid_banned 同级
         # 硬约束语义; 非 exclusive 路径保持 least-loaded 共占兜底 (grok2api 等
         # 大池服务依赖)。
         if exclusive:
             occupied = self.storage.count_allocations_per_node(service)
             nodes = [n for n in nodes if occupied.get(n.name, 0) == 0]
         if not nodes:
-            # F6 约定: RuntimeError(str) 只到 api 日志, 503 响应是稳定摘要——
-            # 互斥占满与真池枯给不同短语, hub 侧据此区分排障。
-            raise RuntimeError(
-                "exclusive exhausted: every eligible node is held by another "
-                "account of this service" if exclusive
-                else "No eligible nodes available for allocation")
+            if exclusive:
+                raise CapacityExhaustedError(
+                    "exclusive exhausted: every eligible node is held by another "
+                    "account of this service"
+                )
+            raise CapacityExhaustedError("No eligible nodes available for allocation")
 
         # Pick node with least existing allocations in this service (single GROUP BY query)
         load_counts: Dict[str, int] = self.storage.count_allocations_per_node(service)
