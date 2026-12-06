@@ -26,7 +26,11 @@ class EventStore:
     def record_circuit_event(self, node_name: str, from_state: str, to_state: str, reason: str) -> CircuitEvent:
         now_str = datetime.now().isoformat()
         with self._get_conn() as conn:
-            cur = conn.execute("""
+            row = conn.execute("SELECT region FROM nodes WHERE name = ?", (node_name,)).fetchone()
+            if row is not None:
+                self._incr_circuit_transition(conn, row["region"] or "unknown", from_state, to_state)
+        with self._get_telemetry_conn() as tconn:
+            cur = tconn.execute("""
                 INSERT INTO circuit_events (node_name, from_state, to_state, reason, created_at)
                 VALUES (?, ?, ?, ?, ?)
             """, (node_name, from_state, to_state, reason, now_str))
@@ -40,7 +44,7 @@ class EventStore:
             )
 
     def list_circuit_events(self, limit: int = 50) -> List[CircuitEvent]:
-        with self._get_conn() as conn:
+        with self._get_telemetry_conn() as conn:
             rows = conn.execute("""
                 SELECT id, node_name, from_state, to_state, reason, created_at
                 FROM circuit_events
@@ -80,9 +84,9 @@ class EventStore:
             return [dict(r) for r in rows]
 
     def prune_circuit_events(self, keep_days: int = 7) -> int:
-        """Deletes circuit_events rows older than keep_days (append-only table)."""
+        """Deletes circuit_events rows older than keep_days from cold telemetry DB."""
         cutoff = (datetime.now() - timedelta(days=keep_days)).isoformat()
-        return self._chunked_prune("circuit_events", "created_at", cutoff)
+        return self._chunked_prune_telemetry("circuit_events", "created_at", cutoff)
 
     def prune_battery_events(self, keep_days: int = 7) -> int:
         """Deletes battery_events rows older than keep_days (append-only table)."""

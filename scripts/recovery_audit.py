@@ -15,7 +15,7 @@ import warnings
 from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from core.storage_base import DB_PATH  # noqa: E402
+from core.storage_base import DB_PATH, derive_telemetry_db_path  # noqa: E402
 
 
 def _parse_timestamp(value: str):
@@ -38,7 +38,7 @@ def recovery_latency(row):
     return seconds if 0 <= seconds < 86400 * 7 else None
 
 
-def recovery_rows(conn: sqlite3.Connection, since: str):
+def recovery_rows(conn: sqlite3.Connection, since: str, telemetry_conn: sqlite3.Connection = None):
     """Match healthy transitions with the preceding dead event, even via DEGRADED."""
     since_dt = _parse_timestamp(since)
     if since_dt is None:
@@ -48,7 +48,8 @@ def recovery_rows(conn: sqlite3.Connection, since: str):
         row[0]: row[1]
         for row in conn.execute("SELECT name, host FROM nodes")
     }
-    events = conn.execute("""
+    ev_conn = telemetry_conn or conn
+    events = ev_conn.execute("""
         SELECT id, node_name, from_state, to_state, created_at
         FROM circuit_events
         ORDER BY id
@@ -90,9 +91,18 @@ def main() -> None:
 
     conn = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
+    has_local_ce = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='circuit_events'"
+    ).fetchone()
+    tconn = None
+    if not has_local_ce:
+        tdb = derive_telemetry_db_path(DB_PATH)
+        if os.path.exists(tdb):
+            tconn = sqlite3.connect(f"file:{tdb}?mode=ro", uri=True)
+            tconn.row_factory = sqlite3.Row
 
     # 1. 恢复事件关联 circuit_events 中的 DEAD 锚点，兼容分阶段恢复。
-    rows = recovery_rows(conn, since)
+    rows = recovery_rows(conn, since, telemetry_conn=tconn)
     latencies = [seconds for row in rows
                  if (seconds := recovery_latency(row)) is not None]
 

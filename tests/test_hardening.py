@@ -333,6 +333,9 @@ def test_prune_event_tables_bounds_every_append_only_table(storage):
         "ip_cooldowns": 1,  # 已过期 (-1s) 的冷却行被清走
     }
     assert storage.prune_ban_events(keep_days=0) == 1
+    with storage._get_telemetry_conn() as tconn:
+        for table in ("probe_history", "circuit_events"):
+            assert tconn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0
     with storage._get_conn() as conn:
-        for table in ("probe_history", "circuit_events", "battery_events", "binding_changes", "ban_events"):
+        for table in ("battery_events", "binding_changes", "ban_events"):
             assert conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0

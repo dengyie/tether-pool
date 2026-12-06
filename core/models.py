@@ -458,5 +458,7 @@ class NodeUpdateRequest(BaseModel):
         return None
 
 
-
-
+def fmt_exc(exc: BaseException) -> str:
+    """Format an exception cleanly without losing type name when str(exc) is empty (e.g. asyncio.TimeoutError)."""
+    msg = str(exc).strip()
+    return msg if msg else type(exc).__name__

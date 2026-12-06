@@ -12,7 +12,7 @@ import time
 import httpx
 import threading
 from typing import List, Optional, Any
-from core.models import ProxyNode, ProbeResult, EgressType, HealthStatus
+from core.models import ProxyNode, ProbeResult, EgressType, HealthStatus, fmt_exc
 from core.storage import Storage
 from core.circuit import CircuitBreaker
 from core.target_health import validate_probe_target
@@ -323,9 +323,10 @@ class Prober:
 
             except Exception as e:
                 latency = round((time.perf_counter() - start_t) * 1000, 1)
-                err_msg = str(e).strip()
-                if not err_msg or isinstance(e, asyncio.TimeoutError):
-                    err_msg = f"Timeout (>{self.timeout}s)"
+                if isinstance(e, asyncio.TimeoutError):
+                    err_msg = f"TimeoutError (>{self.timeout}s)"
+                else:
+                    err_msg = fmt_exc(e)
 
                 if attempt < retries and not is_canary:
                     await asyncio.sleep(0.5)

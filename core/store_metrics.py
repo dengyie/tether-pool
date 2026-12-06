@@ -68,10 +68,10 @@ class MetricsStore:
     def get_metrics_circuit_transitions(self) -> List[Dict[str, Any]]:
         with self._get_conn() as conn:
             rows = conn.execute("""
-                SELECT n.region, c.from_state, c.to_state, COUNT(*) as cnt
-                FROM circuit_events c
-                JOIN nodes n ON c.node_name = n.name
-                GROUP BY n.region, c.from_state, c.to_state
+                SELECT region, from_state, to_state, cnt
+                FROM circuit_transition_counters
+                WHERE cnt > 0
+                ORDER BY region, from_state, to_state
             """).fetchall()
             return [{"region": r["region"], "from_state": r["from_state"], "to_state": r["to_state"], "count": r["cnt"]} for r in rows]
 

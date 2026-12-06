@@ -21,7 +21,7 @@ from typing import Optional, Tuple, Dict, Any
 # Ensure project root is in sys.path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from core.models import ProxyNode, RelayMode, ProbeResult, HealthStatus
+from core.models import ProxyNode, RelayMode, ProbeResult, HealthStatus, fmt_exc
 from core.auth_utils import secret_eq
 from core.storage import Storage
 from core.router import Router
@@ -818,7 +818,7 @@ class ForwardProxyGateway:
                     self.storage.update_probe_result, ProbeResult(
                         node_name=node.name,
                         success=False,
-                        error=f"pinned_connect_failed: {exc}"[:120],
+                        error=f"pinned_connect_failed: {fmt_exc(exc)}"[:120],
                     )
                 )
             except Exception as probe_err:
@@ -1044,7 +1044,7 @@ class ForwardProxyGateway:
                             self.storage.update_probe_result, ProbeResult(
                                 node_name=node.name,
                                 success=False,
-                                error=f"gateway_connect_failed: {exc}"[:120],
+                                error=f"gateway_connect_failed: {fmt_exc(exc)}"[:120],
                             )
                         )
                     except Exception as probe_err:
@@ -1138,7 +1138,7 @@ class ForwardProxyGateway:
         # 拓扑细节, 不进客户端响应体 (X-TetherPool-Error 结构化头已够下游消费);
         # 只落服务端日志供排障 —— 与 api 侧"配置异常串只落日志"同口径。
         logger.error("no healthy target after %d attempt(s) for %s: %s: %s",
-                     attempts, account_id, reason_detail, last_err)
+                     attempts, account_id, reason_detail, fmt_exc(last_err) if last_err else "none")
         raise UpstreamFailoverError(
             ERR_NO_HEALTHY_TARGET,
             f"No healthy target available after {attempts} attempt(s): {reason_detail}",
@@ -1220,7 +1220,7 @@ class ForwardProxyGateway:
         except Exception as conn_err:
             # 2026-11-23 G2 (gateway 审计 F2): conn_err 含内部节点地址/握手细节,
             # 不外泄给数据面客户端; 稳定短语 + X-TetherPool-Error 头, 原文落日志。
-            logger.error("upstream connect failed for %s: %s", route_ctx.account_id, conn_err)
+            logger.error("upstream connect failed for %s: %s", route_ctx.account_id, fmt_exc(conn_err))
             await self._write_and_close(client_writer, self._error_response(
                 "502 Bad Gateway",
                 "Content-Type: text/plain\r\n\r\nFailed to connect upstream node.\r\n"))

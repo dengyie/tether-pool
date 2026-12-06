@@ -243,7 +243,7 @@ def test_prune_probe_history_bounds_growth(storage, monkeypatch):
     pruned = storage.prune_probe_history(keep_days=0)
     assert pruned == 20
 
-    with storage._get_conn() as conn:
+    with storage._get_telemetry_conn() as conn:
         remaining = conn.execute("SELECT COUNT(*) FROM probe_history").fetchone()[0]
     assert remaining == 0
 
@@ -270,7 +270,7 @@ def test_chunked_prune_crosses_chunk_boundary(storage, monkeypatch):
         Storage._PRUNE_CHUNK_SIZE = real_size
     assert pruned == 25
 
-    with storage._get_conn() as conn:
+    with storage._get_telemetry_conn() as conn:
         remaining = conn.execute("SELECT COUNT(*) FROM probe_history").fetchone()[0]
     assert remaining == 0
 

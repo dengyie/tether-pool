@@ -4,6 +4,7 @@ Anti-Sybil Cooldown for Registration Bots, and Relay Bridge Resolution
 """
 
 import os
+import time
 import zlib
 import ipaddress
 from typing import Optional, List, Dict, Any, Tuple
@@ -62,6 +63,10 @@ class Router:
         self._hub_cache: Optional[List[ProxyNode]] = None
         self._hub_cache_ts: float = 0.0
         self._hub_cache_ttl: float = float(os.environ.get("IP_POOL_HUB_CACHE_TTL", "10"))
+        self._rehome_blocked_event_ts: Dict[str, float] = {}
+        self._rehome_blocked_event_ttl: float = float(
+            os.environ.get("IP_POOL_REHOME_BLOCKED_EVENT_TTL", "1800")
+        )
 
     def _hub_candidates(self) -> List[ProxyNode]:
         """Healthy clash_proxy hub nodes (hongkong/tokyo/singapore/us-west), 10s TTL cached.
@@ -1030,16 +1035,27 @@ class Router:
         if rehomed_details:
             moved = [d for d in rehomed_details if d.get("to_node")]
             target_nodes = sorted({d["to_node"] for d in moved})
-            reason_txt = (
-                f"auto_rehome_{len(moved)}_accounts_to_{len(target_nodes)}_nodes"
-                + (f"_{len(blocked_units)}_rehome_blocked" if blocked_units else "")
-            )
-            self.storage.record_circuit_event(
-                node_name=broken_node_name,
-                from_state=HealthStatus.DEAD.value,
-                to_state="rehomed",
-                reason=reason_txt
-            )
+            emit_event = True
+            if not moved and blocked_units:
+                now_m = time.monotonic()
+                last_ts = self._rehome_blocked_event_ts.get(broken_node_name, -1e9)
+                if now_m - last_ts < self._rehome_blocked_event_ttl:
+                    emit_event = False
+                else:
+                    self._rehome_blocked_event_ts[broken_node_name] = now_m
+            elif moved:
+                self._rehome_blocked_event_ts.pop(broken_node_name, None)
+            if emit_event:
+                reason_txt = (
+                    f"auto_rehome_{len(moved)}_accounts_to_{len(target_nodes)}_nodes"
+                    + (f"_{len(blocked_units)}_rehome_blocked" if blocked_units else "")
+                )
+                self.storage.record_circuit_event(
+                    node_name=broken_node_name,
+                    from_state=HealthStatus.DEAD.value,
+                    to_state="rehomed",
+                    reason=reason_txt
+                )
 
         # Rewrite universal allocations still pointing at the dead node (service preserved;
         # bound_* constraint columns preserved — do NOT pass constraints here). Adopted
@@ -1187,15 +1203,27 @@ class Router:
                                     "blocked_region": blocked_units[(svc_acc, acc)][1]})
             rehomed_details.append(base_detail)
 
-        self.storage.record_circuit_event(
-            node_name=fault_domain,
-            from_state=HealthStatus.DEAD.value,
-            to_state="rehomed",
-            reason=(
-                f"domain_rehome_{len(new_node_by_unit)}_accounts_from_{len(broken_names)}_listeners"
-                + (f"_{len(blocked_units)}_rehome_blocked" if blocked_units else "")
+        dom_key = f"domain:{fault_domain}"
+        emit_dom_evt = True
+        if not new_node_by_unit and blocked_units:
+            now_m = time.monotonic()
+            last_ts = self._rehome_blocked_event_ts.get(dom_key, -1e9)
+            if now_m - last_ts < self._rehome_blocked_event_ttl:
+                emit_dom_evt = False
+            else:
+                self._rehome_blocked_event_ts[dom_key] = now_m
+        elif new_node_by_unit:
+            self._rehome_blocked_event_ts.pop(dom_key, None)
+        if emit_dom_evt:
+            self.storage.record_circuit_event(
+                node_name=fault_domain,
+                from_state=HealthStatus.DEAD.value,
+                to_state="rehomed",
+                reason=(
+                    f"domain_rehome_{len(new_node_by_unit)}_accounts_from_{len(broken_names)}_listeners"
+                    + (f"_{len(blocked_units)}_rehome_blocked" if blocked_units else "")
+                )
             )
-        )
         self.storage.incr_metric("ip_pool_rehome_total", {"service": "domain", "trigger": "circuit_dead"})
 
         return {

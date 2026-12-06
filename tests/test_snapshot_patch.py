@@ -116,7 +116,7 @@ def test_sample_rate_zero_skips_steady_state_success(storage, monkeypatch):
     storage.update_probe_result(
         ProbeResult(node_name="s0", success=True, exit_ip="5.6.7.8", latency_ms=10.0)
     )  # 此轮前连胜>=5 且 healthy? 初始 consecutive_successes=5 -> 稳态, 采样跳写
-    with storage._get_conn() as conn:
+    with storage._get_telemetry_conn() as conn:
         n = conn.execute(
             "SELECT COUNT(*) FROM probe_history WHERE node_name='s0' AND success=1"
         ).fetchone()[0]
@@ -125,7 +125,7 @@ def test_sample_rate_zero_skips_steady_state_success(storage, monkeypatch):
     storage.update_probe_result(
         ProbeResult(node_name="s0", success=False, latency_ms=0.0, error="timeout")
     )
-    with storage._get_conn() as conn:
+    with storage._get_telemetry_conn() as conn:
         n = conn.execute(
             "SELECT COUNT(*) FROM probe_history WHERE node_name='s0' AND success=0"
         ).fetchone()[0]
@@ -143,7 +143,7 @@ def test_sample_rate_zero_records_transition_success(storage, monkeypatch):
     storage.update_probe_result(
         ProbeResult(node_name="fresh", success=True, exit_ip="5.6.7.8", latency_ms=10.0)
     )
-    with storage._get_conn() as conn:
+    with storage._get_telemetry_conn() as conn:
         n = conn.execute(
             "SELECT COUNT(*) FROM probe_history WHERE node_name='fresh' AND success=1"
         ).fetchone()[0]

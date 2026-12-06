@@ -22,6 +22,18 @@ from core.quality import IPQualityEvaluator
 DB_PATH = os.environ.get("IP_POOL_DB", os.path.join(os.path.dirname(os.path.dirname(__file__)), "data", "ip_pool.db"))
 
 
+def derive_telemetry_db_path(db_path: str) -> str:
+    """Derive sibling cold telemetry SQLite path for probe_history & circuit_events."""
+    env_path = os.environ.get("IP_POOL_TELEMETRY_DB", "").strip()
+    if env_path and os.path.abspath(db_path) == os.path.abspath(DB_PATH):
+        return env_path
+    if db_path == ":memory:":
+        return ":memory:"
+    stem, ext = os.path.splitext(db_path)
+    return f"{stem}.telemetry{ext or '.db'}"
+
+
+
 def region_from_country(cc: Optional[str]) -> Optional[str]:
     """出口国家码 -> 池内 region 约定值 (与 sub_pool_refresh.region_of 同语义):
     us -> us-west (区域桶名), 其他国家 -> 小写 ISO 码 (de/ca/nl/...)。
@@ -37,16 +49,21 @@ def region_from_country(cc: Optional[str]) -> Optional[str]:
 class StorageBase:
     """存储基座: 连接管理 / IMMEDIATE 事务 / 建表迁移 / 行映射。"""
 
-    def __init__(self, db_path: str = DB_PATH):
+    def __init__(self, db_path: str = DB_PATH, telemetry_db_path: Optional[str] = None):
         self.db_path = db_path
+        self.telemetry_db_path = telemetry_db_path or derive_telemetry_db_path(self.db_path)
         # abspath() keeps bare filenames ("pool.db") from yielding an empty dirname
-        os.makedirs(os.path.dirname(os.path.abspath(self.db_path)), exist_ok=True)
+        if self.db_path != ":memory:":
+            os.makedirs(os.path.dirname(os.path.abspath(self.db_path)), exist_ok=True)
+        if self.telemetry_db_path != ":memory:":
+            os.makedirs(os.path.dirname(os.path.abspath(self.telemetry_db_path)), exist_ok=True)
         # 线程本地连接复用 (数据流优化 2026-11-14): 旧实现每次 _get_conn 都
         # sqlite3.connect+close —— 网关粘性请求一次要开 4 个连接。WAL 模式下
         # 复用同线程连接是安全的 (每操作仍 commit/rollback, 语义不变);
         # sqlite3.connect(timeout=10.0) 自带 busy handler, 与逐次新建一致。
         self._thread_local = threading.local()
         self._init_db()
+        self._init_telemetry_db()
 
     def _quick_check_state_file(self) -> str:
         return self.db_path + ".quick_check"
@@ -184,6 +201,112 @@ class StorageBase:
                 pass  # 连接级故障时 rollback 自身不可用, 外层 _get_conn 再兜底
             raise
 
+    @contextmanager
+    def _get_telemetry_conn(self):
+        conn = getattr(self._thread_local, "telemetry_conn", None)
+        if conn is None:
+            conn = sqlite3.connect(self.telemetry_db_path, timeout=10.0)
+            conn.row_factory = sqlite3.Row
+            try:
+                conn.execute("PRAGMA journal_mode = WAL;")
+                conn.execute("PRAGMA synchronous = NORMAL;")
+                conn.execute("PRAGMA wal_autocheckpoint = 4000;")
+                conn.execute("PRAGMA busy_timeout = 10000;")
+            except sqlite3.OperationalError as e:
+                logging.getLogger("tetherpool.storage").warning(
+                    "Telemetry PRAGMA setup degraded on new connection: %s", e)
+            self._thread_local.telemetry_conn = conn
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+
+    def _init_telemetry_db(self):
+        with self._get_telemetry_conn() as tconn:
+            tconn.executescript("""
+                CREATE TABLE IF NOT EXISTS probe_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    node_name TEXT NOT NULL,
+                    success INTEGER NOT NULL,
+                    exit_ip TEXT,
+                    latency_ms REAL,
+                    error TEXT,
+                    probed_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS circuit_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    node_name TEXT NOT NULL,
+                    from_state TEXT NOT NULL,
+                    to_state TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_history_time ON probe_history(probed_at);
+                CREATE INDEX IF NOT EXISTS idx_circuit_events_time ON circuit_events(created_at);
+            """)
+
+    def _bump_table_version(self, conn, table_name: str = "nodes") -> int:
+        conn.execute("""
+            INSERT INTO table_versions (table_name, version) VALUES (?, 1)
+            ON CONFLICT(table_name) DO UPDATE SET version = version + 1
+        """, (table_name,))
+        row = conn.execute(
+            "SELECT version FROM table_versions WHERE table_name = ?",
+            (table_name,),
+        ).fetchone()
+        return int(row[0]) if row else 0
+
+    def _get_table_version(self, table_name: str = "nodes") -> int:
+        try:
+            with self._get_conn() as conn:
+                row = conn.execute(
+                    "SELECT version FROM table_versions WHERE table_name = ?",
+                    (table_name,),
+                ).fetchone()
+                return int(row[0]) if row else 0
+        except Exception:
+            return -1
+
+    def _incr_circuit_transition(self, conn, region: str, from_state: str, to_state: str) -> None:
+        conn.execute("""
+            INSERT INTO circuit_transition_counters (region, from_state, to_state, cnt)
+            VALUES (?, ?, ?, 1)
+            ON CONFLICT(region, from_state, to_state) DO UPDATE SET cnt = cnt + 1
+        """, (region or "unknown", from_state, to_state))
+
+    def close(self) -> None:
+        """Close thread-local hot & cold SQLite connections held by this thread."""
+        for attr in ("conn", "telemetry_conn"):
+            c = getattr(self._thread_local, attr, None)
+            if c is not None:
+                try:
+                    c.close()
+                except Exception:
+                    pass
+                setattr(self._thread_local, attr, None)
+
+    def _chunked_prune_telemetry(self, table: str, where_col: str, cutoff: str) -> int:
+        """Chunked deletion in cold telemetry DB without touching hot state locks."""
+        total = 0
+        chunk = getattr(self, "_PRUNE_CHUNK_SIZE", 5000)
+        with self._get_telemetry_conn() as tconn:
+            while True:
+                with self._immediate_txn(tconn):
+                    cur = tconn.execute(
+                        f"DELETE FROM {table} WHERE rowid IN "
+                        f"(SELECT rowid FROM {table} WHERE {where_col} < ? "
+                        f"LIMIT {chunk})",
+                        (cutoff,),
+                    )
+                    n = cur.rowcount
+                total += n
+                if n < chunk:
+                    return total
+
     def _init_db(self):
         with self._get_conn() as conn:
             conn.execute("PRAGMA journal_mode = WAL;")
@@ -237,23 +360,18 @@ class StorageBase:
                     FOREIGN KEY (node_name) REFERENCES nodes(name)
                 );
 
-                CREATE TABLE IF NOT EXISTS probe_history (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    node_name TEXT NOT NULL,
-                    success INTEGER NOT NULL,
-                    exit_ip TEXT,
-                    latency_ms REAL,
-                    error TEXT,
-                    probed_at TEXT NOT NULL
+                CREATE TABLE IF NOT EXISTS table_versions (
+                    table_name TEXT PRIMARY KEY,
+                    version INTEGER NOT NULL DEFAULT 0
                 );
+                INSERT OR IGNORE INTO table_versions (table_name, version) VALUES ('nodes', 0);
 
-                CREATE TABLE IF NOT EXISTS circuit_events (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    node_name TEXT NOT NULL,
+                CREATE TABLE IF NOT EXISTS circuit_transition_counters (
+                    region TEXT NOT NULL,
                     from_state TEXT NOT NULL,
                     to_state TEXT NOT NULL,
-                    reason TEXT NOT NULL,
-                    created_at TEXT NOT NULL
+                    cnt INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (region, from_state, to_state)
                 );
 
                 CREATE TABLE IF NOT EXISTS ip_cooldowns (
@@ -352,14 +470,7 @@ class StorageBase:
                 CREATE INDEX IF NOT EXISTS idx_nodes_region ON nodes(region);
                 CREATE INDEX IF NOT EXISTS idx_nodes_status ON nodes(status);
                 CREATE INDEX IF NOT EXISTS idx_nodes_egress ON nodes(egress_type);
-                CREATE INDEX IF NOT EXISTS idx_history_time ON probe_history(probed_at);
-                -- 2026-12-05 性能: idx_circuit_events_node 全库零消费方
-                -- (metrics 走 SCAN circuit_events + nodes 主键 JOIN,
-                --  recovery_audit 全表顺序读, prune_event_tables 用 created_at),
-                -- 却让每次断路事件 INSERT 多付一次索引写, 常驻 16MB。
-                -- 老库下次启动自动清掉, 新库不再创建。
-                DROP INDEX IF EXISTS idx_circuit_events_node;
-                CREATE INDEX IF NOT EXISTS idx_circuit_events_time ON circuit_events(created_at);
+
                 CREATE INDEX IF NOT EXISTS idx_cooldown_lookup ON ip_cooldowns(exit_ip, target_service, cooled_until);
                 CREATE INDEX IF NOT EXISTS idx_battery_events_acc ON battery_events(account_id);
                 CREATE INDEX IF NOT EXISTS idx_ban_events_lookup ON ban_events(service, node_name, reason, quarantined_until);
@@ -475,6 +586,20 @@ class StorageBase:
             # "no such column" on databases created before fault domains existed.
             conn.execute("CREATE INDEX IF NOT EXISTS idx_nodes_fault_domain ON nodes(fault_domain, host);")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_binding_changes_epoch ON binding_changes(service, epoch);")
+            conn.executescript("""
+                CREATE TRIGGER IF NOT EXISTS trg_nodes_ver_ins AFTER INSERT ON nodes
+                BEGIN
+                    UPDATE table_versions SET version = version + 1 WHERE table_name = 'nodes';
+                END;
+                CREATE TRIGGER IF NOT EXISTS trg_nodes_ver_upd AFTER UPDATE ON nodes
+                BEGIN
+                    UPDATE table_versions SET version = version + 1 WHERE table_name = 'nodes';
+                END;
+                CREATE TRIGGER IF NOT EXISTS trg_nodes_ver_del AFTER DELETE ON nodes
+                BEGIN
+                    UPDATE table_versions SET version = version + 1 WHERE table_name = 'nodes';
+                END;
+            """)
 
     def _row_to_node(self, row: sqlite3.Row) -> ProxyNode:
         keys = row.keys()

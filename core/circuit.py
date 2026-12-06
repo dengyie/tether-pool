@@ -2,9 +2,12 @@
 core/circuit.py - Industrial-grade Circuit Breaker with Exponential Backoff & Jitter
 """
 
+import collections
 import os
 import random
-from typing import Optional, Tuple
+import threading
+import time
+from typing import Deque, Dict, Optional, Tuple
 from datetime import datetime, timedelta
 from core.models import ProxyNode, HealthStatus
 
@@ -29,6 +32,8 @@ FLAP_CHRONIC_FAIL_COUNT = 30
 # 共同原因, 底层一修全体同时恢复, 长退避只会延迟拉活)。
 HOST_FAILURE_WINDOW_MINUTES = 15
 HOST_DEAD_CAP_FOR_SHORT_BACKOFF = 5  # 同主机 15min 内 dead >= 此数 → 退避打 1/4
+FLAP_WINDOW_SECONDS = int(os.environ.get("IP_POOL_FLAP_WINDOW_SECONDS", "21600"))
+FLAP_WINDOW_THRESHOLD = int(os.environ.get("IP_POOL_FLAP_WINDOW_THRESHOLD", "6"))
 
 
 class CircuitBreaker:
@@ -39,6 +44,39 @@ class CircuitBreaker:
     - DEAD (Open): 2+ consecutive failures. Traffic isolated; cooldown timer active.
     - HALF_OPEN: Cooldown expired. Allows a single canary probe to test recovery.
     """
+
+    _flap_lock = threading.Lock()
+    _flap_trips: Dict[str, Deque[float]] = {}
+
+    @classmethod
+    def reset_flap_tracker(cls) -> None:
+        """Clear sliding-window flap history (intended for isolated unit tests)."""
+        with cls._flap_lock:
+            cls._flap_trips.clear()
+
+    @classmethod
+    def record_trip_and_count(cls, node_name: str, now_mono: Optional[float] = None) -> int:
+        """Record a transition into DEAD and return trip count within FLAP_WINDOW_SECONDS."""
+        ts = time.monotonic() if now_mono is None else float(now_mono)
+        cutoff = ts - FLAP_WINDOW_SECONDS
+        with cls._flap_lock:
+            dq = cls._flap_trips.get(node_name)
+            if dq is None:
+                dq = collections.deque()
+                cls._flap_trips[node_name] = dq
+            while dq and dq[0] < cutoff:
+                dq.popleft()
+            dq.append(ts)
+            return len(dq)
+
+    @staticmethod
+    def compute_flap_window_cooldown(trip_count: int) -> float:
+        """Escalate cooldown above MAX_COOLDOWN when a flapping node repeatedly recovers & dies."""
+        depth = max(0, trip_count - FLAP_WINDOW_THRESHOLD)
+        escalated = MAX_COOLDOWN_SECONDS * (FLAP_ESCALATION_BASE ** min(depth, 4))
+        backoff = min(escalated, max(FLAP_ESCALATION_MAX_SECONDS, 21600.0))
+        jitter = random.uniform(0, JITTER_MAX_SECONDS)
+        return round(backoff + jitter, 2)
 
     @staticmethod
     def compute_cooldown(consecutive_failures: int) -> float:
@@ -171,31 +209,39 @@ class CircuitBreaker:
                 )
             elif current_state == HealthStatus.DEGRADED.value:
                 # 2nd failure -> Tripped into DEAD (Open)
-                cooldown_sec = cls.compute_cooldown(new_failures)
-                if conn is not None:
-                    cooldown_sec = cls.host_dampen_cooldown(cooldown_sec, conn, node.host)
-                next_allowed = now + timedelta(seconds=cooldown_sec)
-                return (
-                    HealthStatus.DEAD.value,
-                    f"circuit_tripped_open_after_{new_failures}_failures: {err_summary}",
-                    next_allowed
-                )
-            elif current_state == HealthStatus.HALF_OPEN.value:
-                # Half-open trial failed -> Retrip into DEAD (Open) with longer cooldown.
-                # 2026-11-21 flap 抑制: 本轮连续失败深的 chronic flapper 用升级
-                # 退避 (绕过 host_dampen), 新死节点保持原快速复核路径。
-                # 锚是 consecutive_failures (new_failures 含本次), 不是累计
-                # fail_count —— 恢复过的节点二次死亡不该继承历史退避档。
-                if new_failures >= FLAP_CHRONIC_FAIL_COUNT:
-                    cooldown_sec = cls.compute_flap_retrip_cooldown(new_failures)
+                window_trips = cls.record_trip_and_count(node.name)
+                if window_trips >= FLAP_WINDOW_THRESHOLD:
+                    cooldown_sec = cls.compute_flap_window_cooldown(window_trips)
+                    trip_reason = f"flapping_{window_trips}x_6h: circuit_tripped_open: {err_summary}"
                 else:
                     cooldown_sec = cls.compute_cooldown(new_failures)
                     if conn is not None:
                         cooldown_sec = cls.host_dampen_cooldown(cooldown_sec, conn, node.host)
+                    trip_reason = f"circuit_tripped_open_after_{new_failures}_failures: {err_summary}"
                 next_allowed = now + timedelta(seconds=cooldown_sec)
                 return (
                     HealthStatus.DEAD.value,
-                    f"half_open_probe_failed_reopened: {err_summary}",
+                    trip_reason,
+                    next_allowed
+                )
+            elif current_state == HealthStatus.HALF_OPEN.value:
+                # Half-open trial failed -> Retrip into DEAD (Open) with longer cooldown.
+                window_trips = cls.record_trip_and_count(node.name)
+                if new_failures >= FLAP_CHRONIC_FAIL_COUNT:
+                    cooldown_sec = cls.compute_flap_retrip_cooldown(new_failures)
+                    retrip_reason = f"half_open_probe_failed_reopened: {err_summary}"
+                elif window_trips >= FLAP_WINDOW_THRESHOLD:
+                    cooldown_sec = cls.compute_flap_window_cooldown(window_trips)
+                    retrip_reason = f"flapping_{window_trips}x_6h: half_open_reopened: {err_summary}"
+                else:
+                    cooldown_sec = cls.compute_cooldown(new_failures)
+                    if conn is not None:
+                        cooldown_sec = cls.host_dampen_cooldown(cooldown_sec, conn, node.host)
+                    retrip_reason = f"half_open_probe_failed_reopened: {err_summary}"
+                next_allowed = now + timedelta(seconds=cooldown_sec)
+                return (
+                    HealthStatus.DEAD.value,
+                    retrip_reason,
                     next_allowed
                 )
             else:

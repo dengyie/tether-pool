@@ -19,11 +19,15 @@ def cleanup_sqlite_artifacts(db_path: str) -> None:
     2026-11-17 生产取证: /tmp (987M tmpfs) 被撑爆——历次在生产机跑 pytest 的
     fixture 只 os.remove 主 db, Storage 关闭后残留的 40M 级 -wal 副产物累计
     1048 个 811M。各 fixture 的清理统一走这里。"""
-    for suffix in ("", "-wal", "-shm"):
-        try:
-            os.remove(db_path + suffix)
-        except FileNotFoundError:
-            pass
+    import os as _os
+    stem, ext = _os.path.splitext(db_path)
+    tel_path = f"{stem}.telemetry{ext or '.db'}"
+    for base in (db_path, tel_path):
+        for suffix in ("", "-wal", "-shm", ".quick_check"):
+            try:
+                os.remove(base + suffix)
+            except FileNotFoundError:
+                pass
 
 
 @pytest.fixture(autouse=True)
@@ -36,6 +40,8 @@ def isolate_api_storage(tmp_path, monkeypatch):
     test_db = str(tmp_path / "test_isolated.db")
     monkeypatch.setenv("IP_POOL_DB", test_db)
 
+    from core.circuit import CircuitBreaker
+    CircuitBreaker.reset_flap_tracker()
     isolated_storage = Storage(db_path=test_db)
     isolated_router = Router(isolated_storage)
     isolated_prober = Prober(isolated_storage, router=isolated_router)
@@ -58,7 +64,11 @@ def isolate_api_storage(tmp_path, monkeypatch):
         # 局部 except 掩盖真回归会延迟问题暴露。
         pass
 
-    yield isolated_storage
+    try:
+        yield isolated_storage
+    finally:
+        isolated_storage.close()
+        cleanup_sqlite_artifacts(test_db)
 
 
 @pytest.fixture
@@ -70,3 +80,9 @@ def storage(isolate_api_storage):
 def router(storage):
     return Router(storage)
 
+@pytest.fixture(autouse=True)
+def _reset_circuit_flap_tracker():
+    from core.circuit import CircuitBreaker
+    CircuitBreaker.reset_flap_tracker()
+    yield
+    CircuitBreaker.reset_flap_tracker()

@@ -117,7 +117,7 @@ class NodeStore:
         key = str(getattr(self, "db_path", "?"))
         type(self)._snapshots.pop(key, None)
 
-    def _patch_snapshot_node(self, name: str, **fields) -> None:
+    def _patch_snapshot_node(self, name: str, new_version: Optional[int] = None, **fields) -> None:
         """探活写路径的快照原位更新 (2026-12-03 性能根修)。
 
         update_probe_result 每 5 分钟 sweep 调 ~3400 次, 原来每次都
@@ -138,7 +138,7 @@ class NodeStore:
         snap = cls._snapshots.get(key)
         if snap is None:
             return  # 无缓存可 patch (懒建语义, 下一读自然全量加载)
-        dv = self._current_data_version()
+        dv = new_version if new_version is not None else self._current_data_version()
         if dv < 0:
             cls._snapshots.pop(key, None)
             return
@@ -168,11 +168,7 @@ class NodeStore:
         失效防不住这个交错 (根修需把 11 处失效全部移进 finally, 触碰面太大)。
         读侧校验 data_version: 缓存命中且版本号与建缓存时不符 -> 视为失效。
         其它进程 (gateway) 的写同样被本进程读到 -> 跨进程也能提前感知。"""
-        try:
-            with self._get_conn() as conn:
-                return conn.execute("PRAGMA data_version").fetchone()[0]
-        except Exception:
-            return -1  # 查不到 -> 不校验 (TTL 兜底)
+        return self._get_table_version("nodes")
 
     def list_nodes_snapshot(self) -> List[ProxyNode]:
         """全表快照 (缓存版): 排序与 list_nodes() 的 ORDER BY name 一致。
@@ -260,19 +256,27 @@ class NodeStore:
         的行才迁移; DISABLED / 已被并发改态的节点不写、不发事件。
         """
         self._invalidate_node_cache()  # 写路径失效节点快照缓存
+        updated = False
+        now_str = datetime.now().isoformat()
         with self._get_conn() as conn:
-            cur = conn.execute("""
-                UPDATE nodes SET
-                    status = ?,
-                    circuit_state = ?,
-                    dead_since = CASE WHEN ? != 'dead' THEN NULL ELSE dead_since END
-                WHERE name = ? AND status = ?
-            """, (status, status, status, node_name, from_state))
-            if cur.rowcount:
-                conn.execute("""
+            with self._immediate_txn(conn):
+                cur = conn.execute("""
+                    UPDATE nodes SET
+                        status = ?,
+                        circuit_state = ?,
+                        dead_since = CASE WHEN ? != 'dead' THEN NULL ELSE dead_since END
+                    WHERE name = ? AND status = ?
+                """, (status, status, status, node_name, from_state))
+                if cur.rowcount:
+                    updated = True
+                    row = conn.execute("SELECT region FROM nodes WHERE name = ?", (node_name,)).fetchone()
+                    self._incr_circuit_transition(conn, row["region"] if row else "unknown", from_state, status)
+        if updated:
+            with self._get_telemetry_conn() as tconn:
+                tconn.execute("""
                     INSERT INTO circuit_events (node_name, from_state, to_state, reason, created_at)
                     VALUES (?, ?, ?, ?, ?)
-                """, (node_name, from_state, status, reason, datetime.now().isoformat()))
+                """, (node_name, from_state, status, reason, now_str))
 
     def update_probe_result(self, res: ProbeResult, force: bool = False) -> Tuple[ProbeResult, Optional[CircuitEvent]]:
         """
@@ -286,69 +290,28 @@ class NodeStore:
         now_str = datetime.now().isoformat()
         transition_event: Optional[CircuitEvent] = None
         drift_labels: Optional[Dict[str, str]] = None
+        should_record_probe = False
+        state_changed = False
+        new_ver: Optional[int] = None
 
         with self._get_conn() as conn:
-            # 读改写必须整段原子 (2026-11-15 review storage#3): 默认延迟事务下
-            # SELECT 在 autocommit 跑, 两个并发 probe 各读到同一基线, 后写 clobber
-            # 前写 (熔断计数丢失 / DEAD 状态回退 / mass-guard 用陈旧比率)。
-            # BEGIN IMMEDIATE 在事务头抓写锁, 以下 SELECT/UPDATE 全在同一快照。
             with self._immediate_txn(conn):
-                # 1. Record probe history — 采样写入 (2026-12-03 性能根修)。
-                # 原状: 每节点每轮一条, ~3400 节点 × 每 5 分钟 = ~100 万行/天,
-                # 7 天窗常驻 ~700 万行 (DB 552MB 里 probe_history+索引占 ~220MB)。
-                # 语义消费方核对 (采样不得破坏):
-                #   * circuit.py host 抖动查询只看 success=0 -> 失败必须全记;
-                #   * 状态翻转 (circuit transition) 的成功探活决定 rise=2 恢复
-                #     与 DEAD->HALF_OPEN 复活证据 -> 翻转轮全记;
-                #   * 其余 (healthy/degraded 稳态续命轮) 仅审计用途 -> 按
-                #     IP_POOL_PROBE_HISTORY_SAMPLE 概率采样 (默认 1/10)。
-                # 稳态成功是绝对多数 (healthy ~2400/3400), 采样即把日增行数
-                # 压到 ~1/3; 表尺寸随后由 prune 自然收敛。
+                row = conn.execute("SELECT * FROM nodes WHERE name = ?", (res.node_name,)).fetchone()
+                if not row:
+                    return res, None
+                node = self._row_to_node(row)
+                old_state = node.status
+
                 if res.success:
-                    # 先读当前状态决定采样: 稳态 (已 healthy 且连胜≥2) 才采样,
-                    # 翻转轮 (degraded/dead→healthy 等 rise 恢复证据) 全记
-                    row = conn.execute("SELECT * FROM nodes WHERE name = ?", (res.node_name,)).fetchone()
-                    if not row:
-                        return res, None
-                    node = self._row_to_node(row)
-                    old_state = node.status
                     prev_stable = (old_state == HealthStatus.HEALTHY.value
                                    and node.consecutive_successes >= 2)
-                    if prev_stable and random.random() >= self.PROBE_HISTORY_SAMPLE_RATE:
-                        _sampled_out = True
-                    else:
-                        _sampled_out = False
-                    if not _sampled_out:
-                        conn.execute("""
-                            INSERT INTO probe_history (node_name, success, exit_ip, latency_ms, error, probed_at)
-                            VALUES (?, ?, ?, ?, ?, ?)
-                        """, (res.node_name, 1, res.exit_ip, res.latency_ms, res.error, now_str))
+                    should_record_probe = not (
+                        prev_stable and random.random() >= self.PROBE_HISTORY_SAMPLE_RATE
+                    )
                 else:
-                    # 失败全记 (host 抖动窗口查询 + 熔断审计依赖)
-                    conn.execute("""
-                        INSERT INTO probe_history (node_name, success, exit_ip, latency_ms, error, probed_at)
-                        VALUES (?, ?, ?, ?, ?, ?)
-                    """, (res.node_name, 0, res.exit_ip, res.latency_ms, res.error, now_str))
-                    row = conn.execute("SELECT * FROM nodes WHERE name = ?", (res.node_name,)).fetchone()
-                    if not row:
-                        return res, None
-                    node = self._row_to_node(row)
-                    old_state = node.status
+                    should_record_probe = True
 
-                # 2. Get current node state (两个分支都已在 INSERT 决策时读过)
-
-                # 管理态防护 (2026-11-15 review P1): DISABLED 是管理员显式禁用,
-                # 探活不碰、永不自动恢复。全量轮 3400 节点耗时 ~14min, 轮内
-                # disable/冻结的节点可能仍有在途探活结果飞回来 —— 这里在事务内
-                # 重读状态, 飞回的旧结果不再把 admin_disabled 覆写回活
-                # (upsert_node CASE 守卫与 prober 过滤之外的第三层)。
-                # tags 含 "frozen" 同理: janitor 冻结节点的复核探活不应把它写
-                # 回 degraded/healthy (恢复走 revive/enable 管理通道)。
-                # row_tags 取自事务内重读的行, 而非外层快照 node.tags。
                 row_tags = json.loads(row["tags"]) if row["tags"] else []
-                # Disabled is an explicit administrator decision and can only be
-                # lifted through enable/revive. Force probes may inspect frozen
-                # nodes; a successful forced result unfreezes them below.
                 if old_state == HealthStatus.DISABLED.value:
                     return res, None
                 if "frozen" in row_tags and not force:
@@ -356,10 +319,6 @@ class NodeStore:
                 if "frozen" in row_tags and force and res.success:
                     row_tags = [tag for tag in row_tags if tag != "frozen"]
 
-                # 3. Evaluate circuit transition
-                # Calculate updated counters BEFORE evaluate: rise=2 recovery gate
-                # (circuit.py) needs the post-increment consecutive_successes to
-                # decide observation -> HEALTHY promotion.
                 new_fails = 0 if res.success else (node.consecutive_failures + 1)
                 new_succs = (node.consecutive_successes + 1) if res.success else 0
 
@@ -369,16 +328,9 @@ class NodeStore:
                     latency_ms=res.latency_ms,
                     error=res.error,
                     consecutive_successes=new_succs,
-                    conn=conn,  # 2026-11-19: host_dampen_cooldown 需事务内查询同主机失败窗口
+                    conn=conn,
                 )
 
-                # Mass-ejection guard (Envoy outlier safeguards, 2026-11-15): before
-                # committing a NEW DEAD transition (DEGRADED/HALF_OPEN -> DEAD edge),
-                # check the domain-bucket and global DEAD ratios. Renewals of
-                # already-DEAD nodes (cooldown extension) are never blocked.
-                # 2026-11-17 根因修复: 拦截只改写状态, 不丢弃 next_allowed ——
-                # 之前的置 None 让被拦节点失去退避锚点, 每轮 sweep 立即重探立即
-                # 再失败立即再被拦, 生产 1871 节点 fail_count>=20 永卡 degraded。
                 if (not res.success and new_state == HealthStatus.DEAD.value
                         and old_state != HealthStatus.DEAD.value):
                     allowed, guard_reason = CircuitBreaker.allow_trip(node, conn)
@@ -400,19 +352,11 @@ class NodeStore:
                 )
 
                 if res.success:
-                    # isp tag 防漂移 (ban-aware 2026-11-14): pigeonw 等家宽节点的上游
-                    # 出口会在 ISP 段间漂移, 探活成功时按 exit_ip 段校正 (core/ban),
-                    # 与 exit_ip 写入同一事务, avoid_same_isp 判定拿到的是新鲜 ISP。
                     from core.ban import refresh_isp_tag
                     updated_node = refresh_isp_tag(node, res.exit_ip)
                     new_tags = updated_node.tags if updated_node else node.tags
                     if force and "frozen" in new_tags:
                         new_tags = [tag for tag in new_tags if tag != "frozen"]
-                    # gen 区域漂移纠偏 (R2 2026-11-14): CF trace loc= 是出口真实国家,
-                    # gen 批次当初硬编码 us-west 但 ~50% 出口实际在 DE/CA —— 标签失真
-                    # 击穿 region_strict 与 auto_rehome。与 exit_ip 同事务校正为真实
-                    # 国家码 (us->us-west), 仅限 gen 池 (tags 含 genproxy); sub 池每日
-                    # 刷新自带 region_of, pigeonw/teleapi 出界不动。
                     new_region, new_provider_region = node.region, node.provider_region
                     probe_region = region_from_country(res.country_code)
                     if probe_region and probe_region != node.region and "genproxy" in node.tags:
@@ -420,8 +364,6 @@ class NodeStore:
                         new_provider_region = probe_region
                         if "geo-fixed" not in new_tags:
                             new_tags = list(new_tags) + ["geo-fixed"]
-                        # incr_metric 在 with 块外调 (线程本地连接复用下嵌套 with 的
-                        # commit 会截断本事务的原子性)
                         drift_labels = {"from": node.region, "to": probe_region}
                     conn.execute("""
                         UPDATE nodes SET
@@ -446,15 +388,11 @@ class NodeStore:
                         res.exit_ip, res.latency_ms, new_state, new_state,
                         new_fails, new_succs, next_allowed_str, now_str,
                         q_tier, q_score,
-                        # 无需校正时原样回写 (JSON 序列化与列存储同形)
                         json.dumps(new_tags, ensure_ascii=False),
                         new_region, new_provider_region,
                         res.node_name
                     ))
                 else:
-                    # dead_since 生命周期锚 (2026-11-15): 新落 DEAD 时记录锚点, 已
-                    # DEAD 续期保持原锚 (连续不可达时长不因续期重置)。离开 DEAD
-                    # (成功分支) 时清空。
                     dead_since_val = node.dead_since if old_state == HealthStatus.DEAD.value else (
                         getattr(node, "dead_since", None) or now_str if new_state == HealthStatus.DEAD.value else None)
                     if new_state != HealthStatus.DEAD.value:
@@ -480,15 +418,31 @@ class NodeStore:
                         (res.error or "")[:120] or None, res.node_name
                     ))
 
-                # 4. Record circuit event if state changed
                 if old_state != new_state:
-                    cur = conn.execute("""
+                    state_changed = True
+                    eff_region = new_region if res.success else node.region
+                    self._incr_circuit_transition(conn, eff_region or "unknown", old_state, new_state)
+
+                ver_row = conn.execute(
+                    "SELECT version FROM table_versions WHERE table_name = 'nodes'"
+                ).fetchone()
+                new_ver = int(ver_row[0]) if ver_row else 0
+
+        # Write cold telemetry AFTER hot transaction commits so telemetry I/O never blocks hot locks
+        if should_record_probe or state_changed:
+            with self._get_telemetry_conn() as tconn:
+                if should_record_probe:
+                    tconn.execute("""
+                        INSERT INTO probe_history (node_name, success, exit_ip, latency_ms, error, probed_at)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                    """, (res.node_name, 1 if res.success else 0, res.exit_ip, res.latency_ms, res.error, now_str))
+                if state_changed:
+                    cur = tconn.execute("""
                         INSERT INTO circuit_events (node_name, from_state, to_state, reason, created_at)
                         VALUES (?, ?, ?, ?, ?)
                     """, (res.node_name, old_state, new_state, reason, now_str))
-                    event_id = cur.lastrowid
                     transition_event = CircuitEvent(
-                        id=event_id,
+                        id=cur.lastrowid,
                         node_name=res.node_name,
                         from_state=old_state,
                         to_state=new_state,
@@ -499,11 +453,6 @@ class NodeStore:
         if drift_labels:
             self.incr_metric("ip_pool_region_drift_fixed_total", drift_labels)
 
-        # 快照 patch 补齐失败分支未赋值的变量 (两分支 UPDATE 语义对齐):
-        #   * tags: 失败分支 UPDATE 不写 tags 列 -> patch 不动 tags (传 None 跳过)
-        #   * dead_since: 失败分支已算 dead_since_val; 成功 = 清锚 NULL
-        #   * region/provider_region: 失败分支不写 -> 不动
-        # 早退分支 (DISABLED/frozen/无行) 到不了这里。
         ds_patch = None if res.success else dead_since_val
 
         patch_fields = dict(
@@ -519,15 +468,9 @@ class NodeStore:
             last_probe_error=(res.error or "")[:120] or None,
         )
         if res.success:
-            # latency_ms 只在成功分支 patch —— 与 UPDATE 列集严格对齐 (失败分支
-            # UPDATE 不写 latency 列, patch 传它属于键集超集噪声, 未来语义分歧点)。
             patch_fields["latency_ms"] = res.latency_ms
             patch_fields.update(
                 exit_ip=res.exit_ip,
-                # patch 走 _patch_snapshot_node 的 model_validate 前置校验 (行
-                # 78 防线): 错型不再静默产坏模型, 而是保守全量失效回 DB 真值。
-                # 仍须传模型表示 (list) 而非 UPDATE 参数的 DB 表示 (json 字符
-                # 串) —— 否则每次探活都会击穿快照。曾传 json.dumps 串: 快照
                 tags=list(new_tags) if isinstance(new_tags, list) else new_tags,
                 region=new_region,
                 provider_region=new_provider_region,
@@ -539,8 +482,7 @@ class NodeStore:
                 last_probe_error=(res.error or "")[:120] or None,
             )
 
-        # 事务已提交: 快照原位 patch (字段集 = 本函数 UPDATE 会写的全部列)
-        self._patch_snapshot_node(res.node_name, **patch_fields)
+        self._patch_snapshot_node(res.node_name, new_version=new_ver, **patch_fields)
 
         return res, transition_event
 
@@ -685,9 +627,9 @@ class NodeStore:
         '''历史成功率判据 (2026-12-05 补 janitor 锚点失效): dead_since 会被单次
         成功清零, 抖动节点永远到不了 24h 冻结 / 7d 驱逐 (实测 frozen=0、墓碑表
         未建)。探活事实必须与"连续 dead 时长"解耦, 故按 probe_history 近
-        window_days 的逐节点成功率兜底。'''
+        window_days 的逐节点成功率兜底 (冷遥测库查询)。'''
         cutoff = (datetime.now() - timedelta(days=window_days)).isoformat()
-        with self._get_conn() as conn:
+        with self._get_telemetry_conn() as conn:
             rows = conn.execute(
                 "SELECT node_name, COUNT(*) AS n, "
                 "SUM(CASE WHEN success = 1 THEN 1 ELSE 0 END) AS ok "
@@ -699,16 +641,30 @@ class NodeStore:
 
     def get_stats(self) -> PoolStats:
         with self._get_conn() as conn:
-            total = conn.execute("SELECT COUNT(*) FROM nodes").fetchone()[0]
-            healthy = conn.execute("SELECT COUNT(*) FROM nodes WHERE status = 'healthy'").fetchone()[0]
-            degraded = conn.execute("SELECT COUNT(*) FROM nodes WHERE status = 'degraded'").fetchone()[0]
-            dead = conn.execute("SELECT COUNT(*) FROM nodes WHERE status = 'dead'").fetchone()[0]
-            unprobed = conn.execute("SELECT COUNT(*) FROM nodes WHERE status = 'unprobed'").fetchone()[0]
-
-            warp_v6 = conn.execute("SELECT COUNT(*) FROM nodes WHERE egress_type = 'warp_ipv6'").fetchone()[0]
-            nat_v4 = conn.execute("SELECT COUNT(*) FROM nodes WHERE egress_type = 'native_ipv4'").fetchone()[0]
-            nat_v6 = conn.execute("SELECT COUNT(*) FROM nodes WHERE egress_type = 'native_ipv6'").fetchone()[0]
-            clash_proxy = conn.execute("SELECT COUNT(*) FROM nodes WHERE egress_type = 'clash_proxy'").fetchone()[0]
+            agg = conn.execute("""
+                SELECT
+                    COUNT(*) AS total,
+                    COALESCE(SUM(CASE WHEN status = 'healthy' THEN 1 ELSE 0 END), 0) AS healthy,
+                    COALESCE(SUM(CASE WHEN status = 'degraded' THEN 1 ELSE 0 END), 0) AS degraded,
+                    COALESCE(SUM(CASE WHEN status = 'dead' THEN 1 ELSE 0 END), 0) AS dead,
+                    COALESCE(SUM(CASE WHEN status = 'unprobed' THEN 1 ELSE 0 END), 0) AS unprobed,
+                    COALESCE(SUM(CASE WHEN egress_type = 'warp_ipv6' THEN 1 ELSE 0 END), 0) AS warp_v6,
+                    COALESCE(SUM(CASE WHEN egress_type = 'native_ipv4' THEN 1 ELSE 0 END), 0) AS nat_v4,
+                    COALESCE(SUM(CASE WHEN egress_type = 'native_ipv6' THEN 1 ELSE 0 END), 0) AS nat_v6,
+                    COALESCE(SUM(CASE WHEN egress_type = 'clash_proxy' THEN 1 ELSE 0 END), 0) AS clash_proxy,
+                    AVG(CASE WHEN status != 'dead' THEN quality_score ELSE NULL END) AS avg_score
+                FROM nodes
+            """).fetchone()
+            total = agg["total"] or 0
+            healthy = agg["healthy"] or 0
+            degraded = agg["degraded"] or 0
+            dead = agg["dead"] or 0
+            unprobed = agg["unprobed"] or 0
+            warp_v6 = agg["warp_v6"] or 0
+            nat_v4 = agg["nat_v4"] or 0
+            nat_v6 = agg["nat_v6"] or 0
+            clash_proxy = agg["clash_proxy"] or 0
+            avg_score = float(agg["avg_score"]) if agg["avg_score"] is not None else 50.0
 
             regions = {}
             for row in conn.execute("SELECT region, COUNT(*) as c FROM nodes GROUP BY region").fetchall():
@@ -717,9 +673,6 @@ class NodeStore:
             tier_dist = {}
             for row in conn.execute("SELECT tier, COUNT(*) as c FROM nodes GROUP BY tier").fetchall():
                 tier_dist[row["tier"] or "standard"] = row["c"]
-
-            avg_score_row = conn.execute("SELECT AVG(quality_score) FROM nodes WHERE status != 'dead'").fetchone()
-            avg_score = float(avg_score_row[0]) if avg_score_row and avg_score_row[0] is not None else 50.0
 
             return PoolStats(
                 total_nodes=total,
@@ -959,18 +912,19 @@ class NodeStore:
                     [HealthStatus.DEAD.value, HealthStatus.DEAD.value, next_allowed, now_str,
                      now_str, *names]
                 )
-                cur = conn.execute("""
-                    INSERT INTO circuit_events (node_name, from_state, to_state, reason, created_at)
-                    VALUES (?, 'domain_healthy', 'dead', ?, ?)
-                """, (fault_domain, f"{reason}_{len(affected)}_listeners", now_str))
-                event = CircuitEvent(
-                    id=cur.lastrowid,
-                    node_name=fault_domain,
-                    from_state="domain_healthy",
-                    to_state=HealthStatus.DEAD.value,
-                    reason=f"{reason}_{len(affected)}_listeners",
-                    created_at=now_str
-                )
+        with self._get_telemetry_conn() as tconn:
+            cur = tconn.execute("""
+                INSERT INTO circuit_events (node_name, from_state, to_state, reason, created_at)
+                VALUES (?, 'domain_healthy', 'dead', ?, ?)
+            """, (fault_domain, f"{reason}_{len(affected)}_listeners", now_str))
+            event = CircuitEvent(
+                id=cur.lastrowid,
+                node_name=fault_domain,
+                from_state="domain_healthy",
+                to_state=HealthStatus.DEAD.value,
+                reason=f"{reason}_{len(affected)}_listeners",
+                created_at=now_str
+            )
         return affected, event
 
     def update_node(self, name: str, updates: Dict[str, Any]) -> Optional[ProxyNode]:
@@ -1035,12 +989,19 @@ class NodeStore:
                 if cur.rowcount == 0:
                     return None
 
-                # Record circuit audit transition event if status changed
-                if "status" in valid_updates and current_node.status != valid_updates["status"]:
-                    conn.execute("""
-                        INSERT INTO circuit_events (node_name, from_state, to_state, reason, created_at)
-                        VALUES (?, ?, ?, ?, ?)
-                    """, (name, current_node.status, valid_updates["status"], "api_manual_patch", now_str))
+                status_changed = bool("status" in valid_updates and current_node.status != valid_updates["status"])
+                if status_changed:
+                    self._incr_circuit_transition(
+                        conn, valid_updates.get("region") or current_node.region or "unknown",
+                        current_node.status, valid_updates["status"]
+                    )
+    
+        if status_changed:
+            with self._get_telemetry_conn() as tconn:
+                tconn.execute("""
+                    INSERT INTO circuit_events (node_name, from_state, to_state, reason, created_at)
+                    VALUES (?, ?, ?, ?, ?)
+                """, (name, current_node.status, valid_updates["status"], "api_manual_patch", now_str))
 
         return self.get_node(name)
 
@@ -1063,10 +1024,6 @@ class NodeStore:
                     return total
 
     def prune_probe_history(self, keep_days: int = 7) -> int:
-        """Deletes probe_history rows older than keep_days to bound table growth.
-
-        分块删除: probe_history 是最大的 event 表 (每节点每轮一条), 一次性
-        DELETE 可能达百万行级, 单事务会造成 WAL 尖峰 + 探活写入阻塞。
-        """
+        """Deletes probe_history rows older than keep_days from cold telemetry DB."""
         cutoff = (datetime.now() - timedelta(days=keep_days)).isoformat()
-        return self._chunked_prune("probe_history", "probed_at", cutoff)
+        return self._chunked_prune_telemetry("probe_history", "probed_at", cutoff)
