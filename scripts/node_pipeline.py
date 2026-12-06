@@ -62,6 +62,14 @@ BLOCK_BEGIN = "// >>> NODE-PIPELINE:{group}:v1"
 BLOCK_END = "// <<< NODE-PIPELINE:{group}:v1"
 MAIN_BEGIN = "// >>> NODE-PIPELINE:main-call:v1"
 MAIN_END = "// <<< NODE-PIPELINE:main-call:v1"
+# 2026-12-06 事故根修: easytier socks5(11080) / mesh-chain(11081) / port_forward
+# (11082-11089) 与控制面端口必须从桥核自动/手工分配段永久隔离, 防止 freebatch 等
+# 桥段跨过 11080-11082 造成抢占或 os error 98 导致 easytier 启动崩溃。
+RESERVED_INFRA_PORTS: frozenset[int] = (
+    frozenset(range(11080, 11090))
+    | frozenset({9100, 9101, 10801, 10880, 10882, 12222, 15888, 18610})
+)
+EASYTIER_CONFIG_PATH = Path("/personal/easytier/config.toml")
 PROBE_URL = "https://api.ipify.org"
 # ---- 三级判活阶梯 (§92 文档承诺落实, 2026-12-06) ----
 # 任一级探得合法出口 IP 即判「活」; 上一级失败 (网络不通 / 返回格式非法) 才降级:
@@ -924,16 +932,152 @@ def cmd_verify(args):
 
 # ---------------------------------------------------------------- import
 
-def next_free_ports(manifest: dict, count: int) -> list[int]:
-    used = []
-    for g in manifest["groups"].values():
-        bp = g.get("bridge_ports", {})
+def _yaml_load_fast(path: Path) -> dict:
+    """优先使用 libyaml CSafeLoader 解析大 YAML (huawei-bridge 3800+ listeners ~30ms)."""
+    loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+    with open(path, encoding="utf-8") as f:
+        return yaml.load(f, Loader=loader) or {}
+
+
+def _collect_easytier_ports(easytier_toml: Path | None = None) -> set[int]:
+    """解析 easytier config.toml 中的本机监听端口 (socks5_proxy / rpc_portal / port_forward.bind_addr)."""
+    path = easytier_toml
+    if path is None or not path.exists():
+        return set()
+    ports: set[int] = set()
+    port_re = re.compile(r'^(?:socks5_proxy|rpc_portal|bind_addr)\s*=.*?:(\d+)"')
+    for raw in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        m = port_re.match(line)
+        if m:
+            ports.add(int(m.group(1)))
+    return ports
+
+
+def _collect_bridge_yaml_ports(config_dir: Path, exclude_group: str = "") -> set[int]:
+    """扫描所有 *-bridge.yaml 的 listener 端口 (涵盖未登记在 node_groups.yaml 的 huawei 等池)."""
+    if not config_dir or not config_dir.exists():
+        return set()
+    ports: set[int] = set()
+    skip_name = f"{exclude_group}-bridge.yaml" if exclude_group else ""
+    for path in sorted(config_dir.glob("*-bridge.yaml")):
+        if skip_name and path.name == skip_name:
+            continue
+        try:
+            data = _yaml_load_fast(path)
+        except Exception:  # noqa: BLE001
+            continue
+        for item in data.get("listeners") or []:
+            if isinstance(item, dict) and item.get("port"):
+                try:
+                    ports.add(int(item["port"]))
+                except (TypeError, ValueError):
+                    pass
+    return ports
+
+
+def _is_localhost_port_busy(port: int) -> bool:
+    """无 SO_REUSEADDR 实测 127.0.0.1 TCP/UDP 端口是否已被占用."""
+    for sock_type in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
+        s = socket.socket(socket.AF_INET, sock_type)
+        try:
+            s.bind(("127.0.0.1", port))
+        except OSError:
+            return True
+        finally:
+            s.close()
+    return False
+
+
+def collect_blocked_ports(
+    manifest: dict,
+    *,
+    config_dir: Path | None = None,
+    exclude_group: str = "",
+    reserved_ports=None,
+    easytier_toml: Path | None = EASYTIER_CONFIG_PATH,
+) -> set[int]:
+    """汇总全部不可分配端口 = manifest 声明/实际段 + 基础设施保留段 + easytier + 现存 *-bridge.yaml."""
+    blocked: set[int] = set(RESERVED_INFRA_PORTS if reserved_ports is None else reserved_ports)
+    for gname, g in (manifest.get("groups") or {}).items():
+        if exclude_group and gname == exclude_group:
+            continue
+        bp = g.get("bridge_ports") or {}
         for key in ("declared", "realized"):
-            if bp.get(key):
-                lo, hi = bp[key].split("-")
-                used.extend(range(int(lo), int(hi) + 1))
-    start = (max(used) + 1) if used else 11053
-    return list(range(start, start + count))
+            val = str(bp.get(key) or "").strip()
+            if val and "-" in val:
+                lo, hi = val.split("-", 1)
+                blocked.update(range(int(lo), int(hi) + 1))
+        for port in (bp.get("realized_map") or {}).values():
+            try:
+                blocked.add(int(port))
+            except (TypeError, ValueError):
+                pass
+    if easytier_toml is not None:
+        blocked.update(_collect_easytier_ports(easytier_toml))
+    if config_dir is not None:
+        blocked.update(_collect_bridge_yaml_ports(config_dir, exclude_group=exclude_group))
+    return blocked
+
+
+def validate_port_range(
+    ports: list[int],
+    manifest: dict,
+    *,
+    config_dir: Path | None = None,
+    exclude_group: str = "",
+    reserved_ports=None,
+    easytier_toml: Path | None = EASYTIER_CONFIG_PATH,
+    check_live: bool = False,
+) -> list[int]:
+    """检查给定端口列表与保留/已用/实绑端口的冲突, 返回排序后的冲突端口."""
+    blocked = collect_blocked_ports(
+        manifest,
+        config_dir=config_dir,
+        exclude_group=exclude_group,
+        reserved_ports=reserved_ports,
+        easytier_toml=easytier_toml,
+    )
+    conflicts = [p for p in ports if p in blocked or (check_live and _is_localhost_port_busy(p))]
+    return sorted(set(conflicts))
+
+
+def next_free_ports(
+    manifest: dict,
+    count: int,
+    *,
+    base_port: int = 11053,
+    config_dir: Path | None = None,
+    exclude_group: str = "",
+    reserved_ports=None,
+    easytier_toml: Path | None = EASYTIER_CONFIG_PATH,
+    check_live: bool = False,
+) -> list[int]:
+    """从 base_port 起寻找最低连续空闲窗口, 自动绕过保留段/已用桥段/easytier/实占端口."""
+    if count <= 0:
+        return []
+    blocked = collect_blocked_ports(
+        manifest,
+        config_dir=config_dir,
+        exclude_group=exclude_group,
+        reserved_ports=reserved_ports,
+        easytier_toml=easytier_toml,
+    )
+    cand = base_port
+    limit = 65535 - count + 1
+    while cand <= limit:
+        conflict_offset = -1
+        for offset in range(count):
+            port = cand + offset
+            if port in blocked or (check_live and _is_localhost_port_busy(port)):
+                conflict_offset = offset
+                break
+        if conflict_offset == -1:
+            return list(range(cand, cand + count))
+        cand += conflict_offset + 1
+    raise SystemExit(f"[-] 无法为 {count} 个节点分配连续可用端口 (base={base_port})")
 
 
 def next_free_seq(nodes_yaml: dict, manifest: dict) -> int:
@@ -976,7 +1120,13 @@ def cmd_import(args):
     proxies = [p for p, _ in pairs]
 
     count = len(proxies)
-    declared = next_free_ports(manifest, count)
+    declared = next_free_ports(
+        manifest,
+        count,
+        config_dir=PROJECT / "config",
+        exclude_group=args.group if args.replace else "",
+        check_live=True,
+    )
     ny_now = yaml.safe_load(open(NODES_YAML, encoding="utf-8")) or {}
     seq_start = next_free_seq(ny_now, manifest)
     prefix = args.prefix or f"{args.group}-"

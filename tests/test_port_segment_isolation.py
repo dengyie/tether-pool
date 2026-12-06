@@ -64,3 +64,57 @@ def test_ha_watchdog_regex_covers_all_production_segments():
     # 不应圈到段外
     for p in (10999, 11000, 30700, 40000):
         assert not pattern.search(f":{p} "), f"watchdog 正则误圈段外端口 {p}"
+
+
+def test_next_free_ports_never_crosses_easytier_or_mesh_chain(tmp_path):
+    """2026-12-06 P0 回归: freebatch 31 口从 11067 连号横跨 11080(easytier)/11081(mesh-chain)/11082。
+
+    验证 next_free_ports 自动跳过 RESERVED_INFRA_PORTS (11080-11089) 与 easytier 配置端口。
+    """
+    import node_pipeline as np_mod  # noqa: E402
+    et_toml = tmp_path / "easytier.toml"
+    et_toml.write_text(
+        'socks5_proxy = "socks5://127.0.0.1:11080"\n'
+        '[[port_forward]]\nbind_addr = "127.0.0.1:11095"\n',
+        encoding="utf-8",
+    )
+    manifest = {"groups": {"proxya": {"bridge_ports": {"declared": "11053-11066", "realized": "11053-11066"}}}}
+    ports = np_mod.next_free_ports(manifest, 31, config_dir=tmp_path, easytier_toml=et_toml)
+    assert len(ports) == 31
+    assert not (set(ports) & set(range(11080, 11090)))
+    assert 11095 not in ports
+    assert ports[0] == 11096
+
+
+def test_next_free_ports_skips_unmanifested_disk_bridge_yaml(tmp_path):
+    """验证扫描 config/*-bridge.yaml 覆盖未记入 node_groups.yaml 的 huawei 等桥核端口。"""
+    import yaml  # noqa: E402
+    import node_pipeline as np_mod  # noqa: E402
+    (tmp_path / "huawei-bridge.yaml").write_text(
+        yaml.dump({"listeners": [{"name": f"tele-{i}", "port": 11098 + i} for i in range(15)]}),
+        encoding="utf-8",
+    )
+    manifest = {"groups": {"proxya": {"bridge_ports": {"declared": "11053-11079", "realized": "11053-11079"}}}}
+    ports = np_mod.next_free_ports(manifest, 5, config_dir=tmp_path, easytier_toml=None)
+    assert ports == [11090, 11091, 11092, 11093, 11094]
+    ports_big = np_mod.next_free_ports(manifest, 10, config_dir=tmp_path, easytier_toml=None)
+    assert ports_big[0] == 11113
+
+
+def test_import_standalone_rejects_conflicting_port_base(tmp_path, monkeypatch):
+    """显式传 --port-base 撞上 11080-11089 时必须在写配置前拒绝退出。"""
+    import argparse  # noqa: E402
+    import import_standalone as isa  # noqa: E402
+    monkeypatch.setattr(isa, "REPO", tmp_path)
+    (tmp_path / "config").mkdir(exist_ok=True)
+    monkeypatch.setattr(isa.np, "load_manifest", lambda: {"groups": {}, "updated": "x"})
+    monkeypatch.setattr(isa, "load_source", lambda s: {"proxies": [
+        {"name": f"n{i}", "type": "http", "server": "1.1.1.1", "port": 80} for i in range(5)
+    ]})
+    rc = isa.cmd_import(argparse.Namespace(
+        source="x", group="bad", region="us-west", tier="standard", prefix=None,
+        filter_type="http", filter_server="", tags="residential", port_base=11078,
+        fault_domain="t", replace=False, dry_run=False,
+    ))
+    assert rc == 2
+    assert not (tmp_path / "config/bad-bridge.yaml").exists()

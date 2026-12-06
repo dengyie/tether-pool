@@ -112,7 +112,9 @@ def test_tether_names_missing_seq_start_raises():
 def test_next_free_ports_empty_and_overlap():
     assert np.next_free_ports({"groups": {}}, 3) == [11053, 11054, 11055]
     manifest = {"groups": {"g": {"bridge_ports": {"declared": "11073-11082", "realized": "11053-11072"}}}}
-    assert np.next_free_ports(manifest, 2) == [11083, 11084]
+    assert np.next_free_ports(manifest, 2, reserved_ports=(), easytier_toml=None) == [11083, 11084]
+    # 默认启用 RESERVED_INFRA_PORTS: 11080-11089 保留段必被跳过
+    assert np.next_free_ports(manifest, 2) == [11090, 11091]
 
 
 def test_realized_ports_map_overrides_range():

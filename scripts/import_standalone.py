@@ -161,8 +161,32 @@ def cmd_import(args):
         region = regions.pop() if len(regions) == 1 else "global"
         if region == "global" or len(regions) >= 1:
             log(f"      region 自动推导: {sorted(regions) if regions else '{}'} → {region!r}")
-    ports = args.port_base and list(range(args.port_base, args.port_base + len(parsed))) \
-        or np.next_free_ports(manifest, len(parsed))
+    exclude_group = args.group if args.replace else ""
+    if args.port_base:
+        ports = list(range(args.port_base, args.port_base + len(parsed)))
+        conflicts = np.validate_port_range(
+            ports,
+            manifest,
+            config_dir=REPO / "config",
+            exclude_group=exclude_group,
+            check_live=True,
+        )
+        if conflicts:
+            log(f"[-] 指定 --port-base={args.port_base} 与保留/已用端口冲突: {conflicts}")
+            return 2
+    else:
+        import inspect
+        sig = inspect.signature(np.next_free_ports)
+        if "config_dir" in sig.parameters:
+            ports = np.next_free_ports(
+                manifest,
+                len(parsed),
+                config_dir=REPO / "config",
+                exclude_group=exclude_group,
+                check_live=True,
+            )
+        else:
+            ports = np.next_free_ports(manifest, len(parsed))
     ny_now = yaml.safe_load(open(np.NODES_YAML, encoding="utf-8")) or {}
     seq_start = np.next_free_seq(ny_now, manifest)
     width = max(2, len(str(len(parsed))))
