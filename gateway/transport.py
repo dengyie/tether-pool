@@ -47,14 +47,14 @@ async def _socks5_send_connect_request(
     if rep != 0x00:
         raise ConnectionError(f"Upstream SOCKS5 connect failed with code: {rep}")
 
-    # Consume bound address
+    # Consume bound address (bounded by timeout so half-sent replies cannot stall callers)
     if atyp == 0x01:  # IPv4
-        await reader.readexactly(4 + 2)
+        await asyncio.wait_for(reader.readexactly(4 + 2), timeout=timeout)
     elif atyp == 0x03:  # Domain
-        dlen = (await reader.readexactly(1))[0]
-        await reader.readexactly(dlen + 2)
+        dlen = (await asyncio.wait_for(reader.readexactly(1), timeout=timeout))[0]
+        await asyncio.wait_for(reader.readexactly(dlen + 2), timeout=timeout)
     elif atyp == 0x04:  # IPv6
-        await reader.readexactly(16 + 2)
+        await asyncio.wait_for(reader.readexactly(16 + 2), timeout=timeout)
 
 
 async def socks5_handshake_on_stream(

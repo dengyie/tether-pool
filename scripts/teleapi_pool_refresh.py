@@ -19,9 +19,9 @@ import fcntl, glob, os, re, subprocess, sys, time
 from pathlib import Path
 
 try:
-    from refresh_common import yaml_safe_load
+    from refresh_common import yaml_safe_dump, yaml_safe_load
 except ImportError:  # pragma: no cover
-    from scripts.refresh_common import yaml_safe_load
+    from scripts.refresh_common import yaml_safe_dump, yaml_safe_load
 
 sys.path.insert(0, "/opt/ip-pool")
 
@@ -335,8 +335,8 @@ def main():
 
         # ---- 落盘前校验 ----
         cfg_before, nodes_before = write_config_pair(
-            yaml.safe_dump(main_cfg, allow_unicode=True, sort_keys=False),
-            yaml.safe_dump(nodes_d, allow_unicode=True, sort_keys=False),
+            yaml_safe_dump(main_cfg, allow_unicode=True, sort_keys=False),
+            yaml_safe_dump(nodes_d, allow_unicode=True, sort_keys=False),
         )
         try:
             t = subprocess.run(["/opt/ip-pool/bin/mihomo", "-t", "-d", str(CFG_DIR),

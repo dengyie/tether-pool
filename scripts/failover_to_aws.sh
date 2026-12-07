@@ -1,7 +1,7 @@
 #!/bin/bash
 # TetherPool 控制面 Failover: tebi(主) -> aws-oregon(暖备, 10.144.144.14), 消费方零改动.
 #
-# 2026-12-05: 暖备由 huawei-vps 迁移至 AWS Oregon Lightsail (hv 已退役, failover_to_hv.sh 停用).
+# 2026-12-05: 暖备由 huawei-vps 迁移至 AWS Oregon Lightsail (hv 已退役).
 # Phase 2 收敛: tebi / aws-oregon 统一为 4 核心单元:
 #   ip-pool-core + ip-pool-mesh-chain + ip-pool-dynamic-sub-bridge + ip-pool-static-standalone-bridge
 # 设计依据 (2026-11-27 实证, 迁移后不变):
@@ -75,7 +75,7 @@ apply(){
   OK=0
   for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
     if ssh_aws 'curl -sf -m 8 http://127.0.0.1:9100/health | grep -q "ip-pool"' && \
-       ssh_aws "systemctl is-active $UNITS" | grep -qvE "inactive|failed"; then
+       ssh_aws "systemctl is-active --quiet $UNITS"; then
       OK=1; break
     fi
     sleep 5

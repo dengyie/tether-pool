@@ -20,7 +20,7 @@ done
 #   30[0-6][0-9]{2} = 30000-30699
 if [ -z "${FAIL[ip-pool-dynamic-sub-bridge]:-}" ]; then
   L=$(ss -tln | grep -cE ":(11[12][0-9]{2}|120[5-9][0-9]|2[1-4][0-9]{3}|2[5-9][0-9]{3}|30[0-6][0-9]{2}) ")
-  if [ "${L:-0}" -lt 3000 ]; then FAIL[bridge_listeners]="$L"; fi
+  if [ "${L:-0}" -lt "${MIN_BRIDGE_LISTENERS:-1000}" ]; then FAIL[bridge_listeners]="$L"; fi
 fi
 # ③ api 健康
 curl -sf -m 8 http://127.0.0.1:9100/health > /dev/null || FAIL[api_health]=1

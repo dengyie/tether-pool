@@ -4,6 +4,7 @@ api 中间件 `_tok_eq` 与 gateway `_password_ok` 此前各自维护一份时�
 (注释互指「同源」却无单一出处)。收敛为 `secret_eq` 单一实现。
 """
 import hmac
+import os
 from typing import Optional
 
 
@@ -17,3 +18,8 @@ def secret_eq(a: Optional[str], b: Optional[str]) -> bool:
         return False
     return hmac.compare_digest(
         a.encode("utf-8", "replace"), b.encode("utf-8", "replace"))
+
+
+def gateway_password() -> str:
+    """网关密码统一从 GATEWAY_PASSWORD 读取 (核心/适配器共用, 避免反向依赖)。"""
+    return os.environ.get("GATEWAY_PASSWORD") or ""

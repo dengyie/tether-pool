@@ -93,12 +93,9 @@ MESH_CHAIN_PORT = int(_MESH_CHAIN_PORT or "11081")
 # 给 4s 下限, 非 mesh 腿预算不变。
 MESH_CHAIN_TIMEOUT = float(os.environ.get("IP_POOL_MESH_CHAIN_TIMEOUT", "4.0"))
 
-# 2026-11-27 反馈抑制 (临时缓解): 网关 CONNECT/中途断流失败对 mesh 节点
-# 不写库、不触发熔断/隔离。mesh 节点健康以 prober 为准; 网关侧失败多为
-# 链路级 (无路由/中继不可达), 误记为节点死亡会系统性打死刚恢复的节点。
-# 恢复方法: supervisor conf 里 GATEWAY_SUPPRESS_MESH_FEEDBACK=0 后重启
-# ip-pool-gateway。链修好、网关失败重新变成真实信号后应关掉本抑制。
-SUPPRESS_MESH_FEEDBACK = os.environ.get("GATEWAY_SUPPRESS_MESH_FEEDBACK", "1").strip() not in ("0", "false", "no")
+# 2026-12-07 收口: mesh-chain 已稳态运行, 默认启用网关反馈 (0);
+# GATEWAY_SUPPRESS_MESH_FEEDBACK=1 仅作应急降级开关。
+SUPPRESS_MESH_FEEDBACK = os.environ.get("GATEWAY_SUPPRESS_MESH_FEEDBACK", "0").strip() not in ("0", "false", "no")
 
 
 def _is_mesh_host(host: Optional[str]) -> bool:

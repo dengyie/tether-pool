@@ -13,12 +13,7 @@ from urllib.parse import urlparse, urlencode, quote
 from typing import List, Dict, Optional, Any
 
 
-def gateway_password() -> str:
-    """网关密码统一从 GATEWAY_PASSWORD 读取 (F1, 二轮 review): 硬编码默认值在
-    线上启密码门后必然 407 —— 且公开仓库里的默认值等于泄露生产凭据。未配置
-    env 时回退空串: 本地无密码门时网关忽略密码值, 不影响开发; 线上必须配置。
-    """
-    return os.environ.get("GATEWAY_PASSWORD") or ""
+from core.auth_utils import gateway_password  # noqa: F401
 
 
 class TetherPoolClient:

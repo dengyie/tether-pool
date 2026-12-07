@@ -52,6 +52,7 @@ def test_cmd_relay_missing_def_errors_without_guessing(tmp_path, monkeypatch, ca
 
 
 def test_cmd_relay_off_removes_dialer(tmp_path, monkeypatch):
+    import subprocess as sp
     (tmp_path / "config").mkdir()
     bridge = tmp_path / "config" / "g-bridge.yaml"
     bridge.write_text(yaml.dump({"proxies": [
@@ -59,6 +60,7 @@ def test_cmd_relay_off_removes_dialer(tmp_path, monkeypatch):
         {"name": "node-2", "type": "http", "server": "s", "port": 2, "dialer-proxy": "r"},
     ]}))
     monkeypatch.setattr(isa, "REPO", tmp_path)
+    monkeypatch.setattr(sp, "run", lambda *a, **k: sp.CompletedProcess([], 0, "", ""))
 
     rc = isa.cmd_relay(argparse.Namespace(group="g", mode="off", relay_node="r"))
     assert rc == 0
@@ -104,6 +106,8 @@ def test_cmd_relay_on_cleans_stale_dialer_on_relay_defs(tmp_path, monkeypatch):
     """2026-11-19 review P1 根修回归: 提拔新中继时, 中继定义 (新旧) 上的历史
     dialer 必须清掉 —— 残留会形成链式双跳, 且 watchdog current_relay() 读到
     多值判 AMBIGUOUS 静默失效 (今晚 Oregon→Tokyo 割接实测 140 节点含定义)。"""
+    import subprocess as sp
+    monkeypatch.setattr(sp, "run", lambda *a, **k: sp.CompletedProcess([], 0, "", ""))
     (tmp_path / "config").mkdir()
     bridge = tmp_path / "config" / "g-bridge.yaml"
     bridge.write_text(yaml.dump({"proxies": [
@@ -133,6 +137,8 @@ def test_cmd_relay_on_cleans_stale_dialer_on_relay_defs(tmp_path, monkeypatch):
 
 
 def test_cmd_relay_on_injects_from_local_file(tmp_path, monkeypatch):
+    import subprocess as sp
+    monkeypatch.setattr(sp, "run", lambda *a, **k: sp.CompletedProcess([], 0, "", ""))
     (tmp_path / "config").mkdir()
     bridge = tmp_path / "config" / "g-bridge.yaml"
     bridge.write_text(yaml.dump({"proxies": [

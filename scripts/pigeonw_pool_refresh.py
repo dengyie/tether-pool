@@ -18,9 +18,9 @@ import fcntl, glob, json, os, re, socket, subprocess, sys, time
 from pathlib import Path
 
 try:
-    from refresh_common import yaml_safe_load
+    from refresh_common import yaml_safe_dump, yaml_safe_load
 except ImportError:  # pragma: no cover
-    from scripts.refresh_common import yaml_safe_load
+    from scripts.refresh_common import yaml_safe_dump, yaml_safe_load
 
 # bearer-token 型订阅 URL 即凭据, 仓库不落盘: 从 /etc/ip-pool-secrets.env 读。
 def _sub_url() -> str:
@@ -315,7 +315,7 @@ def main():
 
         # ---- 落盘 + 校验门 (2026-11-15 review P2: 原子写) ----
         from atomic_yaml import atomic_write_text
-        atomic_write_text(CFG, yaml.safe_dump(main_cfg, allow_unicode=True, sort_keys=False))
+        atomic_write_text(CFG, yaml_safe_dump(main_cfg, allow_unicode=True, sort_keys=False))
         try:
             t = subprocess.run(["/opt/ip-pool/bin/mihomo", "-t", "-d", str(CFG_DIR), "-f", str(CFG)],
                                capture_output=True, text=True, timeout=180)
@@ -335,7 +335,7 @@ def main():
                 return 1
             subprocess.run(["cp", latest, str(CFG)], timeout=30)
             return 1
-        atomic_write_text(NODES, yaml.safe_dump(nodes_d, allow_unicode=True, sort_keys=False))
+        atomic_write_text(NODES, yaml_safe_dump(nodes_d, allow_unicode=True, sort_keys=False))
 
         # 2026-11-28 P0: systemctl/ss 硬编码在 tebi 容器必炸, 走 refresh_common。
         # pigeonw 桥核拓扑 (tebi 实证): 无独立 pigeonw-bridge 进程, 其 slots 由

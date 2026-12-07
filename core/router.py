@@ -849,6 +849,70 @@ class Router:
         except Exception as metric_err:
             print(f"[-] Failed to record rehome_blocked metrics (batch): {metric_err}")
 
+    def _plan_rehome_units(
+        self,
+        units: Dict[Tuple[str, str], Dict[str, Any]],
+        anchor_region: Optional[str],
+        anchor_egress: Optional[str],
+        anchor_tier: Optional[str],
+        exclude_names: set,
+    ) -> Tuple[Dict[Tuple[str, str], ProxyNode], Dict[Tuple[str, str], Tuple[str, str]]]:
+        """Shared rehome planner for single-node and fault-domain sweeps."""
+        base_candidates = self._find_rehome_candidates(
+            anchor_region, anchor_egress, anchor_tier,
+            exclude_names=exclude_names,
+        )
+        new_node_by_unit: Dict[Tuple[str, str], ProxyNode] = {}
+        blocked_units: Dict[Tuple[str, str], Tuple[str, str]] = {}
+        sweep_picked: Dict[str, set] = {}
+        for key, info in units.items():
+            svc_acc, acc = key
+            c = info["constraints"]
+            if c.get("region") or c.get("egress_type"):
+                cands, blocked_region = self._find_rehome_candidates_for_account(
+                    c, anchor_region, anchor_egress, anchor_tier,
+                    exclude_names=exclude_names,
+                    service=svc_acc,
+                    extra_occupied=sweep_picked.get(svc_acc),
+                )
+            elif svc_acc in SERVICE_EXCLUSIVE_SERVICES:
+                cands, blocked_region = self._find_rehome_candidates(
+                    anchor_region, anchor_egress, anchor_tier,
+                    exclude_names=exclude_names,
+                    service=svc_acc,
+                    extra_occupied=sweep_picked.get(svc_acc),
+                ), None
+            elif svc_acc in SERVICE_CN_EXCLUDED_SERVICES:
+                cands, blocked_region = self._find_rehome_candidates(
+                    anchor_region, anchor_egress, anchor_tier,
+                    exclude_names=exclude_names,
+                    service=svc_acc,
+                    extra_occupied=sweep_picked.get(svc_acc),
+                    cn_guard=True,
+                ), None
+            else:
+                cands, blocked_region = (base_candidates or None), None
+            if not cands:
+                blocked_units[key] = (svc_acc, blocked_region or "none_healthy")
+                continue
+            new_node_by_unit[key] = self._weighted_deterministic_pick(cands, acc)
+            if svc_acc in SERVICE_EXCLUSIVE_SERVICES:
+                sweep_picked.setdefault(svc_acc, set()).add(new_node_by_unit[key].name)
+        return new_node_by_unit, blocked_units
+
+    def _should_emit_rehome_event(self, throttle_key: str, moved_count: int, blocked_count: int) -> bool:
+        """Throttle repeated all-blocked rehome events while clearing cooldown once any unit moves."""
+        if not moved_count and blocked_count:
+            now_m = time.monotonic()
+            last_ts = self._rehome_blocked_event_ts.get(throttle_key, -1e9)
+            if now_m - last_ts < self._rehome_blocked_event_ttl:
+                return False
+            self._rehome_blocked_event_ts[throttle_key] = now_m
+            return True
+        if moved_count:
+            self._rehome_blocked_event_ts.pop(throttle_key, None)
+        return True
+
     def _rehome_leases_for_node(self, broken_node_name: str) -> Dict[str, Any]:
         stale_allocations = self.storage.get_allocations_for_node(broken_node_name)
         if not stale_allocations:
@@ -859,93 +923,25 @@ class Router:
         target_egress = broken_node.egress_type if broken_node else None
         target_tier = broken_node.tier if broken_node else None
 
-        # Migration units are (service, account_id) pairs: one account_id can be bound
-        # in several service namespaces with DIFFERENT constraint sets, and each
-        # binding must be rehomed under its own promise (never aggregated by
-        # account_id — that would apply one service's region pin to all of them).
-        units: Dict[Tuple[str, str], Dict[str, Any]] = {}
-        for a in stale_allocations:
-            units[(a["service"], a["account_id"])] = {"constraints": self._constraints_from_alloc(a)}
+        units: Dict[Tuple[str, str], Dict[str, Any]] = {
+            (a["service"], a["account_id"]): {"constraints": self._constraints_from_alloc(a)}
+            for a in stale_allocations
+        }
         lease_accounts = {
             a["account_id"] for a in stale_allocations if a["service"] == "default"
         }
 
         now_str = datetime.now().isoformat()
-
-        # The unconstrained candidate ladder does not depend on the account — compute
-        # it ONCE for every no-region unit (empty or region-less constraint sets both
-        # resolve to exactly this ladder inside _find_rehome_candidates_for_account).
-        # It stays inside the BINDING_WRITE_LOCK, so the hoist also shortens the
-        # critical section proportionally to the account count.
-        # 2026-11-15 review #1: 与 rehome_account_binding 对齐, 必须排除
-        # fault-domain 兄弟 —— 同一台宿主的其他 listener 十有八九同死 (prober
-        # 先熔断单 listener 时其余还是 HEALTHY, 落上去就是 2026-11-07 那种
-        # 再熔断+再 rehome 风暴)。
-        broken_node = self.storage.get_node(broken_node_name)
         domain_peers = set()
         if broken_node:
             for peer in self.storage.list_nodes_by_domain(broken_node.effective_fault_domain):
                 if peer.name != broken_node_name:
                     domain_peers.add(peer.name)
-        base_candidates = self._find_rehome_candidates(
-            target_region, target_egress, target_tier,
-            exclude_names={broken_node_name} | domain_peers
-        )
 
-        new_node_by_unit: Dict[Tuple[str, str], ProxyNode] = {}
-        blocked_units: Dict[Tuple[str, str], str] = {}
-        # 四轮 review S1: exclusive service 的单元不能复用未过滤的
-        # base_candidates, 且 sweep 是攒批落库 —— 批内已选节点 DB 查不到, 用
-        # sweep_picked 补进互斥过滤 (批内两个账号不得共占同一节点)。
-        sweep_picked: Dict[str, set] = {}
-        for key, info in units.items():
-            svc_acc, acc = key
-            c = info["constraints"]
-            if c.get("region") or c.get("egress_type"):
-                # Any persisted promise (region OR egress type) must be honoured by the
-                # constraint-aware path — a region-less warp_ipv6 account rehomed via
-                # the availability-first ladder lands on native-v4 nodes and silently
-                # breaks the egress contract (2026-11-16, 127 cpa bindings).
-                cands, blocked_region = self._find_rehome_candidates_for_account(
-                    c, target_region, target_egress, target_tier,
-                    exclude_names={broken_node_name} | domain_peers,
-                    service=svc_acc,
-                    extra_occupied=sweep_picked.get(svc_acc),
-                )
-            elif svc_acc in SERVICE_EXCLUSIVE_SERVICES:
-                # Exclusive service 的无约束单元: 带服务互斥 + 批内已占重跑 ladder
-                # (单元数少, 不值得 hoist; 每单元重查保证批内互斥正确)。
-                # 2026-11-23 P1 根修: extra_occupied 必须传给 ladder 逐级应用 ——
-                # 旧版在返回后才做 sweep_picked 后缀过滤, 顶级唯一空闲节点被本批
-                # 第一个账号挑走后, 第二个账号顶级候选被清空即直接 blocked, 跳过
-                # 所有下级 rung (跨区/跨 tier 明明健康), 结构性钉死在死节点
-                # (红测试 test_exclusive_sweep_batch_mutex_digs_down_ladder)。
-                cands, blocked_region = self._find_rehome_candidates(
-                    target_region, target_egress, target_tier,
-                    exclude_names={broken_node_name} | domain_peers,
-                    service=svc_acc,
-                    extra_occupied=sweep_picked.get(svc_acc),
-                ), None
-            elif svc_acc in SERVICE_CN_EXCLUDED_SERVICES:
-                # CN 区域红线 (2026-11-23): base ladder 服务无关共享, 本服务
-                # 登记红线时带 cn_guard 重跑 —— 不能事后过滤, 窄 rung 可能
-                # 拿纯 CN 集提前返回 (ladder 下沉必须感知红线)。
-                cands, blocked_region = self._find_rehome_candidates(
-                    target_region, target_egress, target_tier,
-                    exclude_names={broken_node_name} | domain_peers,
-                    service=svc_acc,
-                    extra_occupied=sweep_picked.get(svc_acc),
-                    cn_guard=True,
-                ), None
-            else:
-                # No promise on record: shared availability-first ladder.
-                cands, blocked_region = (base_candidates or None), None
-            if not cands:
-                blocked_units[key] = (svc_acc, blocked_region or "none_healthy")
-                continue
-            new_node_by_unit[key] = self._weighted_deterministic_pick(cands, acc)
-            if svc_acc in SERVICE_EXCLUSIVE_SERVICES:
-                sweep_picked.setdefault(svc_acc, set()).add(new_node_by_unit[key].name)
+        new_node_by_unit, blocked_units = self._plan_rehome_units(
+            units, target_region, target_egress, target_tier,
+            exclude_names={broken_node_name} | domain_peers,
+        )
 
         self._record_rehome_blocked_batch(blocked_units)
         rehomed_details = []
@@ -958,7 +954,7 @@ class Router:
                     "service": svc_acc,
                     "from_node": broken_node_name,
                     "to_node": new_node.name,
-                    "new_proxy_url": new_node.proxy_url
+                    "new_proxy_url": new_node.proxy_url,
                 })
             else:
                 rehomed_details.append({
@@ -967,26 +963,13 @@ class Router:
                     "from_node": broken_node_name,
                     "to_node": None,
                     "blocked": True,
-                    "blocked_region": blocked_units[key][1]
+                    "blocked_region": blocked_units[key][1],
                 })
 
-        # One event per rehome sweep, not one per account: the audit trail only needs to
-        # record that the node was drained, and per-account rows would grow the event
-        # table with the number of bound accounts.
         if rehomed_details:
             moved = [d for d in rehomed_details if d.get("to_node")]
             target_nodes = sorted({d["to_node"] for d in moved})
-            emit_event = True
-            if not moved and blocked_units:
-                now_m = time.monotonic()
-                last_ts = self._rehome_blocked_event_ts.get(broken_node_name, -1e9)
-                if now_m - last_ts < self._rehome_blocked_event_ttl:
-                    emit_event = False
-                else:
-                    self._rehome_blocked_event_ts[broken_node_name] = now_m
-            elif moved:
-                self._rehome_blocked_event_ts.pop(broken_node_name, None)
-            if emit_event:
+            if self._should_emit_rehome_event(broken_node_name, len(moved), len(blocked_units)):
                 reason_txt = (
                     f"auto_rehome_{len(moved)}_accounts_to_{len(target_nodes)}_nodes"
                     + (f"_{len(blocked_units)}_rehome_blocked" if blocked_units else "")
@@ -995,12 +978,9 @@ class Router:
                     node_name=broken_node_name,
                     from_state=HealthStatus.DEAD.value,
                     to_state="rehomed",
-                    reason=reason_txt
+                    reason=reason_txt,
                 )
 
-        # Rewrite universal allocations still pointing at the dead node (service preserved;
-        # bound_* constraint columns preserved — do NOT pass constraints here). Adopted
-        # lease-only units ride in the same transaction, which mirrors leases too.
         allocation_records: List[Tuple[str, str, str, str]] = [
             (svc_acc, acc, new_node_by_unit[(svc_acc, acc)].name, now_str)
             for svc_acc, acc in sorted(units)
@@ -1015,7 +995,7 @@ class Router:
             "leases_rehomed_count": len(lease_accounts & rehomed_account_ids),
             "allocations_rehomed_count": len(allocation_records),
             "rehome_blocked_count": len(blocked_units),
-            "details": rehomed_details
+            "details": rehomed_details,
         }
 
     def rehome_leases_for_domain(self, fault_domain: str, affected_nodes: List[ProxyNode]) -> Dict[str, Any]:
@@ -1033,88 +1013,28 @@ class Router:
         if not broken_names:
             return {"rehomed_count": 0, "allocations_rehomed_count": 0, "details": []}
 
-        # Union of leases + allocations across every listener in the domain. Migration
-        # units are (service, account_id) pairs — one account_id can be bound in
-        # several service namespaces with DIFFERENT constraint sets, and each binding
-        # must be rehomed under its own promise (never aggregated by account_id).
-        # Accounts that only exist in the legacy lease table are adopted into the
-        # `default` namespace (same invariant `migrate_legacy_leases` maintains: a
-        # lease implies an allocation), so the whole domain move is still ONE batch.
-        stale_allocs: Dict[Tuple[str, str], str] = {}
         units: Dict[Tuple[str, str], Dict[str, Any]] = {}
         for node_name in sorted(broken_names):
             for a in self.storage.get_allocations_for_node(node_name):
-                stale_allocs[(a["service"], a["account_id"])] = a["node_name"]
                 c = self._constraints_from_alloc(a)
+                key = (a["service"], a["account_id"])
                 units.setdefault(
-                    (a["service"], a["account_id"]),
-                    {"constraints": c if (c.get("region") or c.get("egress_type")) else {}}
+                    key,
+                    {"constraints": c if (c.get("region") or c.get("egress_type")) else {}},
                 )
-                # Persist every promise, not just region pins: a region-less
-                # egress-pinned account whose constraints were dropped here rode
-                # the unconstrained ladder and violated its egress contract
-                # (2026-11-16, 127 cpa bindings on native-v4 nodes).
                 if c.get("region") or c.get("egress_type"):
-                    units[(a["service"], a["account_id"])]["constraints"] = c
+                    units[key]["constraints"] = c
         if not units:
             return {"rehomed_count": 0, "allocations_rehomed_count": 0, "details": []}
 
         anchor = self.storage.get_node(next(iter(sorted(broken_names)))) or affected_nodes[0]
         now_str = datetime.now().isoformat()
 
-        # Unconstrained candidate ladder does not depend on the account — compute it
-        # ONCE for every no-region unit (also shortens the BINDING_WRITE_LOCK section).
-        base_candidates = self._find_rehome_candidates(
-            anchor.region, anchor.egress_type, anchor.tier,
-            exclude_names=broken_names
+        new_node_by_unit, blocked_units = self._plan_rehome_units(
+            units, anchor.region, anchor.egress_type, anchor.tier,
+            exclude_names=broken_names,
         )
 
-        new_node_by_unit: Dict[Tuple[str, str], ProxyNode] = {}
-        blocked_units: Dict[Tuple[str, str], str] = {}
-        # 四轮 review S1 (同 _rehome_leases_for_node): exclusive service 的
-        # 无约束单元带互斥重跑 ladder, 批内已选节点经 sweep_picked 补进过滤。
-        sweep_picked: Dict[str, set] = {}
-        for key, info in units.items():
-            svc_acc, acc = key
-            c = info["constraints"]
-            if c.get("region") or c.get("egress_type"):
-                cands, blocked_region = self._find_rehome_candidates_for_account(
-                    c, anchor.region, anchor.egress_type, anchor.tier,
-                    exclude_names=broken_names,
-                    service=svc_acc,
-                    extra_occupied=sweep_picked.get(svc_acc),
-                )
-            elif svc_acc in SERVICE_EXCLUSIVE_SERVICES:
-                # 同 _rehome_leases_for_node 2026-11-23 P1 根修: extra_occupied
-                # 进 ladder 逐级互斥, 后缀过滤会让候选清空的账号跳过下级 rung。
-                cands, blocked_region = self._find_rehome_candidates(
-                    anchor.region, anchor.egress_type, anchor.tier,
-                    exclude_names=broken_names,
-                    service=svc_acc,
-                    extra_occupied=sweep_picked.get(svc_acc),
-                ), None
-            elif svc_acc in SERVICE_CN_EXCLUDED_SERVICES:
-                # CN 区域红线 (2026-11-23): 带 cn_guard 重跑 ladder (同节点级
-                # sweep —— 事后过滤会撞窄 rung 提前返回)。
-                cands, blocked_region = self._find_rehome_candidates(
-                    anchor.region, anchor.egress_type, anchor.tier,
-                    exclude_names=broken_names,
-                    service=svc_acc,
-                    extra_occupied=sweep_picked.get(svc_acc),
-                    cn_guard=True,
-                ), None
-            else:
-                cands, blocked_region = (base_candidates or None), None
-            if not cands:
-                blocked_units[key] = (svc_acc, blocked_region or "none_healthy")
-                continue
-            new_node_by_unit[key] = self._weighted_deterministic_pick(cands, acc)
-            if svc_acc in SERVICE_EXCLUSIVE_SERVICES:
-                sweep_picked.setdefault(svc_acc, set()).add(new_node_by_unit[key].name)
-
-        # Single transaction: allocation rows, legacy lease mirror, epoch advance and
-        # change-log rows all commit together (no per-account set_lease round trips).
-        # bound_* constraint columns are preserved (no constraints_by_account here).
         allocation_records: List[Tuple[str, str, str, str]] = [
             (svc, acc, new_node_by_unit[(svc, acc)].name, now_str)
             for (svc, acc) in sorted(units)
@@ -1123,7 +1043,6 @@ class Router:
         if allocation_records:
             self.storage.batch_save_allocations(allocation_records, reason="domain_rehome")
 
-        rehomed_account_ids = {acc for (_, acc) in new_node_by_unit}
         self._record_rehome_blocked_batch(blocked_units)
         rehomed_details = []
         for (svc_acc, acc) in sorted(units):
@@ -1136,18 +1055,7 @@ class Router:
                                     "blocked_region": blocked_units[(svc_acc, acc)][1]})
             rehomed_details.append(base_detail)
 
-        dom_key = f"domain:{fault_domain}"
-        emit_dom_evt = True
-        if not new_node_by_unit and blocked_units:
-            now_m = time.monotonic()
-            last_ts = self._rehome_blocked_event_ts.get(dom_key, -1e9)
-            if now_m - last_ts < self._rehome_blocked_event_ttl:
-                emit_dom_evt = False
-            else:
-                self._rehome_blocked_event_ts[dom_key] = now_m
-        elif new_node_by_unit:
-            self._rehome_blocked_event_ts.pop(dom_key, None)
-        if emit_dom_evt:
+        if self._should_emit_rehome_event(f"domain:{fault_domain}", len(new_node_by_unit), len(blocked_units)):
             self.storage.record_circuit_event(
                 node_name=fault_domain,
                 from_state=HealthStatus.DEAD.value,
@@ -1155,7 +1063,7 @@ class Router:
                 reason=(
                     f"domain_rehome_{len(new_node_by_unit)}_accounts_from_{len(broken_names)}_listeners"
                     + (f"_{len(blocked_units)}_rehome_blocked" if blocked_units else "")
-                )
+                ),
             )
         self.storage.incr_metric("ip_pool_rehome_total", {"service": "domain", "trigger": "circuit_dead"})
 
@@ -1164,7 +1072,7 @@ class Router:
             "rehome_blocked_count": len(blocked_units),
             "leases_rehomed_count": len({acc for (s, acc) in new_node_by_unit if s == "default"}),
             "allocations_rehomed_count": len(allocation_records),
-            "details": rehomed_details
+            "details": rehomed_details,
         }
 
     def rehome_account_binding(

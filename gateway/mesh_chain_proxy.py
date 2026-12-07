@@ -124,6 +124,15 @@ def _reply(writer: asyncio.StreamWriter, rep: int) -> None:
     writer.write(bytes([0x05, rep, 0x00, 0x01, 0, 0, 0, 0, 0, 0]))
 
 
+async def _reply_quietly(writer: asyncio.StreamWriter, rep: int) -> None:
+    """Send a SOCKS5 error reply without masking cleanup if the client already closed."""
+    try:
+        _reply(writer, rep)
+        await asyncio.wait_for(writer.drain(), timeout=2.0)
+    except Exception:
+        pass
+
+
 async def _close_writer_quietly(writer: asyncio.StreamWriter) -> None:
     try:
         writer.close()
@@ -271,23 +280,21 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
             )
         except (asyncio.TimeoutError, OSError) as exc:
             log("upstream connect failed:", exc)
-            _reply(writer, REP_CONNECTION_REFUSED)
-            await writer.drain()
+            await _reply_quietly(writer, REP_CONNECTION_REFUSED)
             return
+        # Register upstream ownership immediately so finally closes it even if
+        # _reply_quietly, IncompleteReadError, or cancellation aborts a handshake.
+        node_stream = (up_reader, up_writer)
         try:
             await socks5_handshake_on_stream(
                 up_reader, up_writer, node_host, node_port, timeout=HOP_TIMEOUT)
         except asyncio.TimeoutError:
             log("hop1 handshake timeout:", node_name)
-            _reply(writer, REP_TTL_EXPIRED)
-            await writer.drain()
-            await _close_writer_quietly(up_writer)
+            await _reply_quietly(writer, REP_TTL_EXPIRED)
             return
-        except (ConnectionError, OSError) as exc:
+        except (asyncio.IncompleteReadError, ConnectionError, OSError) as exc:
             log("hop1 handshake failed:", node_name, exc)
-            _reply(writer, REP_CONNECTION_REFUSED)
-            await writer.drain()
-            await _close_writer_quietly(up_writer)
+            await _reply_quietly(writer, REP_CONNECTION_REFUSED)
             return
 
         # 4. hop 2: through the mesh node to the final destination
@@ -296,17 +303,12 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
                 up_reader, up_writer, dest_host, dest_port, timeout=HOP_TIMEOUT)
         except asyncio.TimeoutError:
             log("hop2 handshake timeout:", node_name, dest_host, dest_port)
-            _reply(writer, REP_TTL_EXPIRED)
-            await writer.drain()
-            await _close_writer_quietly(up_writer)
+            await _reply_quietly(writer, REP_TTL_EXPIRED)
             return
-        except (ConnectionError, OSError) as exc:
+        except (asyncio.IncompleteReadError, ConnectionError, OSError) as exc:
             log("hop2 handshake failed:", node_name, dest_host, dest_port, exc)
-            _reply(writer, REP_CONNECTION_REFUSED)
-            await writer.drain()
-            await _close_writer_quietly(up_writer)
+            await _reply_quietly(writer, REP_CONNECTION_REFUSED)
             return
-        node_stream = (up_reader, up_writer)
 
         # 5. success reply + relay both directions
         _reply(writer, REP_SUCCESS)

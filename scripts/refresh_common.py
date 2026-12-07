@@ -22,6 +22,12 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterable
 
+_REPO_ROOT = str(Path(__file__).resolve().parent.parent)
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from core.yaml_util import yaml_safe_dump, yaml_safe_load  # noqa: E402, F401
+
 
 def unbool_proxies(proxies):
     """YAML 1.1 陷阱: 凭据恰为 no/yes/on/off/y/n 时被 load 成 bool, dump 后变
@@ -203,11 +209,4 @@ def clear_skip_state(chain_name: str, state_dir) -> None:
             pass
 
 
-import yaml as _yaml
-
-_YAML_SAFE_LOADER = getattr(_yaml, "CSafeLoader", _yaml.SafeLoader)
-
-
-def yaml_safe_load(stream):
-    """Parse YAML safely using CSafeLoader when LibYAML is available."""
-    return _yaml.load(stream, Loader=_YAML_SAFE_LOADER)
+# yaml_safe_load / yaml_safe_dump re-exported from core.yaml_util above.

@@ -16,9 +16,9 @@ import base64, fcntl, json, re, socket, subprocess, sys, time, urllib.request, u
 from pathlib import Path
 
 try:
-    from refresh_common import yaml_safe_load
+    from refresh_common import yaml_safe_dump, yaml_safe_load
 except ImportError:  # pragma: no cover
-    from scripts.refresh_common import yaml_safe_load
+    from scripts.refresh_common import yaml_safe_dump, yaml_safe_load
 
 # 订阅侧拒绝的分层 (2026-11-19 review): 410/404 = 链接冻结/失效, 重试只会
 # 加重风控或纯浪费; 401/403 = 鉴权/风控拒绝, 重试有害; 429 = 限速, 语义是
@@ -707,7 +707,7 @@ def main():
 
         # 落盘前先校验 (2026-11-15 review P2: 原子写, 崩溃不留半截 yaml)
         from atomic_yaml import atomic_write_text
-        atomic_write_text(CFG, yaml.safe_dump(main, allow_unicode=True, sort_keys=False))
+        atomic_write_text(CFG, yaml_safe_dump(main, allow_unicode=True, sort_keys=False))
         try:
             t = subprocess.run(["/opt/ip-pool/bin/mihomo", "-t", "-d", str(CFG_DIR),
                                 "-f", str(CFG)], capture_output=True, text=True, timeout=180)
@@ -756,7 +756,7 @@ def main():
             else:
                 print("[SUB_REFRESH_ROLLBACK_FAIL] no usable backup found — CFG left as failed config, MANUAL INTERVENTION REQUIRED", file=sys.stderr)
             return 1
-        atomic_write_text(NODES, yaml.safe_dump(nodes_d, allow_unicode=True, sort_keys=False))
+        atomic_write_text(NODES, yaml_safe_dump(nodes_d, allow_unicode=True, sort_keys=False))
 
         _restart_services()
         # 部署后验证: 桥核 listener 实际在位数 (mihomo 静默跳过冲突端口教训)

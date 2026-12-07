@@ -43,6 +43,10 @@ from pathlib import Path
 import yaml
 
 PROJECT = Path(__file__).resolve().parent.parent
+if str(PROJECT) not in sys.path:
+    sys.path.insert(0, str(PROJECT))
+
+from core.yaml_util import yaml_safe_dump, yaml_safe_load  # noqa: E402
 MANIFEST_PATH = PROJECT / "config" / "node_groups.yaml"
 NODES_YAML = PROJECT / "config" / "nodes.yaml"
 START_SH = PROJECT / "start.sh"
@@ -106,7 +110,7 @@ def load_manifest() -> dict:
             f"[-] manifest 不存在: {MANIFEST_PATH}\n"
             f"    从模板初始化: cp config/node_groups.example.yaml config/node_groups.yaml 后填入真实凭据")
     with open(MANIFEST_PATH, encoding="utf-8") as f:
-        return yaml.safe_load(f)
+        return yaml_safe_load(f)
 
 
 def atomic_write_text(path: Path, content: str):
@@ -133,7 +137,7 @@ def atomic_write_text(path: Path, content: str):
 
 
 def save_manifest(m: dict):
-    atomic_write_text(MANIFEST_PATH, yaml.dump(m, allow_unicode=True, sort_keys=False, width=200))
+    atomic_write_text(MANIFEST_PATH, yaml_safe_dump(m, allow_unicode=True, sort_keys=False, width=200))
 
 
 def read_script() -> str:
@@ -177,9 +181,9 @@ def fetch_subscription(source: str) -> dict:
         req = urllib.request.Request(source, headers={"User-Agent": "clash-verge/1.7"})
         with urllib.request.urlopen(req, timeout=30) as r:
             data = r.read()
-        return yaml.safe_load(data)
+        return yaml_safe_load(data)
     with open(source, encoding="utf-8") as f:
-        return yaml.safe_load(f)
+        return yaml_safe_load(f)
 
 
 def curl_proxy_exit(proxy_args: list[str], timeout: int = 18, url: str = PROBE_URL) -> str:
@@ -703,7 +707,8 @@ def warn(name: str, detail: str = ""):
 def cmd_check(args):
     manifest = load_manifest()
     all_ok = True
-    nodes_yaml = yaml.safe_load(open(NODES_YAML, encoding="utf-8")) or {}
+    with open(NODES_YAML, encoding="utf-8") as _f:
+        nodes_yaml = yaml_safe_load(_f) or {}
     pool_registry = pool_nodes()
     live_listening = listening_ports()
 
@@ -1127,7 +1132,8 @@ def cmd_import(args):
         exclude_group=args.group if args.replace else "",
         check_live=True,
     )
-    ny_now = yaml.safe_load(open(NODES_YAML, encoding="utf-8")) or {}
+    with open(NODES_YAML, encoding="utf-8") as _f:
+        ny_now = yaml_safe_load(_f) or {}
     seq_start = next_free_seq(ny_now, manifest)
     prefix = args.prefix or f"{args.group}-"
     clash_names = [f"{prefix}{i+1:02d}" for i in range(count)]
@@ -1177,14 +1183,15 @@ def cmd_import(args):
 
     log("[4/7] 写 Merge.yaml listeners (底座重建保险)")
     backup(MERGE_YAML, f"import-{args.group}")
-    merge = yaml.safe_load(open(MERGE_YAML, encoding="utf-8")) or {}
+    with open(MERGE_YAML, encoding="utf-8") as _f:
+        merge = yaml_safe_load(_f) or {}
     listeners = merge.get("listeners") or []
     existing_proxies = {str(l.get("proxy")) for l in listeners}
     new_ls = [{"name": f"pipe-{args.group}-{i+1:03d}", "type": "socks",
                "port": declared[i], "listen": "127.0.0.1", "proxy": clash_names[i], "udp": False}
               for i in range(count) if clash_names[i] not in existing_proxies]
     merge["listeners"] = listeners + new_ls
-    atomic_write_text(MERGE_YAML, yaml.dump(merge, allow_unicode=True, sort_keys=False))
+    atomic_write_text(MERGE_YAML, yaml_safe_dump(merge, allow_unicode=True, sort_keys=False))
 
     log("[5/7] 写 nodes.yaml + manifest")
     backup(NODES_YAML, f"import-{args.group}")
@@ -1199,7 +1206,7 @@ def cmd_import(args):
             "egress_type": "clash_proxy", "tags": group["tags"] + ["pipeline"],
             "weight": 100, "tier": group["tier"], "relay_mode": "direct_only",
         })
-    atomic_write_text(NODES_YAML, yaml.dump(ny_now, allow_unicode=True, sort_keys=False, width=200))
+    atomic_write_text(NODES_YAML, yaml_safe_dump(ny_now, allow_unicode=True, sort_keys=False, width=200))
 
     group["bridge_ports"]["realized"] = group["bridge_ports"]["declared"]
     manifest["groups"][args.group] = group
@@ -1266,14 +1273,15 @@ def realize_group(manifest: dict, gname: str, declared: list[int]) -> tuple[int,
     log(f"      ⚠️ 端口映射漂移, 回写 realized_map: {mapping}")
     group["bridge_ports"]["realized_map"] = {str(idx): port for idx, port in mapping.items()}
     save_manifest(manifest)
-    ny = yaml.safe_load(open(NODES_YAML, encoding="utf-8")) or {}
+    with open(NODES_YAML, encoding="utf-8") as _f:
+        ny = yaml_safe_load(_f) or {}
     tnames = tether_names(group)
     by_name = {n.get("name"): n for n in ny.get("nodes", [])}
     for tname, n in zip(tnames, group["nodes"]):
         entry = by_name.get(tname)
         if entry:
             entry["port"] = mapping[n["idx"]]
-    atomic_write_text(NODES_YAML, yaml.dump(ny, allow_unicode=True, sort_keys=False, width=200))
+    atomic_write_text(NODES_YAML, yaml_safe_dump(ny, allow_unicode=True, sort_keys=False, width=200))
     restart_tetherpool()
     log("      ✓ realized_map + nodes.yaml 已校正, TetherPool 已重启")
     return 0, True
@@ -1332,7 +1340,8 @@ def cmd_heal(args):
     if js_rebuilt and getattr(args, "restart_verge", False):
         restart_verge_app()
 
-    ny = yaml.safe_load(open(NODES_YAML, encoding="utf-8")) or {}
+    with open(NODES_YAML, encoding="utf-8") as _f:
+        ny = yaml_safe_load(_f) or {}
     by_name = {n.get("name"): n for n in ny.get("nodes", [])}
     tnames = tether_names(group)
     ports = mesh_ports(group) if mesh else realized_ports(group)
@@ -1357,7 +1366,7 @@ def cmd_heal(args):
                     for f, v in x.items():
                         if f != "name":
                             entry[f] = v
-            atomic_write_text(NODES_YAML, yaml.dump(ny, allow_unicode=True, sort_keys=False, width=200))
+            atomic_write_text(NODES_YAML, yaml_safe_dump(ny, allow_unicode=True, sort_keys=False, width=200))
             fixed.append("nodes.yaml")
     else:
         need_node_fix = any(
@@ -1386,11 +1395,12 @@ def cmd_heal(args):
                     entry["relay_mode"] = "direct_only"
                     if node_region:
                         entry["region"] = expected_region
-            atomic_write_text(NODES_YAML, yaml.dump(ny, allow_unicode=True, sort_keys=False, width=200))
+            atomic_write_text(NODES_YAML, yaml_safe_dump(ny, allow_unicode=True, sort_keys=False, width=200))
             fixed.append("nodes.yaml")
 
     if not standalone and not mesh:
-        merge = yaml.safe_load(open(MERGE_YAML, encoding="utf-8")) or {}
+        with open(MERGE_YAML, encoding="utf-8") as _f:
+            merge = yaml_safe_load(_f) or {}
         have_insurance = {str(l.get("proxy")) for l in merge.get("listeners", [])}
         missing_insurance = [n["name"] for n in group["nodes"] if n["name"] not in have_insurance]
         if missing_insurance:
@@ -1401,7 +1411,7 @@ def cmd_heal(args):
                        "port": ports_decl[i], "listen": "127.0.0.1", "proxy": n["name"]}
                       for i, n in enumerate(group["nodes"]) if n["name"] not in have_insurance]
             merge["listeners"] = (merge.get("listeners") or []) + new_ls
-            atomic_write_text(MERGE_YAML, yaml.dump(merge, allow_unicode=True, sort_keys=False))
+            atomic_write_text(MERGE_YAML, yaml_safe_dump(merge, allow_unicode=True, sort_keys=False))
             fixed.append("Merge.yaml")
 
     if fixed:

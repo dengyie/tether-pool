@@ -446,30 +446,17 @@ class NodeStore:
                 ).fetchone()
                 new_ver = int(ver_row[0]) if ver_row else 0
 
-        # Write cold telemetry AFTER hot transaction commits so telemetry I/O never blocks hot locks
-        if should_record_probe or state_changed:
-            with self._get_telemetry_conn() as tconn:
-                if should_record_probe:
-                    tconn.execute("""
-                        INSERT INTO probe_history (node_name, success, exit_ip, latency_ms, error, probed_at)
-                        VALUES (?, ?, ?, ?, ?, ?)
-                    """, (res.node_name, 1 if res.success else 0, res.exit_ip, res.latency_ms, res.error, now_str))
-                if state_changed:
-                    cur = tconn.execute("""
-                        INSERT INTO circuit_events (node_name, from_state, to_state, reason, created_at)
-                        VALUES (?, ?, ?, ?, ?)
-                    """, (res.node_name, old_state, new_state, reason, now_str))
-                    transition_event = CircuitEvent(
-                        id=cur.lastrowid,
-                        node_name=res.node_name,
-                        from_state=old_state,
-                        to_state=new_state,
-                        reason=reason,
-                        created_at=now_str
-                    )
-
-        if drift_labels:
-            self.incr_metric("ip_pool_region_drift_fixed_total", drift_labels)
+        # Construct transition_event & patch in-memory snapshot immediately after hot commit
+        # so cold telemetry errors never drop self-healing rehome or desync snapshots.
+        if state_changed:
+            transition_event = CircuitEvent(
+                id=None,
+                node_name=res.node_name,
+                from_state=old_state,
+                to_state=new_state,
+                reason=reason,
+                created_at=now_str,
+            )
 
         ds_patch = None if res.success else dead_since_val
 
@@ -501,6 +488,35 @@ class NodeStore:
             )
 
         self._patch_snapshot_node(res.node_name, new_version=new_ver, **patch_fields)
+
+        # Cold telemetry & metrics are best-effort: never fail or trigger hot retry after commit.
+        if should_record_probe or state_changed:
+            try:
+                with self._get_telemetry_conn() as tconn:
+                    if should_record_probe:
+                        tconn.execute("""
+                            INSERT INTO probe_history (node_name, success, exit_ip, latency_ms, error, probed_at)
+                            VALUES (?, ?, ?, ?, ?, ?)
+                        """, (res.node_name, 1 if res.success else 0, res.exit_ip, res.latency_ms, res.error, now_str))
+                    if state_changed:
+                        cur = tconn.execute("""
+                            INSERT INTO circuit_events (node_name, from_state, to_state, reason, created_at)
+                            VALUES (?, ?, ?, ?, ?)
+                        """, (res.node_name, old_state, new_state, reason, now_str))
+                        if transition_event is not None:
+                            transition_event.id = cur.lastrowid
+            except Exception as tele_err:
+                logging.getLogger("tetherpool.storage").warning(
+                    "Telemetry write failed for %s (hot state preserved): %s", res.node_name, tele_err
+                )
+
+        if drift_labels:
+            try:
+                self.incr_metric("ip_pool_region_drift_fixed_total", drift_labels)
+            except Exception as metric_err:
+                logging.getLogger("tetherpool.storage").warning(
+                    "Drift metric update failed for %s: %s", res.node_name, metric_err
+                )
 
         return res, transition_event
 

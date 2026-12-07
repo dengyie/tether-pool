@@ -55,6 +55,36 @@ class CircuitBreaker:
             cls._flap_trips.clear()
 
     @classmethod
+    def forget_node(cls, node_name: str) -> None:
+        """Drop per-node flap history when a node is pruned or evicted."""
+        with cls._flap_lock:
+            cls._flap_trips.pop(node_name, None)
+
+    @classmethod
+    def prune_stale(
+        cls,
+        active_names: Optional[set] = None,
+        now_mono: Optional[float] = None,
+    ) -> int:
+        """Trim expired flap timestamps and remove empty or retired node entries."""
+        ts = time.monotonic() if now_mono is None else float(now_mono)
+        cutoff = ts - FLAP_WINDOW_SECONDS
+        removed = 0
+        with cls._flap_lock:
+            for name in list(cls._flap_trips):
+                if active_names is not None and name not in active_names:
+                    del cls._flap_trips[name]
+                    removed += 1
+                    continue
+                dq = cls._flap_trips[name]
+                while dq and dq[0] < cutoff:
+                    dq.popleft()
+                if not dq:
+                    del cls._flap_trips[name]
+                    removed += 1
+        return removed
+
+    @classmethod
     def record_trip_and_count(cls, node_name: str, now_mono: Optional[float] = None) -> int:
         """Record a transition into DEAD and return trip count within FLAP_WINDOW_SECONDS."""
         ts = time.monotonic() if now_mono is None else float(now_mono)

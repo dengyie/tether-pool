@@ -21,6 +21,12 @@ import sys
 import tempfile
 from pathlib import Path
 
+_REPO_ROOT = str(Path(__file__).resolve().parent.parent)
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from core.yaml_util import yaml_safe_load  # noqa: E402
+
 SECRETS = Path("/etc/ip-pool-sub15.env")
 SECRETS_MAIN = Path("/etc/ip-pool-secrets.env")
 SNAPSHOT = Path("/opt/ip-pool/data/sub15/clash-latest.yaml")
@@ -60,18 +66,25 @@ def main() -> int:
     gw = GATEWAY[len("http://"):]
     proxy = "http://clash-export:" + pw + "@" + gw
 
-    with tempfile.NamedTemporaryFile("wb", suffix=".yaml", delete=False) as tf:
+    def _curl_quote(val: str) -> str:
+        return val.replace("\\", "\\\\").replace('"', '\\"')
+
+    SNAPSHOT.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        "wb", dir=str(SNAPSHOT.parent), prefix=".sub15.", suffix=".tmp", delete=False
+    ) as tf:
         tmp = Path(tf.name)
     try:
+        # Pass proxy (with GATEWAY_PASSWORD) & token-bearing URL over stdin so neither hits /proc/*/cmdline
+        curl_cfg = f'proxy = "{_curl_quote(proxy)}"\nurl = "{_curl_quote(url)}"\n'
         r = subprocess.run(
-            ["curl", "-sS", "--max-time", "45", "-x", proxy,
-             "-A", "clash-verge/1.6.6", "-o", str(tmp), url],
-            capture_output=True, text=True, timeout=60)
+            ["curl", "-sS", "--max-time", "45", "-K", "-",
+             "-A", "clash-verge/1.6.6", "-o", str(tmp)],
+            input=curl_cfg, capture_output=True, text=True, timeout=60)
         if r.returncode != 0:
             print(f"[-] curl rc={r.returncode}: {r.stderr[-200:]}", file=sys.stderr)
             return 1
-        import yaml
-        data = yaml.safe_load(tmp.read_bytes()) or {}
+        data = yaml_safe_load(tmp.read_bytes()) or {}
         proxies = data.get("proxies") or []
         if not isinstance(proxies, list) or len(proxies) < 10:
             print(f"[-] fetched doc has {len(proxies)} proxies; refusing to replace snapshot", file=sys.stderr)

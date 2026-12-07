@@ -22,7 +22,7 @@ from core.locks import BINDING_WRITE_LOCK
 from core.router import CapacityExhaustedError
 from core.ban import node_isp, ip_in_excluded_nets, collect_ban_exclusions
 from core.region_guard import SERVICE_CN_EXCLUDED_SERVICES, filter_cn_for_service, is_cn_region
-from adapters.tetherpool_client import gateway_password
+from core.auth_utils import gateway_password
 
 
 class ConsistentHashRing:

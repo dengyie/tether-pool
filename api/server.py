@@ -28,6 +28,7 @@ from core.models import (
 from core.storage import Storage
 from api.backbone import build_router, make_auth_dependency
 from core.prober import Prober
+from core.circuit import CircuitBreaker
 from core.router import Router, CapacityExhaustedError
 from core.ban import node_isp
 from core.metrics import MetricsCollector
@@ -282,6 +283,9 @@ def load_initial_nodes():
             if PRUNE_MISSING_NODES:
                 pruned = storage.prune_nodes_except(keep_names)
                 if pruned:
+                    for _pname in pruned:
+                        prober.forget_node_lock(_pname)
+                        CircuitBreaker.forget_node(_pname)
                     print(f"[!] Deleted {len(pruned)} nodes absent from {os.path.basename(CONFIG_FILE)} "
                           f"(IP_POOL_PRUNE_MISSING_NODES=1)")
             else:
@@ -468,6 +472,7 @@ def _evict_node_core(name: str, reason: str) -> dict:
     yaml_removed = _remove_from_config(name)
     try:
         prober.forget_node_lock(name)
+        CircuitBreaker.forget_node(name)
     except Exception:
         pass
     return {
@@ -490,6 +495,7 @@ def _node_lifecycle_janitor_sweep():
     # datetime.now().isoformat()), cutoff 必须同钟面 —— aware UTC 的 isoformat
     # 带 +00:00 后缀, 字符串比较混两种格式会偏移整个时区差 (CST=8h)。
     now = datetime.now()
+    CircuitBreaker.prune_stale()
     evicted, frozen, thawed, chronic_frozen = [], [], [], []
     # ---- 驱逐层 (7d): 必须先于冻结层跑, 否则同批节点先被 freeze 改 tag ----
     evict_cutoff = (now - timedelta(days=JANITOR_EVICT_DAYS)).isoformat()
@@ -691,7 +697,8 @@ async def _request_service(request: Request) -> Optional[str]:
     _AUTH_PEEK_BODY_LIMIT = 256 * 1024
     if (request.headers.get("content-type", "") or "").startswith("application/json"):
         try:
-            if int(request.headers.get("content-length") or 0) <= _AUTH_PEEK_BODY_LIMIT:
+            raw_cl = request.headers.get("content-length")
+            if raw_cl is not None and 0 <= int(raw_cl) <= _AUTH_PEEK_BODY_LIMIT:
                 body = await request.json()
             else:
                 body = None
@@ -1098,6 +1105,7 @@ def delete_node(
         # 2026-11-28 review P2: 管理端删除同样清 prober 锁条目 (无界 dict 泄漏)。
         try:
             prober.forget_node_lock(name)
+            CircuitBreaker.forget_node(name)
         except Exception:
             pass
         return {
@@ -1315,7 +1323,7 @@ async def probe_host(
 @app.post("/v1/probe/test_node", response_model=ProbeResult)
 async def test_single_node(node_name: str = Query(..., description="Node name to test")):
     """Immediately test a single node over EasyTier and return live egress result"""
-    node = storage.get_node(node_name)
+    node = await asyncio.to_thread(storage.get_node, node_name)
     if not node:
         raise HTTPException(status_code=404, detail=f"Node {node_name} not found")
     res = await prober.probe_node(node, force=True)
@@ -1328,7 +1336,7 @@ async def test_target_service(
     target_url: str = Query(..., description="Target service URL to probe (e.g. https://x.com/i/flow/signup)")
 ):
     """Probe a specific business target URL through a proxy node to test anti-bot evasion"""
-    node = storage.get_node(node_name)
+    node = await asyncio.to_thread(storage.get_node, node_name)
     if not node:
         raise HTTPException(status_code=404, detail=f"Node {node_name} not found")
     try:
