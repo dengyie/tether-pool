@@ -15,6 +15,7 @@ import fcntl
 import glob
 import json
 import os
+import re
 import sys
 import tempfile
 import time
@@ -40,6 +41,24 @@ def unbool_proxies(proxies):
     return proxies
 
 
+_BACKUP_TS_RE = re.compile(r"(\d{8}-\d{6})")
+
+
+def _backup_sort_key(p: Path):
+    """按文件名内嵌 YYYYMMDD-HHMMSS 时间戳排序, 无匹配时回退 mtime。
+
+    避免按字典序排序导致 'd' ('dynamic-sub-bridge.yaml.<now>') < 'h'
+    ('huawei-bridge.yaml.<old>') 而把刚写出的新备份立刻删掉。"""
+    matches = _BACKUP_TS_RE.findall(p.name)
+    if matches:
+        try:
+            ts = time.mktime(time.strptime(matches[-1], "%Y%m%d-%H%M%S"))
+            return (ts, p.name)
+        except ValueError:
+            pass
+    return (p.stat().st_mtime, p.name)
+
+
 def backup_with_rotation(backup_dir: Path, sources: Iterable[Path],
                          keep: int, *, suffix: str = "") -> None:
     """时间戳备份 + 轮转, suffix 圈定本脚本命名空间 (防跨脚本误删)。
@@ -49,27 +68,30 @@ def backup_with_rotation(backup_dir: Path, sources: Iterable[Path],
     的备份 (生产实测风险)。"""
     backup_dir.mkdir(exist_ok=True)
     stamp = time.strftime("%Y%m%d-%H%M%S")
+    written = set()
     for src in sources:
         name = f"{src.name}.{stamp}{suffix}"
         dst = backup_dir / name
         dst.write_bytes(src.read_bytes())
         # 2026-11-23 S1: 备份含代理凭据, 默认 0644 本机多用户可读 —— 收紧 0600
         os.chmod(dst, 0o600)
+        written.add(str(dst))
     tag = f"{suffix}" if suffix else ""
-    prefix = "*-" + tag if tag else ""
     # 用显式 fnmatch: sub(无后缀) 只收纯时间戳, 带后缀脚本只收自己那份
     # 2026-12-06: 补 -genfix —— gen_region_fix.py 的备份 (nodes.yaml.genfix-* /
     # ip_pool.genfix-*) 是手工排障现场, 不在 cron 轮转清理范围。
     import fnmatch
-    olds = sorted(
-        str(p) for p in backup_dir.iterdir()
+    candidates = [
+        p for p in backup_dir.iterdir()
         if p.is_file() and (
             fnmatch.fnmatch(p.name, f"*{tag}") if tag
             else (".genfix-" not in p.name and not any(p.name.endswith("-" + s) for s in ("skyward", "teleapisub", "pigeonw", "sub", "genfix")))
         )
-    )
+    ]
+    olds = [str(p) for p in sorted(candidates, key=_backup_sort_key)]
     for old in olds[:-keep * 2]:
-        os.unlink(old)
+        if old not in written:
+            os.unlink(old)
 
 
 def sub_url(env_name: str, fail_tag: str) -> str:
@@ -121,6 +143,22 @@ def count_listeners(ports) -> int:
                 except (IndexError, ValueError):
                     continue
     return sum(1 for p in ports if p in listening)
+
+
+def wait_for_listeners(ports, min_up: int, timeout_s: float = 30.0, poll_s: float = 2.0) -> int:
+    """轮询 count_listeners(ports) 直到 >= min_up 或超出 timeout_s。
+
+    达标即刻提前返回; 超时则返回最后一次统计值。"""
+    ports = list(ports)
+    deadline = time.monotonic() + max(0.0, timeout_s)
+    last = count_listeners(ports)
+    while last < min_up:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(poll_s, remaining) if poll_s > 0 else 0.0)
+        last = count_listeners(ports)
+    return last
 
 
 # ---------------------------------------------------------------- SKIP 兜底 (2026-12-06)

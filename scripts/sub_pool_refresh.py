@@ -758,10 +758,11 @@ def main():
             return 1
         atomic_write_text(NODES, yaml_safe_dump(nodes_d, allow_unicode=True, sort_keys=False))
 
+        from refresh_common import wait_for_listeners
         _restart_services()
         # 部署后验证: 桥核 listener 实际在位数 (mihomo 静默跳过冲突端口教训)
-        time.sleep(6)
-        listening = _count_listeners([l["port"] for l in new_listeners])
+        _ports = [l["port"] for l in new_listeners]
+        listening = wait_for_listeners(_ports, len(new_listeners) - 2, timeout_s=30.0)
         if listening < len(new_listeners) - 2:
             # 新状态已生效, 报 FAIL 会误导 —— 真回滚到部署前备份再重启。
             print("[SUB_REFRESH_FAIL] listeners missing: %d/%d up -> rolling back" % (
@@ -778,8 +779,7 @@ def main():
                 if baks:
                     subprocess.run(["cp", baks[-1], str(dst)], check=False, timeout=30)
             _restart_services()
-            time.sleep(6)
-            listening2 = _count_listeners([l["port"] for l in new_listeners])
+            listening2 = wait_for_listeners(_ports, len(new_listeners) - 2, timeout_s=30.0)
             print("[SUB_REFRESH_ROLLBACK] restored pre-refresh state, listeners=%d/%d" % (
                 listening2, len(new_listeners)), file=sys.stderr)
             return 1

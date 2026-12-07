@@ -11,7 +11,7 @@ sub_pool_refresh 照常读 file:// 即可, 无需改动。
 
 源 URL 载体: /etc/ip-pool-sub15.env (0600, root) — 单行 KEY=VALUE:
   SUB15_SOURCE_URL=https://fb.750bet.shop/...
-URL 不入 argv/日志/代码。未配置或拉取失败: 保留旧快照, 退出 1 (cron 日志可见)。
+URL 不入 argv/日志/代码。未配置: 保留旧快照并退出 0 ([SUB15_SKIP]); 拉取或校验失败: 保留旧快照, 退出 1 (cron 日志可见)。
 
 用法: python3 /opt/ip-pool/scripts/sub15_snapshot_refresh.py
 """
@@ -57,8 +57,8 @@ def read_kv(path: Path, key: str) -> str:
 def main() -> int:
     url = read_kv(SECRETS, "SUB15_SOURCE_URL")
     if not url:
-        print("[-] SUB15_SOURCE_URL not set in /etc/ip-pool-sub15.env; snapshot NOT refreshed", file=sys.stderr)
-        return 1
+        print("[SUB15_SKIP] SUB15_SOURCE_URL not set in /etc/ip-pool-sub15.env; snapshot kept", file=sys.stderr)
+        return 0
     pw = read_kv(SECRETS_MAIN, "GATEWAY_PASSWORD")
     if not pw:
         print("[-] GATEWAY_PASSWORD missing; cannot dial gateway", file=sys.stderr)

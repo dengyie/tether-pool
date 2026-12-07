@@ -84,7 +84,7 @@ def fetch_and_parse():
 
 
 def probe_via_listeners(proxies):
-    """临时 mihomo 核 + 明文 ip-api 探活, 返回 [(idx, proxy, exit_ip)] (仅活节点).
+    """临时 mihomo 核 + 明文 ip-api 探活, 返回 [(idx, proxy, exit_ip, cc)] (仅活节点).
 
     F9 (二轮 review): 实现与 sub 刷新共享, 抽到 scripts/bridge_probe.py。
     datadir 独立 (共享 /tmp/mihomo-probe 曾有并发写坏 geo 缓存风险)。"""
@@ -96,6 +96,53 @@ def probe_via_listeners(proxies):
 def slot_key(idx):
     return {"name": f"{PROXY_PREFIX}{idx:03d}", "listener": f"{LISTENER_PREFIX}{idx:03d}",
             "port": BASE_PORT + idx - 1, "node": f"clash-{300 + idx}-pigeonw-{idx:02d}"}
+
+
+def build_pigeonw_nodes(assign, nl, old_node_names, changed):
+    new_nodes = []
+    for idx in sorted(assign):
+        e = assign[idx]
+        k = slot_key(idx)
+        ex = [n for n in nl if n["name"] == k["node"]]
+        node = dict(ex[0]) if ex else {
+            "name": k["node"], "host": "127.0.0.1", "protocol": "socks5h",
+            "region": "us-west", "egress_type": "clash_proxy",
+            "tags": ["clash", "bridge", "http", "pigeonw", "residential", "us-residential"],
+            "weight": 100, "tier": "premium", "relay_mode": "direct_only",
+            "fault_domain": "huawei-pigeonw-bridge", "provider_region": "us-west"}
+        node["port"] = k["port"]
+        ip, cc = e["geo"] if e["geo"] else (None, None)
+        if idx in changed or k["node"] not in old_node_names:
+            # 换宿/新扩容槽位: 旧 exit_ip 属于上一任上游, 必须丢弃 ——
+            # 探活瞬断时宁可缺值 (下次探活回填), 不能带错值进分配。
+            if ip:
+                node["exit_ip"] = ip
+            else:
+                node.pop("exit_ip", None)
+        elif ip:
+            # 未变槽位: 探活成功才刷新 (瞬断不覆盖旧值)
+            node["exit_ip"] = ip
+        c = str(cc or "").strip().lower()
+        true_region = ("us-west" if c == "us" else c) if len(c) == 2 and c.isalpha() else None
+        if true_region:
+            node["region"] = true_region
+            node["provider_region"] = true_region
+        else:
+            node["region"] = ex[0].get("region", "us-west") if ex else "us-west"
+            if "provider_region" not in node:
+                node["provider_region"] = node["region"]
+        tags = list(node.get("tags") or ["clash", "bridge", "http", "pigeonw"])
+        if "residential" not in tags:
+            tags.append("residential")
+        if node["region"] == "us-west":
+            if "us-residential" not in tags:
+                tags.append("us-residential")
+        else:
+            tags = [t for t in tags if t != "us-residential"]
+        node["tags"] = tags
+        node["vendor_name"] = f"{PROXY_PREFIX}{idx:03d}"
+        new_nodes.append(node)
+    return new_nodes
 
 
 def _latest_backup_or_fail(pattern):
@@ -175,8 +222,8 @@ def main():
             print("[PIGEONW_REFRESH_FAIL] alive too few (%d/%d), keep current state" % (
                 len(alive), len(fetched)), file=sys.stderr)
             return 1
-        exit_ip_by_entry = {(p["server"], int(p.get("port", 0)), p.get("username"), p.get("password")): ip
-                            for (_, p, ip, _cc) in alive}
+        exit_ip_by_entry = {(p["server"], int(p.get("port", 0)), p.get("username"), p.get("password")): (ip, cc)
+                            for (_, p, ip, cc) in alive}
 
         # ---- 写锁 (落盘前一刻, 对齐 sub_pool_refresh 模板) ----
         # 默认带 600s 超时阻塞; busy-SKIP 时记连续 SKIP, 连续 3 轮升级为 900s
@@ -216,7 +263,7 @@ def main():
         # ---- 匹配: 保号优先 ----
         # 用全部上游条目匹配 (探活瞬断不淘汰槽位); 探活结果只用于刷新 exit_ip。
         # quality gate: 存活 < 3 已在上游门拦截, 这里即便个别槽位探活失败也保留条目。
-        entries = [{"p": p, "exit_ip": exit_ip_by_entry.get(
+        entries = [{"p": p, "geo": exit_ip_by_entry.get(
             (p["server"], int(p.get("port", 0)), p.get("username"), p.get("password")))}
             for p in fetched]
         assign = {}      # idx -> entry
@@ -284,30 +331,7 @@ def main():
         nl = nodes_d if isinstance(nodes_d, list) else nodes_d["nodes"]
         old_node_names = {n["name"] for n in nl if NODE_RE.match(str(n["name"]))}
         keep = [n for n in nl if n["name"] not in old_node_names]
-        new_nodes = []
-        for idx in sorted(assign):
-            e = assign[idx]
-            k = slot_key(idx)
-            ex = [n for n in nl if n["name"] == k["node"]]
-            node = dict(ex[0]) if ex else {
-                "name": k["node"], "host": "127.0.0.1", "protocol": "socks5h",
-                "region": "us-west", "egress_type": "clash_proxy",
-                "tags": ["clash", "bridge", "http", "pigeonw", "residential", "us-residential"],
-                "weight": 100, "tier": "premium", "relay_mode": "direct_only",
-                "fault_domain": "huawei-pigeonw-bridge", "provider_region": "us-west"}
-            node["port"] = k["port"]
-            if idx in changed or k["node"] not in old_node_names:
-                # 换宿/新扩容槽位: 旧 exit_ip 属于上一任上游, 必须丢弃 ——
-                # 探活瞬断时宁可缺值 (下次探活回填), 不能带错值进分配。
-                if e["exit_ip"]:
-                    node["exit_ip"] = e["exit_ip"]
-                else:
-                    node.pop("exit_ip", None)
-            elif e["exit_ip"]:
-                # 未变槽位: 探活成功才刷新 (瞬断不覆盖旧值)
-                node["exit_ip"] = e["exit_ip"]
-            node["vendor_name"] = f"{PROXY_PREFIX}{idx:03d}"
-            new_nodes.append(node)
+        new_nodes = build_pigeonw_nodes(assign, nl, old_node_names, changed)
         keep.extend(new_nodes)
         if isinstance(nodes_d, dict):
             nodes_d["nodes"] = keep
@@ -315,6 +339,8 @@ def main():
 
         # ---- 落盘 + 校验门 (2026-11-15 review P2: 原子写) ----
         from atomic_yaml import atomic_write_text
+        cfg_before = CFG.read_bytes()
+        nodes_before = NODES.read_bytes()
         atomic_write_text(CFG, yaml_safe_dump(main_cfg, allow_unicode=True, sort_keys=False))
         try:
             t = subprocess.run(["/opt/ip-pool/bin/mihomo", "-t", "-d", str(CFG_DIR), "-f", str(CFG)],
@@ -323,40 +349,45 @@ def main():
             # 校验挂死: 新 CFG 已落盘但未验证, 必须回滚旧配置
             print("[PIGEONW_REFRESH_FAIL] mihomo -t timed out (180s) -> rolling back", file=sys.stderr)
             latest = _latest_backup_or_fail(str(BACKUP_DIR / f"{CFG.name}.*-pigeonw"))
-            if latest is None:
-                return 1
-            subprocess.run(["cp", latest, str(CFG)], timeout=30)
+            if latest is not None:
+                subprocess.run(["cp", latest, str(CFG)], timeout=30)
+            else:
+                atomic_write_text(CFG, cfg_before.decode("utf-8"))
             raise
         if "successful" not in t.stdout + t.stderr:
             print("[PIGEONW_REFRESH_FAIL] mihomo -t failed: rc=%s out=%r err=%r" % (
                 t.returncode, t.stdout[-300:], t.stderr[-300:]), file=sys.stderr)
             latest = _latest_backup_or_fail(str(BACKUP_DIR / f"{CFG.name}.*-pigeonw"))
-            if latest is None:
-                return 1
-            subprocess.run(["cp", latest, str(CFG)], timeout=30)
+            if latest is not None:
+                subprocess.run(["cp", latest, str(CFG)], timeout=30)
+            else:
+                atomic_write_text(CFG, cfg_before.decode("utf-8"))
             return 1
         atomic_write_text(NODES, yaml_safe_dump(nodes_d, allow_unicode=True, sort_keys=False))
 
         # 2026-11-28 P0: systemctl/ss 硬编码在 tebi 容器必炸, 走 refresh_common。
         # pigeonw 桥核拓扑 (tebi 实证): 无独立 pigeonw-bridge 进程, 其 slots 由
         # huawei-bridge 主桥核承载 —— 容器侧只重启共用 api/gateway。
-        from refresh_common import count_listeners, restart_services
+        from refresh_common import restart_services, wait_for_listeners
         restart_services()
-        time.sleep(6)
-        listening = count_listeners([slot_key(idx)["port"] for idx in assign])
+        ports = [slot_key(idx)["port"] for idx in assign]
+        listening = wait_for_listeners(ports, len(assign) - 2, timeout_s=30.0)
         if listening < len(assign) - 2:
             # 新状态已生效, 报 FAIL 会误导 (以为旧状态还在) —— 真回滚到部署前备份再重启。
             print("[PIGEONW_REFRESH_FAIL] listeners missing: %d/%d up -> rolling back" % (
                 listening, len(assign)), file=sys.stderr)
             cfg_bak = _latest_backup_or_fail(str(BACKUP_DIR / f"{CFG.name}.*-pigeonw"))
             nodes_bak = _latest_backup_or_fail(str(BACKUP_DIR / "nodes.yaml.*-pigeonw"))
-            if cfg_bak is None or nodes_bak is None:
-                return 1
-            for latest, dst in ((cfg_bak, CFG), (nodes_bak, NODES)):
-                subprocess.run(["cp", latest, str(dst)], check=False, timeout=30)
+            if cfg_bak is not None:
+                subprocess.run(["cp", cfg_bak, str(CFG)], check=False, timeout=30)
+            else:
+                atomic_write_text(CFG, cfg_before.decode("utf-8"))
+            if nodes_bak is not None:
+                subprocess.run(["cp", nodes_bak, str(NODES)], check=False, timeout=30)
+            else:
+                atomic_write_text(NODES, nodes_before.decode("utf-8"))
             restart_services()
-            time.sleep(6)
-            listening2 = count_listeners([slot_key(idx)["port"] for idx in assign])
+            listening2 = wait_for_listeners(ports, len(assign) - 2, timeout_s=30.0)
             print("[PIGEONW_REFRESH_ROLLBACK] restored pre-refresh state, listeners=%d/%d" % (
                 listening2, len(assign)), file=sys.stderr)
             return 1

@@ -112,6 +112,49 @@ def slot_key(idx):
             "port": BASE_PORT + idx - 1, "node": f"clash-{3300 + idx}-skyward-{idx:02d}"}
 
 
+def build_skyward_nodes(assign, nl, old_node_names, changed):
+    new_nodes = []
+    for idx in sorted(assign):
+        e = assign[idx]
+        k = slot_key(idx)
+        region = region_of(e["p"]["name"])
+        ex = [n for n in nl if n["name"] == k["node"]]
+        node = dict(ex[0]) if ex else {
+            "name": k["node"], "host": "127.0.0.1", "protocol": "socks5h",
+            "region": region, "egress_type": "clash_proxy",
+            "tags": ["clash", "bridge", "http", "skyward"],
+            "weight": 150, "tier": "standard", "relay_mode": "direct_only",
+            "fault_domain": "huawei-skyward-bridge", "provider_region": region}
+        node["port"] = k["port"]
+        # 换宿槽位: 旧 exit_ip 属于上一任上游必须丢弃; geo (ip-api countryCode) 只
+        # 修正明显不符的 region (与 gen R2 同语义: us->us-west 其余小写 ISO)。
+        cc = None
+        if e["geo"]:
+            ip, cc = e["geo"]
+            if idx in changed or k["node"] not in old_node_names:
+                if ip:
+                    node["exit_ip"] = ip
+                else:
+                    node.pop("exit_ip", None)
+            elif ip:
+                node["exit_ip"] = ip
+            if cc:
+                # region 映射 (us->us-west 其余小写 ISO): 内联实现而非 import core.storage
+                # —— cron 用系统 python3, 无 pydantic, 拖 core 包会 ModuleNotFoundError。
+                c = str(cc).strip().lower()
+                true_region = ("us-west" if c == "us" else c) if len(c) == 2 and c.isalpha() else None
+                # 上游名字只精确到国家/地区, ip-api 是出口实测 —— 名字与实测都可信
+                # 时以实测为准 (香港例外: 名字 hk 而 exit 可能被识别为 cn, 保持 hk)
+                if true_region and true_region != node.get("region") and node.get("region") != "hk":
+                    node["region"] = true_region
+                    node["provider_region"] = true_region
+        elif idx in changed or k["node"] not in old_node_names:
+            node.pop("exit_ip", None)
+        node["vendor_name"] = f"{PROXY_PREFIX}{idx:02d}"
+        new_nodes.append(node)
+    return new_nodes
+
+
 def _latest_backup_or_fail(pattern):
     """回滚备份 glob (2026-12-06 P1): 空 glob 旧版 `sorted(...)[-1]` 直接 IndexError
     抛栈 (备份目录被清/首轮即失败时必现)。空时打 [SKYWARD_REFRESH_ROLLBACK_FAIL]
@@ -282,42 +325,7 @@ def main():
         nl = nodes_d if isinstance(nodes_d, list) else nodes_d["nodes"]
         old_node_names = {n["name"] for n in nl if NODE_RE.match(str(n["name"]))}
         keep = [n for n in nl if n["name"] not in old_node_names]
-        new_nodes = []
-        for idx in sorted(assign):
-            e = assign[idx]
-            k = slot_key(idx)
-            region = region_of(e["p"]["name"])
-            ex = [n for n in nl if n["name"] == k["node"]]
-            node = dict(ex[0]) if ex else {
-                "name": k["node"], "host": "127.0.0.1", "protocol": "socks5h",
-                "region": region, "egress_type": "clash_proxy",
-                "tags": ["clash", "bridge", "http", "skyward"],
-                "weight": 150, "tier": "standard", "relay_mode": "direct_only",
-                "fault_domain": "huawei-skyward-bridge", "provider_region": region}
-            node["port"] = k["port"]
-            # 换宿槽位: 旧 exit_ip 属于上一任上游必须丢弃; geo (ip-api countryCode) 只
-            # 修正明显不符的 region (与 gen R2 同语义: us->us-west 其余小写 ISO)。
-            if e["geo"]:
-                ip, cc = e["geo"]
-                if idx in changed or k["node"] not in old_node_names:
-                    if ip:
-                        node["exit_ip"] = ip
-                    else:
-                        node.pop("exit_ip", None)
-                elif ip:
-                    node["exit_ip"] = ip
-            if cc:
-                # region 映射 (us->us-west 其余小写 ISO): 内联实现而非 import core.storage
-                # —— cron 用系统 python3, 无 pydantic, 拖 core 包会 ModuleNotFoundError。
-                c = str(cc).strip().lower()
-                true_region = ("us-west" if c == "us" else c) if len(c) == 2 and c.isalpha() else None
-                # 上游名字只精确到国家/地区, ip-api 是出口实测 —— 名字与实测都可信
-                # 时以实测为准 (香港例外: 名字 hk 而 exit 可能被识别为 cn, 保持 hk)
-                if true_region and true_region != node.get("region") and node.get("region") != "hk":
-                    node["region"] = true_region
-                    node["provider_region"] = true_region
-            node["vendor_name"] = f"{PROXY_PREFIX}{idx:02d}"
-            new_nodes.append(node)
+        new_nodes = build_skyward_nodes(assign, nl, old_node_names, changed)
         keep.extend(new_nodes)
         if isinstance(nodes_d, dict):
             nodes_d["nodes"] = keep
@@ -325,6 +333,8 @@ def main():
 
         # ---- 落盘 + 校验门 (2026-11-15 review P2: 原子写) ----
         from atomic_yaml import atomic_write_text
+        cfg_before = CFG.read_bytes()
+        nodes_before = NODES.read_bytes()
         atomic_write_text(CFG, yaml_safe_dump(main_cfg, allow_unicode=True, sort_keys=False))
         try:
             t = subprocess.run(["/opt/ip-pool/bin/mihomo", "-t", "-d", str(CFG_DIR),
@@ -333,36 +343,42 @@ def main():
             # 校验挂死: 新 CFG 已落盘但未验证, 必须回滚旧配置
             print("[SKYWARD_REFRESH_FAIL] mihomo -t timed out (180s) -> rolling back", file=sys.stderr)
             latest = _latest_backup_or_fail(str(BACKUP_DIR / f"{CFG.name}.*-skyward"))
-            if latest is None:
-                return 1
-            subprocess.run(["cp", latest, str(CFG)], timeout=30)
+            if latest is not None:
+                subprocess.run(["cp", latest, str(CFG)], timeout=30)
+            else:
+                atomic_write_text(CFG, cfg_before.decode("utf-8"))
             raise
         if "successful" not in t.stdout + t.stderr:
             print("[SKYWARD_REFRESH_FAIL] mihomo -t failed: rc=%s out=%r err=%r" % (
                 t.returncode, t.stdout[-300:], t.stderr[-300:]), file=sys.stderr)
             latest = _latest_backup_or_fail(str(BACKUP_DIR / f"{CFG.name}.*-skyward"))
-            if latest is None:
-                return 1
-            subprocess.run(["cp", latest, str(CFG)], timeout=30)
+            if latest is not None:
+                subprocess.run(["cp", latest, str(CFG)], timeout=30)
+            else:
+                atomic_write_text(CFG, cfg_before.decode("utf-8"))
             return 1
         atomic_write_text(NODES, yaml_safe_dump(nodes_d, allow_unicode=True, sort_keys=False))
 
         # 2026-11-28 P0: systemctl/ss 硬编码在 tebi 容器必炸, 走 refresh_common
-        from refresh_common import restart_services, count_listeners
+        from refresh_common import restart_services, wait_for_listeners
         restart_services()
-        time.sleep(6)
-        listening = count_listeners([slot_key(idx)["port"] for idx in assign])
+        ports = [slot_key(idx)["port"] for idx in assign]
+        listening = wait_for_listeners(ports, len(assign) - 2, timeout_s=30.0)
         if listening < len(assign) - 2:
             print("[SKYWARD_REFRESH_FAIL] listeners missing: %d/%d up -> rolling back" % (
                 listening, len(assign)), file=sys.stderr)
             cfg_bak = _latest_backup_or_fail(str(BACKUP_DIR / f"{CFG.name}.*-skyward"))
             nodes_bak = _latest_backup_or_fail(str(BACKUP_DIR / "nodes.yaml.*-skyward"))
-            if cfg_bak is None or nodes_bak is None:
-                return 1
-            for latest, dst in ((cfg_bak, CFG), (nodes_bak, NODES)):
-                subprocess.run(["cp", latest, str(dst)], check=False, timeout=30)
+            if cfg_bak is not None:
+                subprocess.run(["cp", cfg_bak, str(CFG)], check=False, timeout=30)
+            else:
+                atomic_write_text(CFG, cfg_before.decode("utf-8"))
+            if nodes_bak is not None:
+                subprocess.run(["cp", nodes_bak, str(NODES)], check=False, timeout=30)
+            else:
+                atomic_write_text(NODES, nodes_before.decode("utf-8"))
             restart_services()
-            time.sleep(6)
+            wait_for_listeners(ports, len(assign) - 2, timeout_s=30.0)
             print("[SKYWARD_REFRESH_ROLLBACK] restored pre-refresh state", file=sys.stderr)
             return 1
 
