@@ -47,19 +47,21 @@ def storage(tmp_path):
 # ------------------------------------------------- dual state source convergence
 
 def test_release_clears_legacy_lease_when_last_binding_is_removed(storage):
-    """Phase 3: releasing service='default' clears compatibility get_lease(); deleting
-    another service leaves default isolated and intact."""
+    """Releasing service='default' removes only that binding; deleting another service
+    leaves default isolated and intact."""
     storage.upsert_node(_node("rel-node", exit_ip="2a09:bac5:aa::1"))
-    storage.set_lease("acc-rel", "rel-node")
-    storage.batch_save_allocations([("svc", "acc-rel", "rel-node", "2026-11-04T00:00:00")])
+    storage.batch_save_allocations([
+        ("default", "acc-rel", "rel-node", "2026-11-04T00:00:00"),
+        ("svc", "acc-rel", "rel-node", "2026-11-04T00:00:00"),
+    ])
 
     assert storage.delete_allocation("svc", "acc-rel") is True
     assert storage.get_allocation("svc", "acc-rel") is None
     assert storage.count_allocations_per_node("svc") == {}
-    assert storage.get_lease("acc-rel").node_name == "rel-node"
+    assert storage.get_allocation("default", "acc-rel")["node_name"] == "rel-node"
 
     assert storage.delete_allocation("default", "acc-rel") is True
-    assert storage.get_lease("acc-rel") is None
+    assert storage.get_allocation("default", "acc-rel") is None
 
 
 def test_release_keeps_lease_while_another_service_binding_remains(storage):
@@ -68,14 +70,14 @@ def test_release_keeps_lease_while_another_service_binding_remains(storage):
     storage.batch_save_allocations([
         ("svcA", "acc-multi", "multi-rel", "2026-11-04T00:00:00"),
         ("svcB", "acc-multi", "multi-rel", "2026-11-04T00:00:01"),
+        ("default", "acc-multi", "multi-rel", "2026-11-04T00:00:02"),
     ])
-    storage.set_lease("acc-multi", "multi-rel")
 
     storage.delete_allocation("svcA", "acc-multi")
 
     assert storage.get_allocation("svcA", "acc-multi") is None
     assert storage.get_allocation("svcB", "acc-multi") is not None
-    assert storage.get_lease("acc-multi").node_name == "multi-rel"
+    assert storage.get_allocation("default", "acc-multi")["node_name"] == "multi-rel"
 
 
 def test_migrate_legacy_leases_backfills_and_is_idempotent(storage):

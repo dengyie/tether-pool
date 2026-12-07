@@ -255,13 +255,13 @@ def test_bind_persist_false_keeps_db_untouched(temp_pool):
     storage.batch_save_allocations([("default", "acc_plain", "azure-hk-native-v4", "2026-11-12T00:00:00")])
 
     before_alloc = storage.find_allocation_by_account("acc_plain")
-    before_lease = storage.get_lease("acc_plain")
+    before_lease = storage.get_allocation("default", "acc_plain")
     before_changes = [c for c in storage.list_binding_changes_since("default", 0) if c.account_id == "acc_plain"]
 
     router.acquire_for_account("acc_plain", region="us-west")
 
     after_alloc = storage.find_allocation_by_account("acc_plain")
-    after_lease = storage.get_lease("acc_plain")
+    after_lease = storage.get_allocation("default", "acc_plain")
     after_changes = [c for c in storage.list_binding_changes_since("default", 0) if c.account_id == "acc_plain"]
     assert after_alloc["node_name"] == before_alloc["node_name"]
     import sqlite3 as _sq
@@ -271,7 +271,7 @@ def test_bind_persist_false_keeps_db_untouched(temp_pool):
     ).fetchone()
     conn.close()
     assert rc_after == 0  # never rebound; the call was fully ephemeral
-    assert (after_lease.node_name if after_lease else None) == (before_lease.node_name if before_lease else None)
+    assert (after_lease["node_name"] if after_lease else None) == (before_lease["node_name"] if before_lease else None)
     assert after_changes == before_changes
 
 
@@ -740,11 +740,10 @@ def test_constraint_backfill_on_parameterized_rebind(temp_pool):
 
 
 def test_lease_orphan_adopted_into_allocations(temp_pool):
-    """Phase 3: set_lease materializes directly into account_allocations(service='default'),
-    eliminating leases-mirror orphan split-brain while keeping sticky acquire behavior."""
+    """Bindings materialized in account_allocations(service='default') keep sticky acquire behavior."""
     router, storage = temp_pool
 
-    storage.set_lease("orphan_acc", "gcp-uswest-native-v4")
+    storage.batch_save_allocations([("default", "orphan_acc", "gcp-uswest-native-v4", "2026-11-12T00:00:00")])
     alloc_before = storage.find_allocation_by_account("orphan_acc", service="default")
     assert alloc_before is not None and alloc_before["node_name"] == "gcp-uswest-native-v4"
 

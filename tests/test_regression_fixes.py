@@ -278,8 +278,10 @@ def test_chunked_prune_crosses_chunk_boundary(storage, monkeypatch):
 def test_prune_nodes_except_removes_stale_nodes_and_bindings(storage):
     storage.upsert_node(_node("keep-me", exit_ip="198.51.100.2"))
     storage.upsert_node(_node("drop-me", exit_ip="198.51.100.3"))
-    storage.batch_save_allocations([("svc", "acc", "drop-me", "2026-11-04T00:00:00")])
-    storage.set_lease("acc", "drop-me")
+    storage.batch_save_allocations([
+        ("svc", "acc", "drop-me", "2026-11-04T00:00:00"),
+        ("default", "acc", "drop-me", "2026-11-04T00:00:00"),
+    ])
 
     epoch_before = storage.get_binding_epoch("svc")["epoch"]
     pruned = storage.prune_nodes_except(["keep-me"])
@@ -288,7 +290,7 @@ def test_prune_nodes_except_removes_stale_nodes_and_bindings(storage):
     assert storage.get_node("drop-me") is None
     assert storage.get_node("keep-me") is not None
     assert storage.get_allocation("svc", "acc") is None
-    assert storage.get_lease("acc") is None
+    assert storage.get_allocation("default", "acc") is None
     # 2026-11-15 review P1: 删除也是绑定变更 —— epoch 推进 + change 行
     # (to_node=NULL), 否则下游 reconcile 永远看不到这批释放
     epoch_after = storage.get_binding_epoch("svc")["epoch"]

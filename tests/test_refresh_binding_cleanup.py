@@ -26,14 +26,15 @@ def test_retired_binding_cleanup_advances_epoch_preserves_history_and_clears_lea
     storage = Storage(db_path=db_path)
     storage.upsert_node(_node("retired-a"))
     storage.upsert_node(_node("active-b"))
+    now = datetime.now().isoformat()
     storage.batch_save_allocations([
-        ("svc-a", "account-a", "retired-a", datetime.now().isoformat()),
-        ("svc-b", "account-b", "retired-a", datetime.now().isoformat()),
-        ("svc-a", "account-c", "active-b", datetime.now().isoformat()),
+        ("svc-a", "account-a", "retired-a", now),
+        ("svc-b", "account-b", "retired-a", now),
+        ("svc-a", "account-c", "active-b", now),
+        ("default", "account-a", "retired-a", now),
+        ("default", "account-b", "retired-a", now),
+        ("default", "account-c", "active-b", now),
     ])
-    storage.set_lease("account-a", "retired-a")
-    storage.set_lease("account-b", "retired-a")
-    storage.set_lease("account-c", "active-b")
     epoch_a = storage.get_binding_epoch("svc-a")["epoch"]
     epoch_b = storage.get_binding_epoch("svc-b")["epoch"]
     prior_a = storage.list_binding_changes_since("svc-a", 0)
@@ -47,9 +48,9 @@ def test_retired_binding_cleanup_advances_epoch_preserves_history_and_clears_lea
     assert storage.get_allocation("svc-a", "account-a") is None
     assert storage.get_allocation("svc-b", "account-b") is None
     assert storage.get_allocation("svc-a", "account-c") is not None
-    assert storage.get_lease("account-a") is None
-    assert storage.get_lease("account-b") is None
-    assert storage.get_lease("account-c").node_name == "active-b"
+    assert storage.get_allocation("default", "account-a") is None
+    assert storage.get_allocation("default", "account-b") is None
+    assert storage.get_allocation("default", "account-c")["node_name"] == "active-b"
 
     changes_a = storage.list_binding_changes_since("svc-a", epoch_a)
     changes_b = storage.list_binding_changes_since("svc-b", epoch_b)

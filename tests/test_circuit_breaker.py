@@ -114,21 +114,23 @@ def test_lease_rehoming_on_node_trip(temp_env):
     storage.upsert_node(n_backup)
 
     # Assign lease for user_A on tokyo-node-primary
-    storage.set_lease("user_A", "tokyo-node-primary")
-    storage.set_lease("user_B", "tokyo-node-primary")
+    storage.batch_save_allocations([
+        ("default", "user_A", "tokyo-node-primary", "2026-11-04T00:00:00"),
+        ("default", "user_B", "tokyo-node-primary", "2026-11-04T00:00:00"),
+    ])
 
-    lease_a = storage.get_lease("user_A")
-    assert lease_a.node_name == "tokyo-node-primary"
+    lease_a = storage.get_allocation("default", "user_A")
+    assert lease_a["node_name"] == "tokyo-node-primary"
 
     # Trigger rehoming for tokyo-node-primary
     rehome_result = router.rehome_leases_for_node("tokyo-node-primary")
     assert rehome_result["rehomed_count"] == 2
 
     # Check that leases have migrated to tokyo-node-backup
-    new_lease_a = storage.get_lease("user_A")
-    new_lease_b = storage.get_lease("user_B")
-    assert new_lease_a.node_name == "tokyo-node-backup"
-    assert new_lease_b.node_name == "tokyo-node-backup"
+    new_lease_a = storage.get_allocation("default", "user_A")
+    new_lease_b = storage.get_allocation("default", "user_B")
+    assert new_lease_a["node_name"] == "tokyo-node-backup"
+    assert new_lease_b["node_name"] == "tokyo-node-backup"
 
     # One audit event per rehome sweep, not one per re-homed account
     events = storage.list_circuit_events(limit=10)

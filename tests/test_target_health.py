@@ -218,7 +218,7 @@ def test_tracker_latest_success_always_recovers():
 def test_exclude_transient_legacy_lease_steers_without_persist(temp_router):
     router, storage = temp_router
     # 仅 lease 镜像, 无 universal allocation -> 走 1b 分支
-    storage.set_lease("acc_legacy", "pigeonw-01")
+    storage.batch_save_allocations([("default", "acc_legacy", "pigeonw-01", "2026-11-14T00:00:00")])
 
     lease = router.acquire_for_account(
         "acc_legacy", exclude_nodes={"pigeonw-01"}, exclude_transient=True
@@ -226,7 +226,7 @@ def test_exclude_transient_legacy_lease_steers_without_persist(temp_router):
     assert lease is not None
     assert lease.node_name in ("warp-alt-01", "warp-alt-02")
     assert lease.steered is True, "steer lease 必须带旗标供网关计量"
-    assert storage.get_lease("acc_legacy").node_name == "pigeonw-01", "lease 行不动"
+    assert storage.get_allocation("default", "acc_legacy")["node_name"] == "pigeonw-01", "allocation 行不动"
 
 
 def test_steer_flag_on_universal_path(temp_router):

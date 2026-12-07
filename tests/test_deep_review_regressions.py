@@ -132,12 +132,12 @@ def test_leases_are_default_namespace_mirror_only(storage):
     storage.batch_save_allocations([
         ("service-a", "shared-account", "svc-node", "2026-11-20T00:00:00"),
     ])
-    assert storage.get_lease("shared-account") is None
+    assert storage.get_allocation("default", "shared-account") is None
 
     storage.batch_save_allocations([
         ("default", "shared-account", "default-node", "2026-11-20T00:00:01"),
     ])
-    assert storage.get_lease("shared-account").node_name == "default-node"
+    assert storage.get_allocation("default", "shared-account")["node_name"] == "default-node"
 
 
 def test_batch_duplicate_across_chunks_logs_actual_previous_node(storage):

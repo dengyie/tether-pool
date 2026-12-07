@@ -112,22 +112,25 @@ def test_startup_retires_legacy_leases_and_migrates_orphans(tmp_path):
 
 
 def test_binding_lifecycle_without_leases_table(storage):
+    assert not hasattr(storage, "set_lease")
+    assert not hasattr(storage, "get_lease")
+    assert not hasattr(storage, "get_leases_for_node")
+
     n1 = _node("n1", port=10001)
     n2 = _node("n2", exit_ip="198.51.100.2", port=10002)
     storage.upsert_nodes([n1, n2])
 
-    lease = storage.set_lease("acct-1", "n1")
-    assert lease.node_name == "n1"
-    assert storage.get_lease("acct-1").node_name == "n1"
-    assert [x.account_id for x in storage.get_leases_for_node("n1")] == ["acct-1"]
+    now = datetime.now().isoformat()
+    storage.batch_save_allocations([("default", "acct-1", "n1", now)], reason="bind")
+    assert storage.get_allocation("default", "acct-1")["node_name"] == "n1"
+    assert [x["account_id"] for x in storage.get_allocations_for_node("n1")] == ["acct-1"]
 
     res = storage.move_account_binding("default", "acct-1", "n2", reason="test_rehome")
     assert res["moved"] is True
-    assert storage.get_lease("acct-1").node_name == "n2"
+    assert storage.get_allocation("default", "acct-1")["node_name"] == "n2"
 
-    now = datetime.now().isoformat()
     storage.batch_save_allocations([("svc-a", "acct-2", "n1", now)], reason="bind")
     assert storage.delete_allocation("default", "acct-1") is True
-    assert storage.get_lease("acct-1") is None
+    assert storage.get_allocation("default", "acct-1") is None
     assert storage.delete_node("n1", prune_bindings=True) is True
     assert storage.prune_nodes_except([]) == ["n2"]

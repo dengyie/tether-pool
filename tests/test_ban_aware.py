@@ -502,17 +502,19 @@ def test_ban_report_lease_fallback_cross_service_guard(client):
     # review F2 根因修复: account 在别的 service 有 allocation 时, lease 归属
     # 不明, 不得猜测塞进本 service 的 quarantine -> 400。
     s = api.server.storage
-    s.batch_save_allocations([("other-svc", "ghost-cross", "clash-a", "2026-11-14T00:00:00")])
-    s.set_lease("ghost-cross", "clash-b")
+    s.batch_save_allocations([
+        ("other-svc", "ghost-cross", "clash-a", "2026-11-14T00:00:00"),
+        ("default", "ghost-cross", "clash-b", "2026-11-14T00:00:00"),
+    ])
     r = client.post("/v1/feedback/ban", json={"service": "zcode-hub", "account": "ghost-cross", "reason": "edge_405_html"})
     assert r.status_code == 400
 
 
 def test_ban_report_legacy_lease_fallback_still_works(client):
-    # Phase 3: set_lease binds under service='default' in account_allocations;
+    # Default namespace binds under service='default' in account_allocations;
     # same-service default resolves (202) while cross-service zcode-hub is isolated (400).
     s = api.server.storage
-    s.set_lease("legacy-acc", "clash-a")
+    s.batch_save_allocations([("default", "legacy-acc", "clash-a", "2026-11-14T00:00:00")])
     r_cross = client.post("/v1/feedback/ban", json={"service": "zcode-hub", "account": "legacy-acc", "reason": "edge_405_html"})
     assert r_cross.status_code == 400
     r_default = client.post("/v1/feedback/ban", json={"service": "default", "account": "legacy-acc", "reason": "edge_405_html"})

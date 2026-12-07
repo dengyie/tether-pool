@@ -9,6 +9,7 @@ import os
 import asyncio
 import tempfile
 import time
+from datetime import datetime
 import httpx
 from rich.console import Console
 from rich.table import Table
@@ -185,9 +186,9 @@ async def run_demo():
     sim_account = "vital_vip_user@mango.com"
 
     # Bind lease to node
-    storage.set_lease(sim_account, sim_node_name)
-    initial_lease = storage.get_lease(sim_account)
-    console.print(f"  [*] Pre-condition: Account '[cyan]{sim_account}[/cyan]' bound to '[magenta]{initial_lease.node_name}[/magenta]'.")
+    storage.batch_save_allocations([("default", sim_account, sim_node_name, datetime.now().isoformat())], reason="demo")
+    initial_lease = storage.get_allocation("default", sim_account)
+    console.print(f"  [*] Pre-condition: Account '[cyan]{sim_account}[/cyan]' bound to '[magenta]{initial_lease['node_name']}[/magenta]'.")
 
     # Simulate node failure -> Trip OPEN
     console.print(f"  [*] Simulating consecutive probe failures on '[magenta]{sim_node_name}[/magenta]'...")
@@ -199,10 +200,10 @@ async def run_demo():
 
     # Trigger Self-Healing Lease Re-homing
     rehome_res = router.rehome_leases_for_node(sim_node_name)
-    healed_lease = storage.get_lease(sim_account)
+    healed_lease = storage.get_allocation("default", sim_account)
     console.print(f"  [green]✔ Self-Healing Rehomed {rehome_res['rehomed_count']} Leases:[/green]")
     console.print(f"    - Old Node: [red]{sim_node_name}[/red] (Circuit OPEN)")
-    console.print(f"    - New Node: [bold green]{healed_lease.node_name}[/bold green] ({healed_lease.region.upper()})")
+    console.print(f"    - New Node: [bold green]{healed_lease['node_name']}[/bold green] ({healed_lease['region'].upper()})")
 
     # Restore the node
     storage.reset_node_circuit(sim_node_name)

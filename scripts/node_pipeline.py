@@ -47,6 +47,38 @@ if str(PROJECT) not in sys.path:
     sys.path.insert(0, str(PROJECT))
 
 from core.yaml_util import yaml_safe_dump, yaml_safe_load  # noqa: E402
+
+if __package__ == "scripts":
+    from . import pipeline_js, pipeline_ports
+else:
+    _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+    if _SCRIPTS_DIR not in sys.path:
+        sys.path.insert(0, _SCRIPTS_DIR)
+    import pipeline_js  # type: ignore[import-not-found]
+    import pipeline_ports  # type: ignore[import-not-found]
+
+BLOCK_BEGIN = pipeline_js.BLOCK_BEGIN
+BLOCK_END = pipeline_js.BLOCK_END
+MAIN_BEGIN = pipeline_js.MAIN_BEGIN
+MAIN_END = pipeline_js.MAIN_END
+PROXY_FIELDS = pipeline_js.PROXY_FIELDS
+clean_nodes = pipeline_js.clean_nodes
+gen_group_js = pipeline_js.gen_group_js
+group_kind = pipeline_js.group_kind
+js_block_drift = pipeline_js.js_block_drift
+parse_managed_dialer = pipeline_js.parse_managed_dialer
+parse_managed_nodes = pipeline_js.parse_managed_nodes
+parse_managed_relay_group = pipeline_js.parse_managed_relay_group
+strip_managed = pipeline_js.strip_managed
+upsert_js_block = pipeline_js.upsert_js_block
+
+EASYTIER_CONFIG_PATH = pipeline_ports.EASYTIER_CONFIG_PATH
+RESERVED_INFRA_PORTS = pipeline_ports.RESERVED_INFRA_PORTS
+_collect_easytier_ports = pipeline_ports._collect_easytier_ports
+_is_localhost_port_busy = pipeline_ports._is_localhost_port_busy
+_yaml_load_fast = pipeline_ports._yaml_load_fast
+next_free_seq = pipeline_ports.next_free_seq
+_DEFAULT_EASYTIER_CONFIG_PATH = EASYTIER_CONFIG_PATH
 MANIFEST_PATH = PROJECT / "config" / "node_groups.yaml"
 NODES_YAML = PROJECT / "config" / "nodes.yaml"
 START_SH = PROJECT / "start.sh"
@@ -62,18 +94,6 @@ VERGE_DIR = Path.home() / "Library/Application Support/io.github.clash-verge-rev
 SCRIPT_JS = VERGE_DIR / "profiles" / "Script.js"
 MERGE_YAML = VERGE_DIR / "profiles" / "Merge.yaml"
 MIHOMO_SOCK = "/var/run/clash-verge-service/users/501/verge-mihomo.sock"
-BLOCK_BEGIN = "// >>> NODE-PIPELINE:{group}:v1"
-BLOCK_END = "// <<< NODE-PIPELINE:{group}:v1"
-MAIN_BEGIN = "// >>> NODE-PIPELINE:main-call:v1"
-MAIN_END = "// <<< NODE-PIPELINE:main-call:v1"
-# 2026-12-06 事故根修: easytier socks5(11080) / mesh-chain(11081) / port_forward
-# (11082-11089) 与控制面端口必须从桥核自动/手工分配段永久隔离, 防止 freebatch 等
-# 桥段跨过 11080-11082 造成抢占或 os error 98 导致 easytier 启动崩溃。
-RESERVED_INFRA_PORTS: frozenset[int] = (
-    frozenset(range(11080, 11090))
-    | frozenset({9100, 9101, 10801, 10880, 10882, 12222, 15888, 18610})
-)
-EASYTIER_CONFIG_PATH = Path("/personal/easytier/config.toml")
 PROBE_URL = "https://api.ipify.org"
 # ---- 三级判活阶梯 (§92 文档承诺落实, 2026-12-06) ----
 # 任一级探得合法出口 IP 即判「活」; 上一级失败 (网络不通 / 返回格式非法) 才降级:
@@ -88,8 +108,6 @@ LIVENESS_LADDER = (
     ("ip_api", "http://ip-api.com/line/?fields=query"),
     ("ipify", "https://api64.ipify.org"),
 )
-# 注入 mihomo 的白名单字段(其余 manifest 内部字段如 idx/exit_ip 不得外泄到运行时配置)
-PROXY_FIELDS = ("name", "type", "server", "port", "username", "password", "udp")
 TARGETS = [
     ("gstatic", "https://www.gstatic.com/generate_204", {"204"}),
     ("google", "https://www.google.com/generate_204", {"204"}),
@@ -324,26 +342,13 @@ def backup(path: Path, tag: str = "pipeline"):
 
 
 def js_check_or_rollback(path: Path, bak: Path | None):
-    """node --check 失败则从备份回滚并抛错 (防止坏 JS 部署到 Verge).
-
-    宿主没有 node 时 (如只跑 TetherPool 控制面的 Linux VPS, Verge/Script.js
-    是 Mac 侧的资源) 语法校验无从谈起, 跳过即可 — 不能让一次无害的部署
-    在文件已落盘后因为缺解释器而崩溃 (2026-11-12 huawei-vps 部署实测)。
-    """
-    import shutil
-    if shutil.which("node") is None:
-        log("  [js-check] ⚠️ 宿主无 node, 跳过语法校验 (非 Verge 宿主属预期)")
-        return
-    r = subprocess.run(["node", "--check", str(path)], capture_output=True, text=True)
-    if r.returncode != 0:
-        if bak and bak.exists():
-            bak.replace(path)  # 回滚(备份文件转移回原位)
-        else:
-            # 2026-11-19 review P2: 首次部署 (无备份可回滚) 时必须撤销本次写入,
-            # 否则坏 JS 留在 Verge profiles 里让整个 profile 加载失败
-            path.unlink(missing_ok=True)
-            log("  [js-check] 无历史备份 (首次部署) — 已撤销本次写入 (unlink)")
-        raise RuntimeError(f"node --check 失败, 已回滚: {r.stderr[:300]}")
+    """node --check 失败则从备份回滚并抛错 (实现已移至 pipeline_js.py)."""
+    return pipeline_js.js_check_or_rollback(
+        path,
+        bak,
+        _log_fn=log,
+        _run_fn=subprocess.run,
+    )
 
 
 def restart_tetherpool() -> bool:
@@ -363,141 +368,7 @@ def restart_verge_app(wait: float = 16.0):
     time.sleep(wait)
 
 
-# ---------------------------------------------------------------- JS generation
-
-def clean_nodes(group: dict) -> list[dict]:
-    """manifest 节点 → 注入 mihomo 的白名单字段对象 (gen 与 check 共用, 保证一致)."""
-    out = []
-    for n in group["nodes"]:
-        obj = {k: n[k] for k in PROXY_FIELDS if k in n}
-        obj["type"] = n.get("type", group.get("protocol", "http"))
-        obj["udp"] = False
-        out.append(obj)
-    return out
-
-
-def gen_group_js(group_name: str, group: dict) -> str:
-    nodes_js = ",\n      ".join(json.dumps(n, ensure_ascii=False) for n in clean_nodes(group))
-    dialer = json.dumps(group.get("dialer_proxy"), ensure_ascii=False)
-    # 2026-11-19 可用性根修: relay_group (fallback 组) —— 节点 dialer-proxy 指向组,
-    # mihomo 健康检查自动在候选中继间切换 (亚秒级, 无需外部 watchdog/重渲染)。
-    rg = group.get("relay_group") or None
-    relay_group = json.dumps(rg, ensure_ascii=False) if rg else "null"
-    inject = json.dumps(group.get("inject_into_groups", []), ensure_ascii=False)
-    legacy = json.dumps(group.get("legacy_groups_cleanup", []), ensure_ascii=False)
-    realized = group["bridge_ports"].get("realized", "")
-    fn = f"ensureNPGroup_{group_name}"
-    return f"""// >>> NODE-PIPELINE:{group_name}:v1
-// 由 scripts/node_pipeline.py 管理(managed block), 手改会被 import/heal 覆盖。
-// 设计: 中继(dialer-proxy 指向 fallback 组, mihomo 健康检查自动切换候选中继;
-// 无 relay_group 时退化为固定单节点; 候选全缺失时退直连防悬空引用)
-// + 节点注入现有组(不独立成组)。
-// TetherPool 桥接 listener 驻留在 Verge 冻结底座({realized}
-// → 本数组节点), Merge.yaml 内为同目标重建镜像(按代理去重, 勿重复加)。
-const NP_{group_name.upper()} = {{
-  dialerProxy: {dialer},
-  relayGroup: {relay_group},
-  injectIntoGroups: {inject},
-  legacyGroupsCleanup: {legacy},
-  nodes: [
-      {nodes_js}
-  ],
-}};
-
-function {fn}(config) {{
-  const spec = NP_{group_name.upper()};
-  const proxies = asArray(config.proxies);
-  const names = new Set(
-    proxies.map((proxy) => proxy?.name).filter(Boolean)
-  );
-
-  // 中继选择 (2026-11-19 可用性根修):
-  // 1) relayGroup 且候选存在 -> 创建/刷新 fallback 组, dialer 指向组名
-  //    (mihomo 健康检查自动在候选中继间切换, 无需外部 watchdog);
-  // 2) 否则退固定单节点 (旧语义);
-  // 3) 全部不存在 -> 直连 (防悬空引用炸配置)。
-  let dialer = null;
-  const groupsAll =
-    config["proxy-groups"] ||
-    (config["proxy-groups"] = []);
-  const rg = spec.relayGroup;
-  if (rg) {{
-    const avail = (rg.candidates || []).filter((c) => names.has(c));
-    if (avail.length > 0) {{
-      let g = groupsAll.find((x) => x?.name === rg.name);
-      if (!g) {{
-        groupsAll.push({{
-          name: rg.name,
-          type: rg.type || "fallback",
-          url: rg.url || "http://www.gstatic.com/generate_204",
-          interval: rg.interval || 300,
-          proxies: avail,
-        }});
-      }} else {{
-        g.type = rg.type || "fallback";
-        g.url = rg.url || "http://www.gstatic.com/generate_204";
-        g.interval = rg.interval || 300;
-        g.proxies = avail;
-      }}
-      dialer = rg.name;
-    }}
-  }}
-  if (!dialer && spec.dialerProxy && names.has(spec.dialerProxy)) {{
-    dialer = spec.dialerProxy;
-  }}
-
-  for (const base of spec.nodes) {{
-    const node = dialer
-      ? {{ ...base, "dialer-proxy": dialer }}
-      : {{ ...base }};
-    if (names.has(node.name)) {{
-      const idx = proxies.findIndex((p) => p?.name === node.name);
-      proxies[idx] = {{ ...proxies[idx], ...node }};
-    }} else {{
-      proxies.push(node);
-      names.add(node.name);
-    }}
-  }}
-  config.proxies = proxies;
-
-  // 注入现有组 (PROXY/AUTO/...), 幂等追加; 组不存在(其它 profile)则跳过
-  const groups =
-    config["proxy-groups"] ||
-    (config["proxy-groups"] = []);
-  for (const gname of spec.injectIntoGroups || []) {{
-    const g = groups.find((x) => x?.name === gname);
-    if (!g) continue;
-    const members = asArray(g.proxies);
-    const missing = spec.nodes
-      .map((n) => n.name)
-      .filter((n) => !members.includes(n));
-    if (missing.length > 0) {{
-      g.proxies = [...members, ...missing];
-    }}
-  }}
-
-  // 清理历史遗留的自建组 (改为注入现有组前遗留的空壳)
-  if ((spec.legacyGroupsCleanup || []).length > 0) {{
-    config["proxy-groups"] = groups.filter(
-      (g) => !spec.legacyGroupsCleanup.includes(g?.name)
-    );
-  }}
-}}
-// <<< NODE-PIPELINE:{group_name}:v1"""
-
-
-def group_kind(group: dict) -> str:
-    """组类型三态 (2026-11-18 mesh 宿主机收编):
-    - 'standalone': bridge_core.type=standalone-mihomo — Mac 本地独立桥核 (teleapi)
-    - 'mesh':       kind=mesh — EasyTier mesh 宿主机直连 socks5 (节点 host=mesh IP,
-                    无桥核/无 Verge/无 listener, check L4 = 远端拨测, heal 只同步 nodes.yaml)
-    - 'verge':      默认 — Clash Verge 注入组 (Script.js 托管块 + mihomo 活体)"""
-    if (group.get("bridge_core") or {}).get("type") == "standalone-mihomo":
-        return "standalone"
-    if group.get("kind") == "mesh":
-        return "mesh"
-    return "verge"
-
+# ---------------------------------------------------------------- JS generation (re-exported from pipeline_js)
 
 def mesh_ports(group: dict) -> list[int]:
     """mesh 组端口: 每节点自带 port (无 bridge_ports 桥接段概念)."""
@@ -573,124 +444,15 @@ def socks5_probe_dial(host: str, port: int, timeout: float = 4.0) -> tuple[bool,
 
 
 def gen_main_call_js(manifest: dict) -> str:
-    # standalone/mesh 组没有 ensureNPGroup_<name> 函数, 主调用块绝不能引用它
-    # (否则 JS ReferenceError 使整个宿主脚本失效, 连带 pigeonw 等受管组全灭)。
-    calls = "\n".join(
-        f"  ensureNPGroup_{gname}(config);" for gname, g in manifest["groups"].items()
-        if group_kind(g) == "verge")
-    return f"""{MAIN_BEGIN.format()}
-  // 节点流水线: 所有受管组(节点注入/中转/url-test)统一入口。
-{calls}
-{MAIN_END.format()}"""
-
-
-def strip_managed(script: str, begin: str, end: str) -> str:
-    """剥离全部受管区域(防御历史嵌套/孤儿标记), 返回无该区域的脚本."""
-    pat = re.compile(re.escape(begin) + r"\n?.*?" + re.escape(end) + r"\n*", re.S)
-    prev = None
-    while pat.search(script) and prev != script:
-        prev = script
-        script = pat.sub("", script, count=1)
-    orphan = {begin.strip(), end.strip()}
-    script = "\n".join(l for l in script.splitlines() if l.strip() not in orphan)
-    return re.sub(r"\n{3,}", "\n\n", script)
-
-
-def upsert_js_block(script: str, group_name: str, block: str) -> str:
-    """幂等替换托管块(先剥离全部旧区域再插入); 不存在时插到 Mihomo 节点兼容 段之前."""
-    script = strip_managed(script, BLOCK_BEGIN.format(group=group_name),
-                           BLOCK_END.format(group=group_name))
-    anchor = "// ==================== Mihomo 节点兼容 ===================="
-    if anchor in script:
-        return script.replace(anchor, block + "\n\n" + anchor, 1)
-    return script.rstrip() + "\n\n" + block + "\n"
+    return pipeline_js.gen_main_call_js(manifest, _group_kind_fn=group_kind)
 
 
 def upsert_main_call(script: str, manifest: dict) -> str:
-    script = strip_managed(script, MAIN_BEGIN, MAIN_END)
-    block = gen_main_call_js(manifest)
-    anchor = "  ensureHomeMeshNode(config);"
-    if anchor in script:
-        return script.replace(anchor, block + "\n" + anchor, 1)
-    raise RuntimeError("main() 注入锚点缺失(ensureHomeMeshNode)")
-
-
-# ---------------------------------------------------------------- 托管块解析 (check/heal 共用)
-
-def parse_managed_nodes(script: str, group_name: str) -> list[dict] | None:
-    """解析托管块 nodes 数组 (每行一个 json.dumps 对象). 缺块返回 None, 解析失败抛错."""
-    begin = BLOCK_BEGIN.format(group=group_name)
-    end = BLOCK_END.format(group=group_name)
-    if begin not in script or end not in script:
-        return None
-    body = script.split(begin, 1)[1].split(end, 1)[0]
-    objs = []
-    for line in body.splitlines():
-        line = line.strip().rstrip(",")
-        if line.startswith("{") and line.endswith("}"):
-            objs.append(json.loads(line))
-    if not objs:
-        raise RuntimeError(f"managed block {group_name} nodes 解析为空")
-    return objs
-
-
-def parse_managed_dialer(script: str, group_name: str) -> tuple[object, bool]:
-    """托管块内的 dialerProxy 值. 返回 (值, 块是否存在); 值 None=直连(null)."""
-    begin = BLOCK_BEGIN.format(group=group_name)
-    end = BLOCK_END.format(group=group_name)
-    i = script.find(begin)
-    if i < 0:
-        return None, False
-    j = script.find(end, i)
-    if j < 0:
-        return None, False
-    m = re.search(r"^\s*dialerProxy:\s*(.+?)\s*,?\s*$", script[i:j], re.M)
-    if not m:
-        return None, True
-    val = m.group(1)
-    return (None if val == "null" else json.loads(val)), True
-
-
-def js_block_drift(group_name: str, group: dict, script: str) -> list[str]:
-    """托管块与 manifest 期望(clean_nodes)的全字段对比. 返回漂移节点名列表(空=一致).
-
-    dialerProxy 一并纳入 (教训 2026-11-19: 中继割接只改 manifest 的 dialer_proxy,
-    节点字段全不变, 旧检测漏报导致 heal 静默空转, 只能 --force-js 兜底).
-    """
-    deployed = parse_managed_nodes(script, group_name)
-    if deployed is None:
-        return [f"<block-missing:{group_name}>"]
-    expected = clean_nodes(group)
-    dep_by = {o.get("name"): o for o in deployed}
-    drift = []
-    for exp in expected:
-        dep = dep_by.get(exp["name"])
-        if dep is None or {k: v for k, v in dep.items()} != exp:
-            drift.append(exp["name"])
-    cur_dialer, found = parse_managed_dialer(script, group_name)
-    if found and cur_dialer != group.get("dialer_proxy"):
-        drift.append("<dialer-proxy>")
-    cur_rg, rg_found = parse_managed_relay_group(script, group_name)
-    if rg_found and cur_rg != (group.get("relay_group") or None):
-        drift.append("<relay-group>")
-    return drift
-
-
-def parse_managed_relay_group(script: str, group_name: str) -> tuple[object, bool]:
-    """托管块内的 relayGroup 对象 (fallback 中继组定义). 返回 (值, 块是否存在)."""
-    begin = BLOCK_BEGIN.format(group=group_name)
-    end = BLOCK_END.format(group=group_name)
-    i = script.find(begin)
-    if i < 0:
-        return None, False
-    j = script.find(end, i)
-    if j < 0:
-        return None, False
-    m = re.search(r"^\s*relayGroup:\s*(.+?)\s*,?\s*$", script[i:j], re.M)
-    if not m:
-        return None, True
-    val = m.group(1)
-    return (None if val == "null" else json.loads(val)), True
+    return pipeline_js.upsert_main_call(
+        script,
+        manifest,
+        _gen_main_call_fn=gen_main_call_js,
+    )
 
 
 # ---------------------------------------------------------------- check
@@ -937,63 +699,12 @@ def cmd_verify(args):
 
 # ---------------------------------------------------------------- import
 
-def _yaml_load_fast(path: Path) -> dict:
-    """优先使用 libyaml CSafeLoader 解析大 YAML (huawei-bridge 3800+ listeners ~30ms)."""
-    loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
-    with open(path, encoding="utf-8") as f:
-        return yaml.load(f, Loader=loader) or {}
-
-
-def _collect_easytier_ports(easytier_toml: Path | None = None) -> set[int]:
-    """解析 easytier config.toml 中的本机监听端口 (socks5_proxy / rpc_portal / port_forward.bind_addr)."""
-    path = easytier_toml
-    if path is None or not path.exists():
-        return set()
-    ports: set[int] = set()
-    port_re = re.compile(r'^(?:socks5_proxy|rpc_portal|bind_addr)\s*=.*?:(\d+)"')
-    for raw in path.read_text(encoding="utf-8", errors="ignore").splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#"):
-            continue
-        m = port_re.match(line)
-        if m:
-            ports.add(int(m.group(1)))
-    return ports
-
-
 def _collect_bridge_yaml_ports(config_dir: Path, exclude_group: str = "") -> set[int]:
-    """扫描所有 *-bridge.yaml 的 listener 端口 (涵盖未登记在 node_groups.yaml 的 huawei 等池)."""
-    if not config_dir or not config_dir.exists():
-        return set()
-    ports: set[int] = set()
-    skip_name = f"{exclude_group}-bridge.yaml" if exclude_group else ""
-    for path in sorted(config_dir.glob("*-bridge.yaml")):
-        if skip_name and path.name == skip_name:
-            continue
-        try:
-            data = _yaml_load_fast(path)
-        except Exception:  # noqa: BLE001
-            continue
-        for item in data.get("listeners") or []:
-            if isinstance(item, dict) and item.get("port"):
-                try:
-                    ports.add(int(item["port"]))
-                except (TypeError, ValueError):
-                    pass
-    return ports
-
-
-def _is_localhost_port_busy(port: int) -> bool:
-    """无 SO_REUSEADDR 实测 127.0.0.1 TCP/UDP 端口是否已被占用."""
-    for sock_type in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
-        s = socket.socket(socket.AF_INET, sock_type)
-        try:
-            s.bind(("127.0.0.1", port))
-        except OSError:
-            return True
-        finally:
-            s.close()
-    return False
+    return pipeline_ports._collect_bridge_yaml_ports(
+        config_dir,
+        exclude_group=exclude_group,
+        _yaml_loader=_yaml_load_fast,
+    )
 
 
 def collect_blocked_ports(
@@ -1004,27 +715,16 @@ def collect_blocked_ports(
     reserved_ports=None,
     easytier_toml: Path | None = EASYTIER_CONFIG_PATH,
 ) -> set[int]:
-    """汇总全部不可分配端口 = manifest 声明/实际段 + 基础设施保留段 + easytier + 现存 *-bridge.yaml."""
-    blocked: set[int] = set(RESERVED_INFRA_PORTS if reserved_ports is None else reserved_ports)
-    for gname, g in (manifest.get("groups") or {}).items():
-        if exclude_group and gname == exclude_group:
-            continue
-        bp = g.get("bridge_ports") or {}
-        for key in ("declared", "realized"):
-            val = str(bp.get(key) or "").strip()
-            if val and "-" in val:
-                lo, hi = val.split("-", 1)
-                blocked.update(range(int(lo), int(hi) + 1))
-        for port in (bp.get("realized_map") or {}).values():
-            try:
-                blocked.add(int(port))
-            except (TypeError, ValueError):
-                pass
-    if easytier_toml is not None:
-        blocked.update(_collect_easytier_ports(easytier_toml))
-    if config_dir is not None:
-        blocked.update(_collect_bridge_yaml_ports(config_dir, exclude_group=exclude_group))
-    return blocked
+    resolved_et = EASYTIER_CONFIG_PATH if easytier_toml is _DEFAULT_EASYTIER_CONFIG_PATH else easytier_toml
+    return pipeline_ports.collect_blocked_ports(
+        manifest,
+        config_dir=config_dir,
+        exclude_group=exclude_group,
+        reserved_ports=RESERVED_INFRA_PORTS if reserved_ports is None else reserved_ports,
+        easytier_toml=resolved_et,
+        _easytier_collector=_collect_easytier_ports,
+        _bridge_collector=_collect_bridge_yaml_ports,
+    )
 
 
 def validate_port_range(
@@ -1037,16 +737,18 @@ def validate_port_range(
     easytier_toml: Path | None = EASYTIER_CONFIG_PATH,
     check_live: bool = False,
 ) -> list[int]:
-    """检查给定端口列表与保留/已用/实绑端口的冲突, 返回排序后的冲突端口."""
-    blocked = collect_blocked_ports(
+    resolved_et = EASYTIER_CONFIG_PATH if easytier_toml is _DEFAULT_EASYTIER_CONFIG_PATH else easytier_toml
+    return pipeline_ports.validate_port_range(
+        ports,
         manifest,
         config_dir=config_dir,
         exclude_group=exclude_group,
-        reserved_ports=reserved_ports,
-        easytier_toml=easytier_toml,
+        reserved_ports=RESERVED_INFRA_PORTS if reserved_ports is None else reserved_ports,
+        easytier_toml=resolved_et,
+        check_live=check_live,
+        _blocked_collector=collect_blocked_ports,
+        _port_busy_fn=_is_localhost_port_busy,
     )
-    conflicts = [p for p in ports if p in blocked or (check_live and _is_localhost_port_busy(p))]
-    return sorted(set(conflicts))
 
 
 def next_free_ports(
@@ -1060,38 +762,19 @@ def next_free_ports(
     easytier_toml: Path | None = EASYTIER_CONFIG_PATH,
     check_live: bool = False,
 ) -> list[int]:
-    """从 base_port 起寻找最低连续空闲窗口, 自动绕过保留段/已用桥段/easytier/实占端口."""
-    if count <= 0:
-        return []
-    blocked = collect_blocked_ports(
+    resolved_et = EASYTIER_CONFIG_PATH if easytier_toml is _DEFAULT_EASYTIER_CONFIG_PATH else easytier_toml
+    return pipeline_ports.next_free_ports(
         manifest,
+        count,
+        base_port=base_port,
         config_dir=config_dir,
         exclude_group=exclude_group,
-        reserved_ports=reserved_ports,
-        easytier_toml=easytier_toml,
+        reserved_ports=RESERVED_INFRA_PORTS if reserved_ports is None else reserved_ports,
+        easytier_toml=resolved_et,
+        check_live=check_live,
+        _blocked_collector=collect_blocked_ports,
+        _port_busy_fn=_is_localhost_port_busy,
     )
-    cand = base_port
-    limit = 65535 - count + 1
-    while cand <= limit:
-        conflict_offset = -1
-        for offset in range(count):
-            port = cand + offset
-            if port in blocked or (check_live and _is_localhost_port_busy(port)):
-                conflict_offset = offset
-                break
-        if conflict_offset == -1:
-            return list(range(cand, cand + count))
-        cand += conflict_offset + 1
-    raise SystemExit(f"[-] 无法为 {count} 个节点分配连续可用端口 (base={base_port})")
-
-
-def next_free_seq(nodes_yaml: dict, manifest: dict) -> int:
-    """tether 注册名 seq 起始 = 已用最大 seq + 1 (扫描 nodes.yaml 的 clash-NNN-*)."""
-    seqs = [int(m.group(1)) for n in nodes_yaml.get("nodes", [])
-            if (m := re.match(r"clash-(\d+)-", str(n.get("name", ""))))]
-    for g in manifest["groups"].values():
-        seqs.append(int(g.get("tether_seq_start", 0)))
-    return (max(seqs) + 1) if seqs else 52
 
 
 def cmd_import(args):

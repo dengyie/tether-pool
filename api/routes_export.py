@@ -1,0 +1,254 @@
+"""
+api/routes_export.py - Binding epoch, grok2api/clash export, and OpenMetrics routes.
+
+No `api.server` import: `build_export_router(state)` reads `storage`,
+`metrics_collector`, `_EXPORT_CHANGES_CAP`, `_EXPORT_RELAY_HOST`, and
+`_EXPORT_RELAY_PORT` dynamically from `state` per request.
+"""
+
+import urllib.parse
+from typing import Any, Dict, Optional
+
+from fastapi import APIRouter, Query
+from fastapi.responses import PlainTextResponse
+
+from core.models import ProxyNode
+from core.quality import IPQualityEvaluator
+
+# Clash 客户端订阅导出 (2026-12-03, mihomo-suite ip-pool-import.py 消费):
+# 每次拉取都应得到同一批"最优节点"的稳定视图, 因此排序必须确定性 ——
+# score 降序为主键, name 升序做同分 tie-break。默认上限 _EXPORT_CLASH_DEFAULT_LIMIT
+# 控制注入 clash 站的节点规模; 0 节点是正常的池级状态 (如刷新轮探活失败),
+# 上游空载荷语义由调用方 (HTTP 200 + count=0) 自行处理, 不视为服务端错误。
+# 🔴 2026-12-04 口径裁定 (用户): 导出排序不用 provenance —— 自建/原生节点用户
+# 自行维护, clash 订阅只看 延迟+稳定性+出口验真-欺诈 (归一化 0-100, 见
+# IPQualityEvaluator.export_score)。池内 quality_score (含 provenance) 仅供
+# 分池/绑定消费, 两套分数严禁混用。
+_EXPORT_CLASH_DEFAULT_LIMIT = 30
+_EXPORT_CLASH_MAX_LIMIT = 100
+_EXPORT_CLASH_DEFAULT_MIN_SCORE = 70
+
+
+def _encode_pinned_node(name: str) -> str:
+    """dunder pinned 凭据编码契约 (2026-12-04): quote 全量转义 + `_`→%5F。
+
+    编码值内不含字面 `_` 与 `__`, 网关 parse_proxy_credentials 按
+    `__`/`node_` 前缀切分时, 含 `__`/`%`/空格/`_` 的节点名不会被提前截断;
+    网关侧对 pinned_node 做 unquote 还原 (导出↔网关双向契约)。"""
+    return urllib.parse.quote(name, safe="").replace("_", "%5F")
+
+
+def _clash_export_key(n: ProxyNode) -> int:
+    """消费侧评分: 无 provenance, 单源 IPQualityEvaluator.export_score。"""
+    return IPQualityEvaluator.export_score(
+        latency_ms=n.latency_ms,
+        status=n.status,
+        consecutive_failures=n.consecutive_failures,
+        exit_ip=n.exit_ip,
+    )
+
+
+def _binding_reason_breakdown(changes) -> Dict[str, int]:
+    breakdown: Dict[str, int] = {}
+    for change in changes:
+        breakdown[change.reason] = breakdown.get(change.reason, 0) + 1
+    return breakdown
+
+
+def build_export_router(state: Any) -> APIRouter:
+    router = APIRouter()
+
+    @router.get("/v1/bindings/epoch")
+    def get_bindings_epoch(service: str = Query("default", min_length=1)):
+        """
+        R5(b): current monotonic binding epoch for a service.
+
+        Downstreams poll this cheaply; when `epoch` differs from the value they last
+        reconciled they pull `GET /v1/export/grok2api?since_epoch=N` for the delta.
+        This replaces "import once and trust it forever", the pattern that let 511
+        grok2api accounts keep dialling mesh-nl after the host was gone.
+        """
+        info = state.storage.get_binding_epoch(service)
+        if info is None:
+            return {"service": service, "epoch": 0, "changed_at": None, "last_change_reason": None}
+        return info
+
+    @router.get("/v1/export/grok2api")
+    def export_grok2api(
+        since_epoch: Optional[int] = Query(
+            None, ge=0,
+            description="When set, return only the bindings that moved after this epoch"
+        )
+    ):
+        """Export healthy nodes formatted for grok2api egress node injection.
+
+        With `since_epoch=N` the response carries only accounts whose binding moved since epoch
+        N (mapped to their *current* node, not the intermediate hop) plus the current epoch, so
+        a downstream can reconcile incrementally instead of doing a one-time static import.
+        """
+        storage = state.storage
+        if since_epoch is not None:
+            service = "grok2api"
+            snapshot = storage.get_binding_delta_snapshot(
+                service, since_epoch, state._EXPORT_CHANGES_CAP
+            )
+            changes = snapshot["changes"]
+            # 末条变更定归属 (2026-11-22 review P1): 同账号在本页内可同时出现 move 与
+            # delete 行 (先 rebind 后配额回收), 若按"先到先得"去重, delete-after-move
+            # 会让下游保留幽灵绑定。变更流按 epoch,id 升序, 每账号取末条决定归属。
+            final_by_account: Dict[str, object] = {}
+            for change in changes:
+                final_by_account[change.account_id] = change
+            assignments = {}
+            deletions = []
+            for acc, change in final_by_account.items():
+                if change.to_node is None:
+                    deletions.append(acc)
+                    continue
+                alloc = snapshot["allocations"].get(acc)
+                node = snapshot["nodes"].get(alloc["node_name"]) if alloc else None
+                if not node:
+                    deletions.append(acc)
+                    continue
+                assignments[acc] = {
+                    "name": node.name,
+                    "url": f"socks5://{node.host}:{node.port}",
+                    "region": node.region,
+                    "egress_type": node.egress_type,
+                    "exit_ip": node.exit_ip or ""
+                }
+            nodes = []
+            seen_nodes = set()
+            for assignment in assignments.values():
+                if assignment["name"] not in seen_nodes:
+                    seen_nodes.add(assignment["name"])
+                    nodes.append(assignment)
+            return {
+                "count": len(assignments),
+                "truncated": snapshot["truncated"],
+                "has_more": snapshot["has_more"],
+                # 四轮 review S3: since_epoch 早于保留窗 (下游离线超过 prune 保留期)
+                # 时 delta 为空但游标会静默跳到 current_epoch —— 这里显式告知下游
+                # 必须全量冷启动 (不带 since_epoch 重拉) 重建镜像, 不可信任空 delta。
+                "gap": snapshot["gap"],
+                "nodes": nodes,
+                "assignments": assignments,
+                "deletions": deletions,
+                "epoch": snapshot["epoch"],
+                "since_epoch": since_epoch,
+                "changed_at": snapshot["changed_at"],
+                "last_change_reason": changes[-1].reason if changes else None,
+                "reason_breakdown": _binding_reason_breakdown(changes),
+            }
+
+        nodes = storage.list_nodes(status="healthy")
+        if not nodes:
+            nodes = storage.list_nodes()  # fallback
+
+        egress_nodes = []
+        for n in nodes:
+            egress_nodes.append({
+                "name": n.name,
+                "url": f"socks5://{n.host}:{n.port}",
+                "region": n.region,
+                "egress_type": n.egress_type,
+                "exit_ip": n.exit_ip or ""
+            })
+        return {"count": len(egress_nodes), "nodes": egress_nodes}
+
+    @router.get("/v1/export/clash")
+    def export_clash(
+        limit: int = Query(_EXPORT_CLASH_DEFAULT_LIMIT, ge=1, le=_EXPORT_CLASH_MAX_LIMIT,
+                           description="Max nodes returned (best-score first)"),
+        min_score: int = Query(_EXPORT_CLASH_DEFAULT_MIN_SCORE, ge=0, le=100,
+                               description="Minimum export_score (provenance-free) to be exported"),
+        region: Optional[str] = Query(None, description="Optional exact region filter"),
+    ):
+        """Export the best healthy pool nodes as pinned relay Clash entries.
+
+        Consumers (ip-pool-import.py) poll this to mirror a bounded, deduplicated
+        set of top-quality nodes into their Clash configs. Only `healthy` nodes
+        at or above `min_score` (provenance-free export_score: latency +
+        stability + exit_ip - fraud) are considered; ties break by name so the
+        output is stable across polls.
+
+        2026-12-05 起 pinned 中继契约 (§83): 设 IP_POOL_EXPORT_RELAY_HOST 后,
+        每条导出改写为 type=http / server=<relay host>:<relay port> 的网关入口,
+        username=clash-export__node_<quote(名)+_%5F> 钉住凭据; 真实出口 password
+        由可信 importer 从 /etc/ip-pool-secrets.env 本地注入 (不随 API 传输)。
+        pinned 请求在网关 fail-closed 503, 绝不替换出口 —— 消费方无需也不允许
+        直连节点原 server (原 server 可能仅 mesh 内可达)。
+        """
+        nodes = state.storage.list_nodes(status="healthy")
+        if region:
+            nodes = [n for n in nodes if n.region == region]
+        # 去重: 同一 (host, port) 端点只导出一次 (score 最高的那条代表它)。
+        # 池内存在多 listener 共享端点的登记形态, 直接展开会给 clash 站灌重复代理。
+        best_by_endpoint: Dict[tuple, ProxyNode] = {}
+        for n in nodes:
+            escore = _clash_export_key(n)
+            if escore < min_score:
+                continue
+            key = (n.host, n.port)
+            prev = best_by_endpoint.get(key)
+            if prev is None or (escore, n.name) > (_clash_export_key(prev), prev.name):
+                best_by_endpoint[key] = n
+        ranked = sorted(
+            best_by_endpoint.values(),
+            key=lambda n: (-_clash_export_key(n), n.name),
+        )
+        selected = ranked[:limit]
+        relay_host = state._EXPORT_RELAY_HOST
+        relay_port = state._EXPORT_RELAY_PORT
+        proxies = []
+        for n in selected:
+            server_addr = n.host
+            port_num = n.port
+            proxy_type = "socks5"
+            username_val = None
+            udp_val = True
+
+            if relay_host:
+                # 改写为中继网关出口: server 指向 relay host (如 tebi mesh IP),
+                # port 指向网关 :9101, type=http (网关入站协议), 用户名是纯路由
+                # 元数据 (dunder node_ 钉住凭据, 节点名经 _encode_pinned_node 编码)。
+                # 密码绝不出口 (2026-12-04 口径): 导出体不含 GATEWAY_PASSWORD,
+                # 由 tebi 受信任 import 侧本地读取 secret 补入; udp=false (网关
+                # HTTP 入站不承载 UDP relay)。
+                server_addr = relay_host
+                port_num = relay_port
+                proxy_type = "http"
+                username_val = f"clash-export__node_{_encode_pinned_node(n.name)}"
+                udp_val = False
+
+            proxy_entry = {
+                "name": n.name,
+                "type": proxy_type,
+                "server": server_addr,
+                "port": port_num,
+                "udp": udp_val,
+                "score": _clash_export_key(n),
+                "region": n.region,
+                "tier": n.tier,
+            }
+            if username_val:
+                proxy_entry["username"] = username_val
+            proxies.append(proxy_entry)
+        return {
+            "count": len(proxies),
+            "truncated": len(ranked) > len(selected),
+            "total_qualified": len(ranked),
+            "min_score": min_score,
+            "limit": limit,
+            "proxies": proxies,
+        }
+
+    @router.get("/metrics", response_class=PlainTextResponse)
+    def get_metrics():
+        """Prometheus OpenMetrics exporter with low-cardinality labels"""
+        return PlainTextResponse(
+            content=state.metrics_collector.generate_metrics(),
+            media_type="text/plain; version=0.0.4; charset=utf-8"
+        )
+
+    return router

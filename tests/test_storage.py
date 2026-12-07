@@ -100,14 +100,13 @@ def test_leases_persistence(temp_storage):
     )
     temp_storage.upsert_node(node)
 
-    lease = temp_storage.set_lease("account_alpha", "test-india-01")
-    assert lease.account_id == "account_alpha"
-    assert lease.node_name == "test-india-01"
+    temp_storage.batch_save_allocations([("default", "account_alpha", "test-india-01", "2026-11-04T00:00:00")])
 
-    fetched = temp_storage.get_lease("account_alpha")
+    fetched = temp_storage.get_allocation("default", "account_alpha")
     assert fetched is not None
-    assert fetched.node_name == "test-india-01"
-    assert fetched.proxy_url == "socks5h://10.144.144.5:10881"
+    assert fetched["account_id"] == "account_alpha"
+    assert fetched["node_name"] == "test-india-01"
+    assert f"{fetched['protocol']}://{fetched['host']}:{fetched['port']}" == "socks5h://10.144.144.5:10881"
 
 
 def test_pool_stats(temp_storage):

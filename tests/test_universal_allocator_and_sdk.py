@@ -333,6 +333,6 @@ def test_anonymous_request_does_not_persist_lease(temp_storage, warp_100_nodes):
     assert lease is not None
     assert lease.account_id == "anon_a1b2c3d4"
 
-    # Must NOT exist in database leases table
-    db_lease = temp_storage.get_lease("anon_a1b2c3d4")
+    # Must NOT exist in database account_allocations table
+    db_lease = temp_storage.get_allocation("default", "anon_a1b2c3d4")
     assert db_lease is None

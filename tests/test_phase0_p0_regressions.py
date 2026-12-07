@@ -56,7 +56,7 @@ def test_router_fast_path_1a_evicts_cn_binding_for_muse2api(storage):
 def test_router_fast_path_1b_legacy_lease_evicts_cn_for_muse2api(storage):
     _mk(storage, "cn-legacy", region="cn", port=10001)
     _mk(storage, "sg-safe", region="singapore", port=10002, exit_ip="45.1.1.2")
-    storage.set_lease("acc-cn-1b", "cn-legacy")
+    storage.batch_save_allocations([("default", "acc-cn-1b", "cn-legacy", "2026-11-12T00:00:00")])
 
     router = Router(storage)
     lease = router.acquire_for_account("acc-cn-1b", service="muse2api", egress_type=None, region=None)

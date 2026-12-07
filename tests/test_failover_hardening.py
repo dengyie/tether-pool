@@ -334,7 +334,7 @@ def test_r3_domain_rehome_is_one_atomic_batch_with_reason(storage):
         ("grok2api", f"acct-{i}", mesh_nodes[i % 2].name, "2026-11-07T00:00:00")
         for i in range(4)
     ])
-    storage.set_lease("lease-only", mesh_nodes[0].name)
+    storage.batch_save_allocations([("default", "lease-only", mesh_nodes[0].name, "2026-11-07T00:00:00")])
 
     isolator = FailureDomainIsolator(storage, router, trip_policy="any")
     assert isolator.report_unreachable(mesh_nodes[0].name, confirmed_dead=True)["action"] == "isolated"
@@ -343,9 +343,9 @@ def test_r3_domain_rehome_is_one_atomic_batch_with_reason(storage):
              if c.reason == "domain_rehome"]
     assert len(moves) == 4
 
-    # Lease-only account got adopted and moved, not orphaned on the dead host.
+    # Default-namespace account got moved, not orphaned on the dead host.
     assert storage.get_allocation("default", "lease-only") is not None
-    assert storage.get_lease("lease-only").node_name != mesh_nodes[0].name
+    assert storage.get_allocation("default", "lease-only")["node_name"] != mesh_nodes[0].name
 
 
 def test_r4_monitor_ignores_loopback_and_unobserved_hosts(storage):

@@ -4,8 +4,6 @@ Transparently maps client requests to sticky EasyTier SOCKS5 exits based on head
 """
 
 import asyncio
-import ipaddress
-import base64
 import collections
 import logging
 import os
@@ -15,7 +13,6 @@ import socket
 import struct
 import time
 import urllib.parse
-import uuid
 from typing import Optional, Tuple, Dict, Any
 
 # Ensure project root is in sys.path
@@ -55,6 +52,22 @@ from gateway.metrics_collector import (  # noqa: F401
     _is_db_lock_error,
 )
 from gateway.target_health_probe import TargetHealthProbeLoop  # noqa: F401
+from gateway.errors import (  # noqa: F401
+    MESH_NETWORK,
+    ERR_POOL_EXHAUSTED,
+    ERR_BINDING_REHOMED,
+    ERR_NO_HEALTHY_TARGET,
+    NoPoolNodesError,
+    MeshChainUnreachableError,
+    UpstreamFailoverError,
+    _is_conn_refused,
+    _is_mesh_host,
+    _decode_basic_userpass,
+    _escape_label,
+    _sanitize_log_field,
+    _safe_log_target,
+)
+from gateway.headers import extract_routing_headers  # noqa: F401
 
 
 DEFAULT_GATEWAY_HOST = os.environ.get("GATEWAY_HOST", "127.0.0.1")
@@ -82,7 +95,6 @@ GATEWAY_ATTEMPT_TIMEOUT = float(os.environ.get("GATEWAY_ATTEMPT_TIMEOUT", "2.0")
 # 应急桥会静默出错误区域的出口。mesh 节点改走本地 chain 网关 (节点名做
 # SOCKS5 用户名, 与 prober 同款), 三条旧腿全部跳过。与 prober 共用
 # IP_POOL_MESH_NETWORK / IP_POOL_MESH_CHAIN_PROXY。
-MESH_NETWORK = ipaddress.ip_network(os.environ.get("IP_POOL_MESH_NETWORK", "10.144.144.0/24"))
 _MESH_CHAIN_PROXY = os.environ.get("IP_POOL_MESH_CHAIN_PROXY", "127.0.0.1:11081")
 _MESH_CHAIN_HOST, _, _MESH_CHAIN_PORT = _MESH_CHAIN_PROXY.rpartition(":")
 MESH_CHAIN_HOST = _MESH_CHAIN_HOST or "127.0.0.1"
@@ -98,15 +110,6 @@ MESH_CHAIN_TIMEOUT = float(os.environ.get("IP_POOL_MESH_CHAIN_TIMEOUT", "4.0"))
 SUPPRESS_MESH_FEEDBACK = os.environ.get("GATEWAY_SUPPRESS_MESH_FEEDBACK", "0").strip() not in ("0", "false", "no")
 
 
-def _is_mesh_host(host: Optional[str]) -> bool:
-    """True when the node lives on the mesh network (no direct route from tebi)."""
-    if not host:
-        return False
-    try:
-        return ipaddress.ip_address(host) in MESH_NETWORK
-    except ValueError:
-        return False
-
 # R4: EasyTier peer-table monitoring (whole-host fast detection).
 EASYTIER_MONITOR_ENABLED = os.environ.get("EASYTIER_MONITOR_ENABLED", "1").strip() not in ("0", "false", "no")
 # 2026-12-05 性能 review: `easytier-cli peer` 单次实测 347~611ms CPU (RPC + 表格
@@ -117,10 +120,6 @@ EASYTIER_SCAN_INTERVAL_SEC = float(os.environ.get("EASYTIER_SCAN_INTERVAL_SEC", 
 
 # How long the surviving direction may keep draining after the opposite side EOFs.
 
-# R6 error semantics, consumed by downstreams to decide whether to retry.
-ERR_POOL_EXHAUSTED = "pool_exhausted"
-ERR_BINDING_REHOMED = "binding_rehomed"
-ERR_NO_HEALTHY_TARGET = "no_healthy_target"
 
 
 # 2026-12-05 锁抖动窄域重试: 探活/刷新区并发写时 SQLite "database is locked"/
@@ -161,71 +160,8 @@ async def _to_thread_lock_safe(func, *args, **kwargs):
                 continue
             raise
 
-def _decode_basic_userpass(raw: str) -> str:
-    """Proxy-Authorization "Basic <b64>" 凭据段的共享解码 (b64 + utf-8/replace)。
-
-    _password_ok / _extract_routing_headers / handle_client(presented_user)
-    三处同款解码收敛于此 (2026-12-06 顺手收口)。解码失败抛原始异常
-    (binascii.Error 等) 不在此兜底 —— 各调用方失败语义不同 (False /
-    warning+匿名 / "<b64-error>"); "basic " 前缀检查同样留在调用方
-    (缺前缀 ≠ 坏 b64, 且 routing 路径缺前缀是静默跳过而非告警)。"""
-    return base64.b64decode(raw[6:].strip()).decode("utf-8", "replace")
-
 # Routing metadata consumed by the gateway itself; never forwarded to origins.
 logger = logging.getLogger("tetherpool.gateway")
-
-
-class NoPoolNodesError(RuntimeError):
-    """No usable node in the pool: a capacity condition (503), not an upstream fault."""
-
-
-class MeshChainUnreachableError(RuntimeError):
-    """本地 mesh chain 网关 (MESH_CHAIN_HOST:PORT) 本身不可达 (ConnectionRefused)。
-
-    这是 chain 单点故障而非节点故障: chain 进程挂掉时**所有** mesh 节点的拨号
-    都会同样 ConnectionRefused (Errno 111/61), 逐节点写库会把整个 mesh 舰队
-    误标 dead。调用方必须单独识别本异常并跳过节点级 DB 反馈 (探活写 /
-    isolator.report_unreachable / 熔断 rehome), 只计数 + 换下一节点; 健康判定
-    留给 prober, 等 chain 进程恢复。仅 ConnectionRefused 归入此类 ——
-    timeout / 其他 OSError 仍是真实的节点级信号, 照常反馈。"""
-
-
-def _is_conn_refused(exc: BaseException) -> bool:
-    """ConnectionRefused 判定 (含 asyncio/OSError 包装形态)。
-
-    ConnectionRefusedError 在 Linux/macOS 均是 OSError 子类, 但经 asyncio
-    传输层包装后可能退化为带 errno 的裸 OSError —— errno 111 (Linux
-    ECONNREFUSED) / 61 (macOS ECONNREFUSED) 都算。"""
-    if isinstance(exc, ConnectionRefusedError):
-        return True
-    return isinstance(exc, OSError) and getattr(exc, "errno", None) in (111, 61)
-
-
-class UpstreamFailoverError(Exception):
-    """
-    Retry budget exhausted for this request (R6).
-
-    Carries the machine-readable `code` the gateway puts in `X-TetherPool-Error` so a
-    downstream can distinguish "the whole pool is full" (shed load) from "your account's
-    binding was dead and has now moved, retry once" (retry immediately) without parsing
-    prose out of the response body.
-    """
-
-    def __init__(self, code: str, message: str, retry: Optional[int] = None):
-        super().__init__(message)
-        self.code = code
-        self.message = message
-        self.retry = retry
-
-    @property
-    def http_status(self) -> int:
-        if self.code == ERR_BINDING_REHOMED:
-            return 502
-        return 503
-
-    @property
-    def http_reason(self) -> str:
-        return "Bad Gateway" if self.http_status == 502 else "Service Unavailable"
 
 
 class ForwardProxyGateway:
@@ -460,35 +396,9 @@ class ForwardProxyGateway:
         (快照逻辑已移至 gateway/metrics_collector.py, 本方法仅委托。)"""
         return self._ensure_metrics_collector().relay_summary()
 
-    @staticmethod
-    def _escape_label(value: str) -> str:
-        """Prometheus exposition-format label escaping (review #5): account_id
-        来自客户端头, 未转义的 \" 与 \\n 可注入任意 metric 行毒化抓取。"""
-        return value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
-
-    @staticmethod
-    def _sanitize_log_field(value: str, cap: int = 40) -> str:
-        """pre-auth 可控输入的日志安全过滤: 不可打印字符替 '?', 截断到 cap。
-        防日志伪造 (注入 \n 伪造日志行) 与超长 UA 刷日志体积。空串返回 '<none>'。"""
-        cleaned = "".join(ch if ch.isprintable() else "?" for ch in value)[:cap]
-        return cleaned or "<none>"
-
-    @staticmethod
-    def _safe_log_target(target: str) -> str:
-        """Keep auth diagnostics to a redacted host/port, never URL credentials or query.
-        2026-12-05: 补 printable 过滤 (注释声称 printable 但实现没有 —— target 可含
-        控制字符注入日志行), 与 user/ua 字段同规。"""
-        try:
-            parsed = urllib.parse.urlsplit(target)
-            if parsed.hostname:
-                host = parsed.hostname
-                port = parsed.port
-                return ForwardProxyGateway._sanitize_log_field(
-                    f"{host}:{port}" if port else host, cap=80)
-            return ForwardProxyGateway._sanitize_log_field(
-                target.split("?", 1)[0].split("#", 1)[0], cap=80)
-        except (ValueError, UnicodeError):
-            return "<invalid-target>"
+    _escape_label = staticmethod(_escape_label)
+    _sanitize_log_field = staticmethod(_sanitize_log_field)
+    _safe_log_target = staticmethod(_safe_log_target)
 
     def _ensure_auth_tracker(self) -> AuthRejectTracker:
         """聚合器接线 (惰性: 兼容测试 __new__ 裸实例, 正常路径在 __init__ 完成)。"""
@@ -525,93 +435,7 @@ class ForwardProxyGateway:
         - X-Tier-Policy: standard_first / premium_first / premium_only / standard_only
         - X-Service / X-Target-Service
         """
-        account_id = headers_dict.get("x-account-id")
-        auth_region = None
-        auth_egress = None
-        auth_service = None
-        auth_tier = None
-        auth_policy = None
-        auth_force_rebind = False
-        auth_region_strict = False
-        auth_bind_persist = False
-        auth_pinned_node = None
-
-        if "proxy-authorization" in headers_dict:
-            auth_val = headers_dict["proxy-authorization"].strip()
-            if auth_val.lower().startswith("basic "):
-                try:
-                    # 解码容错与 _password_ok 同规 (errors="replace"): 密码门用
-                    # replace 解码可放行非 UTF-8 用户名, 这里若用严格解码会把
-                    # 已过 407 的请求静默打成 anon (不落库/丢粘性/无日志)。
-                    # (解码实现收敛至模块级 _decode_basic_userpass, 三处共用)
-                    decoded = _decode_basic_userpass(auth_val)
-                    user_part = decoded.split(":", 1)[0] if ":" in decoded else decoded
-                    parsed = parse_proxy_credentials(user_part)
-                    if not account_id:
-                        # 其余路由元数据维持 X-Account-Id 头优先 (既有消费方
-                        # 双头并用, 解析用户名会改写绑定语义, 不动)。
-                        account_id = parsed.account_id
-                        auth_region = parsed.region
-                        auth_egress = parsed.egress_type
-                        auth_service = parsed.service
-                        auth_tier = parsed.tier
-                        auth_policy = parsed.tier_policy
-                        auth_force_rebind = parsed.force_rebind
-                        auth_region_strict = parsed.region_strict
-                        auth_bind_persist = parsed.bind_persist
-                    # pinned (2026-12-04) 不参与头优先级: 双头并存时若被
-                    # X-Account-Id 抢占解析而静默丢弃 = 静默降级普通路由,
-                    # 违反 pinned 逐节点独立出口语义。
-                    auth_pinned_node = parsed.pinned_node
-                except Exception as parse_err:
-                    # 唯一剩余来源: b64 非法 (密码门已用同一 b64decode 放行,
-                    # 理论不可达, 防御性兜底)。必须可观察, 不再静默吞。
-                    logger.warning(
-                        "credential parse failed (routing as anonymous): peer=%s err=%s",
-                        client_ip, parse_err,
-                    )
-
-        if not account_id:
-            # Ephemeral ID for anonymous requests so pool naturally distributes without pinning all localhost requests
-            account_id = f"anon_{uuid.uuid4().hex[:8]}"
-
-        region = headers_dict.get("x-region") or auth_region
-        egress_type = headers_dict.get("x-egress-type") or auth_egress
-        service = headers_dict.get("x-service") or headers_dict.get("x-target-service") or auth_service
-        tier = headers_dict.get("x-tier") or auth_tier
-        if tier:
-            tier = tier.strip().lower()
-        tier_policy = headers_dict.get("x-tier-policy") or auth_policy
-        if tier_policy:
-            tier_policy = tier_policy.strip().lower()
-
-        rebind_hdr = headers_dict.get("x-rebind") or headers_dict.get("x-force-rebind")
-        force_rebind = auth_force_rebind
-        if rebind_hdr:
-            force_rebind = rebind_hdr.strip().lower() in ("true", "1", "yes")
-
-        strict_hdr = headers_dict.get("x-region-strict")
-        region_strict = auth_region_strict
-        if strict_hdr:
-            region_strict = strict_hdr.strip().lower() in ("true", "1", "yes")
-
-        persist_hdr = headers_dict.get("x-bind-persist")
-        bind_persist = auth_bind_persist
-        if persist_hdr:
-            bind_persist = persist_hdr.strip().lower() in ("true", "1", "yes")
-
-        return RoutingContext(
-            account_id=account_id,
-            region=region,
-            egress_type=egress_type,
-            service=service,
-            tier=tier,
-            tier_policy=tier_policy,
-            force_rebind=force_rebind,
-            region_strict=region_strict,
-            bind_persist=bind_persist,
-            pinned_node=auth_pinned_node
-        )
+        return extract_routing_headers(headers_dict, client_ip)
 
     async def connect_upstream_adaptive(
         self,
