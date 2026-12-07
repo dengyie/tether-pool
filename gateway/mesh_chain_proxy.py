@@ -27,6 +27,7 @@ import gc
 import os
 import socket
 import sys
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -131,15 +132,31 @@ async def _close_writer_quietly(writer: asyncio.StreamWriter) -> None:
         pass
 
 
-async def _relay(src: asyncio.StreamReader, dst: asyncio.StreamWriter) -> None:
+async def _relay(
+    src: asyncio.StreamReader,
+    dst: asyncio.StreamWriter,
+    last_active: list[float] | None = None,
+) -> None:
+    if last_active is None:
+        last_active = [time.monotonic()]
+    slice_timeout = max(0.01, min(IDLE_TIMEOUT, 30.0))
     try:
         while True:
-            data = await asyncio.wait_for(src.read(BUFFER_SIZE), timeout=IDLE_TIMEOUT)
+            try:
+                data = await asyncio.wait_for(src.read(BUFFER_SIZE), timeout=slice_timeout)
+            except asyncio.TimeoutError:
+                # Only time out when BOTH directions have been silent for IDLE_TIMEOUT;
+                # active unidirectional streams (e.g. long SSE responses) keep refreshing it.
+                if time.monotonic() - last_active[0] >= IDLE_TIMEOUT:
+                    break
+                continue
             if not data:
                 break
+            last_active[0] = time.monotonic()
             dst.write(data)
             await dst.drain()
-    except (asyncio.CancelledError, asyncio.TimeoutError, ConnectionResetError, BrokenPipeError):
+            last_active[0] = time.monotonic()
+    except (asyncio.CancelledError, ConnectionResetError, BrokenPipeError):
         pass
     except Exception as exc:  # noqa: BLE001 - relay errors just end the pipe
         log("relay error:", exc)
@@ -157,9 +174,10 @@ async def _pump_pair(
     up_reader: asyncio.StreamReader,
     up_writer: asyncio.StreamWriter,
 ) -> None:
-    """Bidirectional pump with half-close grace so one-sided EOF cannot leak FDs."""
-    t1 = asyncio.create_task(_relay(client_reader, up_writer))
-    t2 = asyncio.create_task(_relay(up_reader, client_writer))
+    """Bidirectional pump with shared idle timer and half-close grace."""
+    last_active = [time.monotonic()]
+    t1 = asyncio.create_task(_relay(client_reader, up_writer, last_active))
+    t2 = asyncio.create_task(_relay(up_reader, client_writer, last_active))
     try:
         _done, pending = await asyncio.wait({t1, t2}, return_when=asyncio.FIRST_COMPLETED)
         for task in pending:

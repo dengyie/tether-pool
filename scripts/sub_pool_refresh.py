@@ -23,6 +23,14 @@ except ImportError:  # pragma: no cover
 # 订阅侧拒绝的分层 (2026-11-19 review): 410/404 = 链接冻结/失效, 重试只会
 # 加重风控或纯浪费; 401/403 = 鉴权/风控拒绝, 重试有害; 429 = 限速, 语义是
 # "退避后可再试" —— 读 Retry-After 等一次, 无头时仅重试 1 次 (而非 3 次)。
+_SUB_PROXY_RE = re.compile(r"^s\d+-")
+
+
+def is_sub_proxy_name(name) -> bool:
+    """Match all s<N>- proxy names including two-digit/three-digit sources (SUB10+)."""
+    return bool(_SUB_PROXY_RE.match(str(name or "")))
+
+
 PERMANENT_HTTP = {401, 403, 404, 410}
 RATE_LIMITED_HTTP = {429}
 
@@ -520,7 +528,7 @@ def main():
     try:
         sources = _sub_sources()
         main = yaml_safe_load(CFG.read_text())
-        old_sub = [p for p in main.get("proxies", []) if re.match(r"^s\d-", str(p.get("name") or ""))]
+        old_sub = [p for p in main.get("proxies", []) if is_sub_proxy_name(p.get("name"))]
 
         # 源级中转: SUB<n>_RELAY=<桥核已有代理名>, 给该源每条代理接 dialer-proxy。
         # 用于上游屏蔽中国大陆直连的机场 (实测 SUB3 直拨 0 活, 经 SKYWARD 中转 2 活)。
@@ -658,7 +666,7 @@ def main():
         # s<n>- 前缀)。生产实证 778 个 sub listener 的 proxy 100% 带 sN- 前缀,
         # 中文标签只出现在 s1 命名空间 —— "【机房】/【商宽】" 裸匹配会误删其它
         # 池将来引入同名标签的代理 (另两池是本桥核共写者)。
-        is_sub = lambda name: bool(re.match(r"^s\d+-", name or ""))
+        is_sub = is_sub_proxy_name
         main["proxies"] = [p for p in main["proxies"] if not is_sub(p["name"])]
         main["listeners"] = [l for l in main["listeners"] if not str(l.get("name", "")).startswith("sub-bridge-")]
         new_proxies, new_listeners, new_nodes = [], [], []

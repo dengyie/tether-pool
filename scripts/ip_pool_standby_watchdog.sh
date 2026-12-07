@@ -21,12 +21,16 @@ TEBI_HEALTH="http://${TEBI_MESH}:9100/health"
 TEBI_GW_PORT=9101
 DB=/opt/ip-pool/data/ip_pool.standby.db
 DB_STALE_SEC=1200
+DISK_WARN_PCT=${WATCHDOG_DISK_WARN_PCT:-90}
+DISK_MIN_FREE_MB=${WATCHDOG_DISK_MIN_FREE_MB:-5120}
+DISK_WARN_COOLDOWN=${WATCHDOG_DISK_WARN_COOLDOWN:-21600}
 STATE_DIR=/var/lib/ip-pool-watchdog
 LOG=/var/log/ip-pool-watchdog.log
 ENVF=/etc/ip-pool-watchdog.env
 STREAK_FILE=$STATE_DIR/fail-streak
 LASTSTATE=$STATE_DIR/last
 LASTNOTI=$STATE_DIR/last-noti
+LAST_DISK_NOTI=$STATE_DIR/last-disk-noti
 mkdir -p "$STATE_DIR"
 log(){ echo "[$(date '+%F %T')] $*" >> "$LOG"; }
 
@@ -105,3 +109,16 @@ if [ "$SHOULD" -eq 1 ]; then
 fi
 echo "$STATE" > "$LASTSTATE"
 log "state=$STATE streak=$STREAK msg=$MSG"
+
+# 4) 暖备宿主机磁盘容量预警 (独立于 tebi UP/DOWN 判定; 带 6h 退避防刷屏)
+read -r DISK_PCT DISK_AVAIL_MB <<<"$(df -Pm / 2>/dev/null | awk 'NR==2 {gsub(/%/,"",$5); print $5, $4}')"
+if [ -n "${DISK_PCT:-}" ] && [ -n "${DISK_AVAIL_MB:-}" ]; then
+  if [ "$DISK_PCT" -ge "$DISK_WARN_PCT" ] || [ "$DISK_AVAIL_MB" -lt "$DISK_MIN_FREE_MB" ]; then
+    log "WARN standby-disk-low: / ${DISK_PCT}% used, ${DISK_AVAIL_MB}MB free (thresholds: >=${DISK_WARN_PCT}% or <${DISK_MIN_FREE_MB}MB)"
+    LAST_DISK_N=$(cat "$LAST_DISK_NOTI" 2>/dev/null || echo 0)
+    if [ $((NOW - LAST_DISK_N)) -ge "$DISK_WARN_COOLDOWN" ]; then
+      DISK_TEXT="IP-POOL standby-disk WARN | aws-oregon / ${DISK_PCT}% used (${DISK_AVAIL_MB}MB free) | $(date '+%F %T')"
+      if send_tg "$DISK_TEXT"; then echo "$NOW" > "$LAST_DISK_NOTI"; fi
+    fi
+  fi
+fi

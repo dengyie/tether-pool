@@ -130,11 +130,14 @@ fi
 rm -f "$TMP" "${TMP}.gz"
 # 代码 + 配置同步 (暖备代码与生产保持一致; 备机服务停用状态下 rsync 安全).
 # config 含 nodes.yaml 与全部桥 yaml; 排除 backups 与 mihomo cache.db (运行时缓存, 同步无意义且易抖).
+RSYNC_EXTRA=()
+[ -f /opt/ip-pool/.DEPLOYED_SHA ] && RSYNC_EXTRA+=(/opt/ip-pool/.DEPLOYED_SHA)
 if ! timeout 600 rsync -a --timeout=120 -e "ssh $SSH_OPTS" \
     --exclude "__pycache__" --exclude "config/backups" --exclude "cache.db" \
+    --exclude "*.bak*" --exclude "*.pre-*" \
     /opt/ip-pool/api /opt/ip-pool/core /opt/ip-pool/gateway /opt/ip-pool/adapters \
     /opt/ip-pool/web /opt/ip-pool/config /opt/ip-pool/scripts /opt/ip-pool/deploy \
-    /opt/ip-pool/requirements.txt /opt/ip-pool/start.sh \
+    /opt/ip-pool/requirements.txt /opt/ip-pool/start.sh "${RSYNC_EXTRA[@]}" \
     "root@${REMOTE_HOST}:/opt/ip-pool/" >> "$LOG" 2>&1; then
   log "code/config rsync failed (DB snapshot landed, code stale)"
   exit 1

@@ -163,3 +163,137 @@ def test_refresh_scripts_emit_udp_false_listeners():
     ]:
         text = (repo_root / rel).read_text(encoding="utf-8")
         assert '"udp": False' in text, f"{rel} missing explicit udp: False on SOCKS listeners"
+
+
+def test_mesh_chain_shared_idle_timeout_keeps_active_unidirectional_stream_alive(monkeypatch):
+    """P1 regression: active unidirectional stream (>IDLE_TIMEOUT) must NOT be killed prematurely."""
+    async def _run():
+        monkeypatch.setattr(mesh_chain_proxy, "IDLE_TIMEOUT", 0.08)
+        monkeypatch.setattr(mesh_chain_proxy, "HALF_CLOSE_GRACE", 0.05)
+
+        class QuietClientReader:
+            async def read(self, n):
+                await asyncio.sleep(0.35)
+                return b""
+
+        class StreamingUpstreamReader:
+            def __init__(self):
+                self._i = 0
+            async def read(self, n):
+                if self._i < 5:
+                    self._i += 1
+                    await asyncio.sleep(0.04)  # total 0.20s > 2.5 * IDLE_TIMEOUT
+                    return f"chunk-{self._i}\n".encode()
+                return b""
+
+        class CaptureWriter:
+            def __init__(self):
+                self.buf = bytearray()
+                self.eof_written = False
+            def can_write_eof(self):
+                return True
+            def write_eof(self):
+                self.eof_written = True
+            def write(self, data):
+                self.buf.extend(data)
+            async def drain(self):
+                pass
+            def close(self):
+                pass
+            async def wait_closed(self):
+                pass
+
+        up_w, cli_w = CaptureWriter(), CaptureWriter()
+        await asyncio.wait_for(
+            mesh_chain_proxy._pump_pair(QuietClientReader(), cli_w, StreamingUpstreamReader(), up_w),
+            timeout=1.0,
+        )
+        assert cli_w.buf.decode() == "chunk-1\nchunk-2\nchunk-3\nchunk-4\nchunk-5\n"
+
+    asyncio.run(_run())
+
+
+def test_sub_pool_refresh_carry_over_supports_two_digit_sources():
+    """P1 regression: SUB10+ and SUB30+ must match is_sub_proxy_name during carry-over."""
+    import sys
+    scripts_dir = str(Path(__file__).resolve().parent.parent / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import sub_pool_refresh as spr
+
+    assert spr.is_sub_proxy_name("s1-hk-01")
+    assert spr.is_sub_proxy_name("s10-us-02")
+    assert spr.is_sub_proxy_name("s29-jp-03")
+    assert spr.is_sub_proxy_name("s30-sg-01")
+    assert not spr.is_sub_proxy_name("SKYWARD-01")
+    assert not spr.is_sub_proxy_name("TELEAPI-009")
+
+    all_proxies = [
+        {"name": "s10-node-1", "type": "vless", "server": "1.1.1.1", "port": 443},
+        {"name": "s30-node-1", "type": "hy2", "server": "2.2.2.2", "port": 443},
+        {"name": "SKYWARD-01", "type": "anytls", "server": "3.3.3.3", "port": 443},
+    ]
+    old_sub = [p for p in all_proxies if spr.is_sub_proxy_name(p.get("name"))]
+    assert [p["name"] for p in old_sub] == ["s10-node-1", "s30-node-1"]
+    carried_s30 = [dict(p) for p in old_sub if str(p.get("name", "")).startswith("s30-")]
+    assert len(carried_s30) == 1
+
+
+def test_import_standalone_merges_into_static_bridge_and_scopes_relay(tmp_path, monkeypatch):
+    """P2 regression: import_standalone defaults to merging into static-standalone-bridge.yaml."""
+    import argparse
+    import subprocess as sp
+    import sys
+    scripts_dir = str(Path(__file__).resolve().parent.parent / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import import_standalone as isa
+
+    cfg_dir = tmp_path / "config"
+    cfg_dir.mkdir(exist_ok=True)
+    merged_yaml = cfg_dir / "static-standalone-bridge.yaml"
+    merged_yaml.write_text(yaml_safe_dump({
+        "mode": "global",
+        "log-level": "warning",
+        "proxies": [{"name": "ANCIENT-01", "type": "vless", "server": "9.9.9.9", "port": 443}],
+        "listeners": [{"name": "ancient-bridge-001", "type": "socks", "port": 11246, "listen": "127.0.0.1", "proxy": "ANCIENT-01", "udp": False}],
+    }, allow_unicode=True, sort_keys=False), encoding="utf-8")
+    (cfg_dir / "nodes.yaml").write_text(yaml_safe_dump({"nodes": []}), encoding="utf-8")
+    relay_file = cfg_dir / "relay-nodes.local.yaml"
+    relay_file.write_text(yaml_safe_dump({"relay_nodes": [
+        {"name": "oregon-v6-relay", "type": "socks5", "server": "127.0.0.1", "port": 11082}
+    ]}), encoding="utf-8")
+
+    saved_manifest = {"groups": {}, "updated": ""}
+    monkeypatch.setattr(isa, "REPO", tmp_path)
+    monkeypatch.setattr(isa, "RELAY_LOCAL_YAML", relay_file)
+    monkeypatch.setattr(isa.np, "NODES_YAML", cfg_dir / "nodes.yaml")
+    monkeypatch.setattr(isa.np, "load_manifest", lambda: saved_manifest)
+    monkeypatch.setattr(isa.np, "save_manifest", lambda m: saved_manifest.update(m))
+    monkeypatch.setattr(isa.np, "next_free_ports", lambda *a, **k: [11452])
+    monkeypatch.setattr(isa.np, "next_free_seq", lambda *a, **k: 4100)
+    monkeypatch.setattr(isa, "load_source", lambda s: {"proxies": [
+        {"name": "NEW-JP", "type": "socks5", "server": "8.8.8.8", "port": 1080}
+    ]})
+    monkeypatch.setattr(isa.subprocess, "run", lambda *a, **k: sp.CompletedProcess([], 0, "", ""))
+
+    rc = isa.cmd_import(argparse.Namespace(
+        source="x", group="newgrp", region="jp", tier="standard", prefix=None,
+        filter_type="", filter_server="", tags="datacenter", port_base=None,
+        fault_domain="tebi-standalone", replace=False, dry_run=False,
+    ))
+    assert rc == 0
+    assert not (cfg_dir / "newgrp-bridge.yaml").exists()
+    assert saved_manifest["groups"]["newgrp"]["bridge_core"]["config"] == "config/static-standalone-bridge.yaml"
+    doc = yaml_safe_load(merged_yaml.read_text(encoding="utf-8"))
+    assert [p["name"] for p in doc["proxies"]] == ["ANCIENT-01", "NEWGRP-01"]
+    assert len(doc["listeners"]) == 2
+    assert all(l.get("udp") is False for l in doc["listeners"])
+
+    # Scoped relay must mutate NEWGRP-01 only, leaving ANCIENT-01 untouched
+    rc2 = isa.cmd_relay(argparse.Namespace(group="newgrp", mode="on", relay_node="oregon-v6-relay"))
+    assert rc2 == 0
+    doc2 = yaml_safe_load(merged_yaml.read_text(encoding="utf-8"))
+    by_name = {p["name"]: p for p in doc2["proxies"]}
+    assert "dialer-proxy" not in by_name["ANCIENT-01"]
+    assert by_name["NEWGRP-01"]["dialer-proxy"] == "oregon-v6-relay"

@@ -22,6 +22,7 @@ cf_trace 解析 ip= → ip-api → ipify, 任一级探得合法 IPv4/IPv6 即判
 """
 import argparse
 import collections
+import os
 import re
 import subprocess
 import sys
@@ -38,7 +39,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import node_pipeline as np  # noqa: E402  (复用 load_manifest/save_manifest/端口规划/探活)
 sys.path.insert(0, str(REPO := Path(__file__).resolve().parent.parent))
 from core.clash_importer import detect_region  # noqa: E402  (复用区域推导, 防假 region)
+from core.yaml_util import yaml_safe_dump, yaml_safe_load  # noqa: E402
 
+MERGED_STATIC_BRIDGE_REL = "config/static-standalone-bridge.yaml"
+MERGED_STATIC_BRIDGE_HOME_REL = "config/static-standalone-bridge"
 PINNED_IP_RE = re.compile(r"-ip-(\d+\.\d+\.\d+\.\d+)$")
 CITY_RE = re.compile(r"「(.+?)」")
 RELAY_LOCAL_YAML = REPO / "config/relay-nodes.local.yaml"
@@ -51,7 +55,7 @@ def load_relay_names() -> set:
     if not RELAY_LOCAL_YAML.exists():
         return set()
     try:
-        data = yaml.safe_load(open(RELAY_LOCAL_YAML, encoding="utf-8")) or {}
+        data = yaml_safe_load(open(RELAY_LOCAL_YAML, encoding="utf-8")) or {}
     except Exception:
         return set()
     return {p.get("name") for p in data.get("relay_nodes", []) if p.get("name")}
@@ -62,7 +66,7 @@ def load_relay_definition(relay_name: str) -> Optional[dict]:
     if not RELAY_LOCAL_YAML.exists():
         return None
     try:
-        data = yaml.safe_load(open(RELAY_LOCAL_YAML, encoding="utf-8")) or {}
+        data = yaml_safe_load(open(RELAY_LOCAL_YAML, encoding="utf-8")) or {}
     except Exception as e:  # noqa: BLE001 — 坏文件按缺失处理, 不打断 relay 流程
         log(f"[relay] ⚠️ {RELAY_LOCAL_YAML.name} 解析失败 ({e}), 按缺失处理")
         return None
@@ -82,10 +86,10 @@ def load_source(source: str) -> dict:
         _p = urllib.parse.urlsplit(source)
         log(f"[1/6] 拉取订阅: {_p.scheme}://{_p.netloc}/<redacted>")
         with urllib.request.urlopen(source, timeout=60) as r:
-            data = yaml.safe_load(r.read())
+            data = yaml_safe_load(r.read())
     else:
         log(f"[1/6] 读取本地文件: {source}")
-        data = yaml.safe_load(open(source, encoding="utf-8"))
+        data = yaml_safe_load(open(source, encoding="utf-8"))
     return data or {}
 
 
@@ -187,7 +191,7 @@ def cmd_import(args):
             )
         else:
             ports = np.next_free_ports(manifest, len(parsed))
-    ny_now = yaml.safe_load(open(np.NODES_YAML, encoding="utf-8")) or {}
+    ny_now = yaml_safe_load(open(np.NODES_YAML, encoding="utf-8")) or {}
     seq_start = np.next_free_seq(ny_now, manifest)
     width = max(2, len(str(len(parsed))))
 
@@ -203,14 +207,14 @@ def cmd_import(args):
         "tags": ["clash", "bridge", str(parsed[0].get("type", "http")).lower(), args.group] + args.tags.split(","),
         "relay_mode": "direct_only",
         "bridge_core": {
-            "type": "standalone-mihomo",
+            "type": "standalone-mihomo" if getattr(args, "separate_bridge", False) else "static-standalone-mihomo",
             "binary": "bin/mihomo",
-            "config": f"config/{args.group}-bridge.yaml",
-            "home": f"config/{args.group}-bridge",
-            "log": f"logs/{args.group}-bridge.log",
-            "pid": f"data/{args.group}-bridge.pid",
+            "config": f"config/{args.group}-bridge.yaml" if getattr(args, "separate_bridge", False) else MERGED_STATIC_BRIDGE_REL,
+            "home": f"config/{args.group}-bridge" if getattr(args, "separate_bridge", False) else MERGED_STATIC_BRIDGE_HOME_REL,
+            "log": f"logs/{args.group}-bridge.log" if getattr(args, "separate_bridge", False) else "logs/static-standalone-bridge.log",
+            "pid": f"data/{args.group}-bridge.pid" if getattr(args, "separate_bridge", False) else "data/static-standalone-bridge.pid",
             "fault_domain": args.fault_domain,
-            "managed_by": "start.sh (bridge-core keeper)",
+            "managed_by": "start.sh (bridge-core keeper)" if getattr(args, "separate_bridge", False) else "supervisor (ip-pool-static-standalone-bridge)",
             "note": "仅入 TetherPool, 不写 Clash Verge/tebi/pxed (import_standalone.py)",
         },
         "bridge_ports": {"declared": f"{ports[0]}-{ports[-1]}", "realized": ""},
@@ -250,7 +254,7 @@ def cmd_import(args):
         ],
         "listeners": [
             {"name": f"{args.group}-bridge-{i + 1:03d}", "type": "socks",
-             "port": ports[i], "listen": "127.0.0.1", "proxy": n["name"]}
+             "port": ports[i], "listen": "127.0.0.1", "proxy": n["name"], "udp": False}
             for i, n in enumerate(group["nodes"])
         ],
     }
@@ -260,7 +264,8 @@ def cmd_import(args):
             f"桥接段 {ports[0]}-{ports[-1]}, 故障域 {args.fault_domain}")
         return 0
 
-    log(f"[3/6] 写桥核配置 config/{args.group}-bridge.yaml (mihomo -t 校验)")
+    target_rel = f"config/{args.group}-bridge.yaml" if getattr(args, "separate_bridge", False) else MERGED_STATIC_BRIDGE_REL
+    log(f"[3/6] 准备写桥核配置 {target_rel} (取 BRIDGE_WRITER_LOCK 后校验)")
     # 桥写锁 (2026-11-28 review P1): 本脚本对 nodes.yaml / manifest 做 read-modify-write,
     # 与 sub/skyward/teleapi 刷新脚本、api 驱逐路径同抢一份配置 —— 不持
     # BRIDGE_WRITER_LOCK 会被整份覆盖回旧状态 (丢更新竞态, 与 2026-11-23 S4 同型)。
@@ -277,18 +282,43 @@ def cmd_import(args):
 
 
 def _cmd_import_locked(args, manifest, parsed, region, ports, seq_start, width, group, bridge_cfg):
-    log(f"[3/6] 写桥核配置 config/{args.group}-bridge.yaml (mihomo -t 校验)")
-    bridge_path = REPO / f"config/{args.group}-bridge.yaml"
-    np.atomic_write_text(bridge_path, yaml.dump(bridge_cfg, allow_unicode=True, sort_keys=False))
-    home = REPO / f"config/{args.group}-bridge"
+    separate = getattr(args, "separate_bridge", False)
+    if separate:
+        bridge_path = REPO / f"config/{args.group}-bridge.yaml"
+        home = REPO / f"config/{args.group}-bridge"
+        merged_cfg = bridge_cfg
+    else:
+        bridge_path = REPO / MERGED_STATIC_BRIDGE_REL
+        home = REPO / MERGED_STATIC_BRIDGE_HOME_REL
+        if bridge_path.exists():
+            merged_cfg = yaml_safe_load(open(bridge_path, encoding="utf-8")) or {}
+        else:
+            merged_cfg = {k: v for k, v in bridge_cfg.items() if k not in ("proxies", "listeners")}
+        p_prefix = group["clash_node_prefix"]
+        l_prefix = group["listener_prefix"]
+        old_proxies = [
+            p for p in (merged_cfg.get("proxies") or [])
+            if not str(p.get("name", "")).startswith(p_prefix)
+        ]
+        old_listeners = [
+            l for l in (merged_cfg.get("listeners") or [])
+            if not str(l.get("name", "")).startswith(l_prefix)
+        ]
+        merged_cfg["proxies"] = old_proxies + list(bridge_cfg["proxies"])
+        merged_cfg["listeners"] = old_listeners + list(bridge_cfg["listeners"])
+
+    log(f"[3/6] 写桥核配置 {bridge_path.relative_to(REPO)} (t-then-write + mihomo -t 校验)")
     home.mkdir(exist_ok=True)
-    r = subprocess.run([str(REPO / "bin/mihomo"), "-d", str(home), "-t", "-f", str(bridge_path)],
+    tmp_path = bridge_path.with_suffix(".yaml.new")
+    np.atomic_write_text(tmp_path, yaml_safe_dump(merged_cfg, allow_unicode=True, sort_keys=False))
+    r = subprocess.run([str(REPO / "bin/mihomo"), "-d", str(home), "-t", "-f", str(tmp_path)],
                        capture_output=True, text=True, timeout=120)
     if r.returncode != 0:
         log(r.stderr[-400:])
-        bridge_path.unlink(missing_ok=True)  # 残留无效核配置会让 keeper 无限退避重启
-        log("[-] 桥核配置校验失败, 已清理残留配置, manifest/nodes 未写入")
+        tmp_path.unlink(missing_ok=True)  # 校验失败绝不覆写线上配置
+        log("[-] 桥核配置校验失败, 已保留原配置并清理临时文件, manifest/nodes 未写入")
         return 2
+    os.replace(tmp_path, bridge_path)
 
     log("[4/6] 写 manifest (bridge_core 组)")
     manifest["groups"][args.group] = group
@@ -296,7 +326,7 @@ def _cmd_import_locked(args, manifest, parsed, region, ports, seq_start, width, 
     np.save_manifest(manifest)
 
     log("[5/6] 写 nodes.yaml (含 fault_domain / direct_only)")
-    ny = yaml.safe_load(open(np.NODES_YAML, encoding="utf-8")) or {}
+    ny = yaml_safe_load(open(np.NODES_YAML, encoding="utf-8")) or {}
     have = {n.get("name") for n in ny.get("nodes", [])}
     added = 0
     for i, n in enumerate(group["nodes"]):
@@ -310,11 +340,15 @@ def _cmd_import_locked(args, manifest, parsed, region, ports, seq_start, width, 
             "relay_mode": "direct_only", "fault_domain": args.fault_domain,
         })
         added += 1
-    np.atomic_write_text(np.NODES_YAML, yaml.dump(ny, allow_unicode=True, sort_keys=False, width=200))
+    np.atomic_write_text(np.NODES_YAML, yaml_safe_dump(ny, allow_unicode=True, sort_keys=False, width=200))
 
     log(f"[6/6] 完成: manifest 组 '{args.group}' ({len(parsed)} 节点) + nodes.yaml (+{added})")
-    log(f"      下一步: ① start.sh restart (keeper 拉起桥核并自动 force probe)")
-    log(f"               ② import_standalone.py realize --group {args.group}")
+    if getattr(args, "separate_bridge", False):
+        log(f"      下一步: ① start.sh restart (keeper 拉起桥核并自动 force probe)")
+    else:
+        log(f"      下一步: ① IPPOOL_RESTART_REASON=\"add-{args.group}\" ippool-restart restart ip-pool-static-standalone-bridge")
+        log(f"               ② POST /v1/config/reload (或 load_initial_nodes())")
+    log(f"               ③ import_standalone.py realize --group {args.group}")
     return 0
 
 
@@ -368,7 +402,7 @@ def cmd_realize(args):
         log("[realize] ✓ 恒等映射成立, realized_map 不需要回写")
     else:
         group["bridge_ports"]["realized_map"] = {str(i): mapping[i] for i in sorted(mapping)}
-        ny = yaml.safe_load(open(np.NODES_YAML, encoding="utf-8")) or {}
+        ny = yaml_safe_load(open(np.NODES_YAML, encoding="utf-8")) or {}
         by_name = {n.get("name"): n for n in ny.get("nodes", [])}
         for i, n in enumerate(group["nodes"]):
             tname = group["tether_name_template"].format(seq=group["tether_seq_start"] + i, idx=n["idx"])
@@ -395,14 +429,28 @@ def cmd_relay(args):
     bridge_keeper.sh 才会以新配置重生 (docstring 曾声称"改完杀核"与实现不符,
     2026-11-19 review P2 修正)。
     """
-    cfg_path = REPO / f"config/{args.group}-bridge.yaml"
-    cfg = yaml.safe_load(open(cfg_path, encoding="utf-8"))
+    legacy_path = REPO / f"config/{args.group}-bridge.yaml"
+    shared_mode = not legacy_path.exists()
+    cfg_path = REPO / MERGED_STATIC_BRIDGE_REL if shared_mode else legacy_path
+    cfg = yaml_safe_load(open(cfg_path, encoding="utf-8"))
+    proxy_prefix = None
+    if shared_mode:
+        try:
+            grp_meta = (np.load_manifest().get("groups") or {}).get(args.group) or {}
+            proxy_prefix = grp_meta.get("clash_node_prefix") or f"{args.group.upper()}-"
+        except Exception:
+            proxy_prefix = f"{args.group.upper()}-"
+
+    def _in_scope(proxy_name: str) -> bool:
+        return True if proxy_prefix is None else str(proxy_name).startswith(proxy_prefix)
+
     relay_name = args.relay_node
     if args.mode == "off":
         for p in cfg.get("proxies", []):
-            p.pop("dialer-proxy", None)
-        np.atomic_write_text(cfg_path, yaml.dump(cfg, allow_unicode=True, sort_keys=False))
-        log(f"[relay] dialer-proxy 已全部摘除 ({cfg_path})")
+            if _in_scope(p.get("name", "")):
+                p.pop("dialer-proxy", None)
+        np.atomic_write_text(cfg_path, yaml_safe_dump(cfg, allow_unicode=True, sort_keys=False))
+        log(f"[relay] dialer-proxy 已摘除 ({cfg_path}, group={args.group})")
         return 0
 
     names = {p.get("name") for p in cfg.get("proxies", [])}
@@ -418,16 +466,17 @@ def cmd_relay(args):
     cleaned = 0
     known_relays = load_relay_names() | {relay_name}
     for p in cfg.get("proxies", []):
-        if p.get("name") in known_relays:
+        pname = p.get("name", "")
+        if pname in known_relays:
             # 2026-11-19 review P1: 中继定义 (含被提拔者与历史中继) 一律不接线,
             # 并清掉历史 dialer —— 残留会形成链式双跳 (Oregon→Tokyo), 且
             # watchdog 的 current_relay() 读到多值判 AMBIGUOUS 静默失效。
             if p.pop("dialer-proxy", None) is not None:
                 cleaned += 1
-        else:
+        elif _in_scope(pname):
             p["dialer-proxy"] = relay_name
             wired += 1
-    np.atomic_write_text(cfg_path, yaml.dump(cfg, allow_unicode=True, sort_keys=False))
+    np.atomic_write_text(cfg_path, yaml_safe_dump(cfg, allow_unicode=True, sort_keys=False))
     extra = f", 中继定义残留 dialer 已清理 {cleaned}" if cleaned else ""
     log(f"[relay] dialer-proxy 已接线 {wired} 节点 → {relay_name} ({cfg_path}){extra}")
     return 0
@@ -452,6 +501,8 @@ def main():
     p_imp.add_argument("--fault-domain", default=None, help="显式故障域 (默认 mac-<group>)")
     p_imp.add_argument("--replace", action="store_true")
     p_imp.add_argument("--dry-run", action="store_true")
+    p_imp.add_argument("--separate-bridge", action="store_true",
+                       help="兼容旧模式: 写独立 config/<group>-bridge.yaml (默认合并进 static-standalone-bridge.yaml)")
 
     p_rl = sub.add_parser("realize", help="探活桥接端口并回写 realized_map/import_audit")
     p_rl.add_argument("--group", required=True)
