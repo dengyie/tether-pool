@@ -109,6 +109,20 @@ def enforce_exit_contract(node: ProxyNode, exit_ip: str):
         raise ValueError(f"Expected IPv6 egress for warp node, got: {exit_ip}")
 
 
+def _default_prober_limits() -> httpx.Limits:
+    """Close idle proxy connections immediately after each probe completes.
+
+    Default httpx keep-alive retains one socket + OpenSSL SSL* per cached client
+    because httpcore has no background reaper; disabling keep-alive eliminates
+    hundreds of idle sockets on sweeps while keeping AsyncClient reuse.
+    """
+    return httpx.Limits(
+        max_connections=int(os.environ.get("IP_POOL_PROBER_MAX_CONNECTIONS", "8")),
+        max_keepalive_connections=int(os.environ.get("IP_POOL_PROBER_MAX_KEEPALIVE", "0")),
+        keepalive_expiry=5.0,
+    )
+
+
 class Prober:
     # 每 (host, port) 复用一个 httpx.AsyncClient (2026-12-03 性能根修):
     # 原状 sweep 每次探测 async with 新建 client -> ~3400 次/轮完整 SOCKS
@@ -116,7 +130,7 @@ class Prober:
     # 同节点探测间隔 5min >> keepalive expiry, 复用省的是 client 对象与池构建,
     # 旧连接已被动关闭时 client 内部零成本重连; 键用 proxy_url(=endpoint)，
     # 同宿主多端口天然分开。上限 LRU 防节点集漂移后条目无限累积。
-    _CLIENT_POOL_MAX = 512
+    _CLIENT_POOL_MAX = int(os.environ.get("IP_POOL_PROBER_CLIENT_POOL_MAX", "128"))
 
     def __init__(self, storage: Storage, router: Optional[Any] = None, timeout: float = DEFAULT_TIMEOUT):
         self.storage = storage
@@ -148,6 +162,7 @@ class Prober:
             # 显式 verify 由调用方负责 (走独立池键槽位); 未指定才上共享单例。
             # 🔵 不可 **kwargs 里再带 verify -> TypeError duplicate kwarg。
             kwargs.setdefault("verify", _shared_ssl_context())
+            kwargs.setdefault("limits", _default_prober_limits())
             client = httpx.AsyncClient(proxy=proxy_url, **kwargs)
             self._clients[key] = client
             while len(self._clients) > self._CLIENT_POOL_MAX:

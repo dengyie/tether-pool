@@ -153,6 +153,7 @@ class StorageBase:
                 # (探活线程池) 存在时可能压不住, WAL 无限增长最终打满磁盘
                 # (97% 事故同型)。10000 页 ≈ 40MB, checkpoint 由后续写自然触发。
                 conn.execute("PRAGMA wal_autocheckpoint = 1000;")
+                conn.execute("PRAGMA cache_size = -1024;")
                 # busy_timeout 必须每连接设置 (2026-11-15 review storage#6:
                 # init 线程的 5000 pragma 只作用于那一根连接, 其余连接的
                 # 实际锁等待由 connect timeout=10.0 决定, pragma 是误导)
@@ -211,6 +212,7 @@ class StorageBase:
                 conn.execute("PRAGMA journal_mode = WAL;")
                 conn.execute("PRAGMA synchronous = NORMAL;")
                 conn.execute("PRAGMA wal_autocheckpoint = 2000;")
+                conn.execute("PRAGMA cache_size = -512;")
                 conn.execute("PRAGMA busy_timeout = 10000;")
             except sqlite3.OperationalError as e:
                 logging.getLogger("tetherpool.storage").warning(

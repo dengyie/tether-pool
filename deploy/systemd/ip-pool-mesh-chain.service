@@ -10,6 +10,7 @@ RestartSec=5
 LimitNOFILE=65535
 Environment=PYTHONUNBUFFERED=1
 Environment=MESH_CHAIN_DEFAULT_NODE=aws-oregon-warp-02
+Environment=MESH_CHAIN_IDLE_TIMEOUT=120
 StandardOutput=append:/opt/ip-pool/logs/ip-pool-mesh-chain.log
 StandardError=append:/opt/ip-pool/logs/ip-pool-mesh-chain.log
 

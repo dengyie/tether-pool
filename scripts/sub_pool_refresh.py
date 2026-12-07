@@ -15,6 +15,11 @@ s<n>- 前缀 (is_sub 识别依赖); 某源拉取失败时沿用该源上一轮�
 import base64, fcntl, json, re, socket, subprocess, sys, time, urllib.request, urllib.error, urllib.parse, os, glob
 from pathlib import Path
 
+try:
+    from refresh_common import yaml_safe_load
+except ImportError:  # pragma: no cover
+    from scripts.refresh_common import yaml_safe_load
+
 # 订阅侧拒绝的分层 (2026-11-19 review): 410/404 = 链接冻结/失效, 重试只会
 # 加重风控或纯浪费; 401/403 = 鉴权/风控拒绝, 重试有害; 429 = 限速, 语义是
 # "退避后可再试" —— 读 Retry-After 等一次, 无头时仅重试 1 次 (而非 3 次)。
@@ -358,7 +363,7 @@ def fetch_and_parse(url):
             # 解析器 (trojan/hysteria2/vless -> Clash proxies)。
             if _looks_like_base64_uri_list(raw):
                 return _unbool_proxies(_decode_base64_uri_subscription(raw))
-            d = yaml.safe_load(raw) or {}
+            d = yaml_safe_load(raw) or {}
             return _unbool_proxies(d.get("proxies") or [])
         except urllib.error.HTTPError as e:
             err, retries = _classify_http_error(e)
@@ -514,7 +519,7 @@ def main():
     bridge_wlock = None
     try:
         sources = _sub_sources()
-        main = yaml.safe_load(CFG.read_text())
+        main = yaml_safe_load(CFG.read_text())
         old_sub = [p for p in main.get("proxies", []) if re.match(r"^s\d-", str(p.get("name") or ""))]
 
         # 源级中转: SUB<n>_RELAY=<桥核已有代理名>, 给该源每条代理接 dialer-proxy。
@@ -645,7 +650,7 @@ def main():
         print("[LOCK] bridge writer acquired at %s (write phase)" % _t_lock.strftime("%H:%M:%S"))
         # 锁内重读: 抓取/探活期间其它池可能已写入 huawei-bridge.yaml,
         # 用最新快照改本命名空间, 避免整份覆盖别人的部署(丢更新)。
-        main = yaml.safe_load(CFG.read_text())
+        main = yaml_safe_load(CFG.read_text())
         backup_with_rotation()
 
         # 替换桥核 (sub 前缀条目)
@@ -661,7 +666,7 @@ def main():
             p["udp"] = False
             new_proxies.append(p)
             new_listeners.append({"name": f"sub-bridge-{i:03d}", "type": "socks",
-                                  "port": BASE_PORT + i, "listen": "127.0.0.1", "proxy": p["name"]})
+                                  "port": BASE_PORT + i, "listen": "127.0.0.1", "proxy": p["name"], "udp": False})
             reg = region_of(p["name"])
             kind = "residential" if "商宽" in p["name"] else ("datacenter" if "机房" in p["name"] else "")
             src_tag = p["name"].split("-", 1)[0]
@@ -684,7 +689,7 @@ def main():
         # 的 i 上不封顶 (曾用 ^clash-5 只够到 i<100, 6xx/7xx/8xx 历史代次永不
         # 清理, nodes.yaml 积到 1557 条陈旧条目 2026-11-22 实证)。
         SUB_NODE_RE = re.compile(r"^clash-\d+-sub-\d+$")
-        nodes_d = yaml.safe_load(NODES.read_text())
+        nodes_d = yaml_safe_load(NODES.read_text())
         nl = nodes_d if isinstance(nodes_d, list) else nodes_d.get("nodes")
         old_node_names = {n["name"] for n in nl if SUB_NODE_RE.match(str(n["name"]))}
         nl[:] = [n for n in nl if n["name"] not in old_node_names]

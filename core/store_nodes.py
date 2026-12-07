@@ -102,20 +102,23 @@ class NodeStore:
     # BINDING_WRITE_LOCK —— 锁内耗时 = 全服务串行化天花板。TTL + 写路径主动
     # 失效 (见各写方法末尾 _invalidate_node_cache); api/gateway 各进程各持一份,
     # 跨进程写依赖 TTL 兜底 (与 router._hub_candidates 同口径)。
-    _SNAPSHOT_TTL = float(os.environ.get("IP_POOL_NODE_SNAPSHOT_TTL", "10"))
+    _SNAPSHOT_TTL = float(os.environ.get("IP_POOL_NODE_SNAPSHOT_TTL", "60"))
     # 稳态成功探活的 history 采样率 (2026-12-03): 失败/翻转轮全记, 仅 healthy
     # 稳态续命轮按 1/N 概率落 probe_history。0<d<=1; 设 1.0 恢复全量记录。
     PROBE_HISTORY_SAMPLE_RATE = float(os.environ.get("IP_POOL_PROBE_HISTORY_SAMPLE", "0.1"))
     # 按 db_path 分桶: 类是 mixin 全局唯一, 测试里多 Storage 实例指向不同
     # SQLite 文件, 单值类级缓存会把 A 库的快照喂给 B 库 (test_gateway 串扰实证)
     _snapshots: Dict[str, List[ProxyNode]] = {}
+    _snapshot_index: Dict[str, Dict[str, int]] = {}
     _snapshot_ts: Dict[str, float] = {}
     _snapshot_data_version: Dict[str, int] = {}
     _snapshot_lock = threading.Lock()
 
     def _invalidate_node_cache(self):
         key = str(getattr(self, "db_path", "?"))
-        type(self)._snapshots.pop(key, None)
+        cls = type(self)
+        cls._snapshots.pop(key, None)
+        cls._snapshot_index.pop(key, None)
 
     def _patch_snapshot_node(self, name: str, new_version: Optional[int] = None, **fields) -> None:
         """探活写路径的快照原位更新 (2026-12-03 性能根修)。
@@ -135,30 +138,42 @@ class NodeStore:
         """
         key = str(getattr(self, "db_path", "?"))
         cls = type(self)
-        snap = cls._snapshots.get(key)
-        if snap is None:
-            return  # 无缓存可 patch (懒建语义, 下一读自然全量加载)
-        dv = new_version if new_version is not None else self._current_data_version()
-        if dv < 0:
-            cls._snapshots.pop(key, None)
-            return
-        for i, node in enumerate(snap):
-            if node.name == name:
-                try:
-                    # 🔒 根因防线 (2026-12-03 tags 事故): model_copy(update=) 跳过
-                    # pydantic 校验, 喂错型不报错只产出坏模型 (tags 传 json 串 ->
-                    # node_isp 逐字符迭代, avoid_same_isp 静默失效)。patch 前先按
-                    # 目标类型校验一遍, 失败即保守全量失效回 DB 真值 —— 宁可击穿
-                    # 也不让坏模型驻留快照。
-                    validated = ProxyNode.model_validate({**node.model_dump(), **fields})
-                except Exception:
-                    cls._snapshots.pop(key, None)
-                    return
-                snap[i] = validated
-                cls._snapshot_data_version[key] = dv
+        with cls._snapshot_lock:
+            snap = cls._snapshots.get(key)
+            if snap is None:
+                cls._snapshot_index.pop(key, None)
+                return  # 无缓存可 patch (懒建语义, 下一读自然全量加载)
+            dv = new_version if new_version is not None else self._current_data_version()
+            if dv < 0:
+                cls._snapshots.pop(key, None)
+                cls._snapshot_index.pop(key, None)
                 return
-        # 快照里没有该节点 (新节点 upsert 后立即探活等) -> 保守全量失效
-        cls._snapshots.pop(key, None)
+            index = cls._snapshot_index.get(key)
+            pos = index.get(name) if index is not None else None
+            if pos is not None and 0 <= pos < len(snap) and snap[pos].name == name:
+                match_idx = pos
+            else:
+                match_idx = next((i for i, n in enumerate(snap) if n.name == name), None)
+                if match_idx is not None:
+                    cls._snapshot_index[key] = {n.name: i for i, n in enumerate(snap)}
+            if match_idx is None:
+                # 快照里没有该节点 (新节点 upsert 后立即探活等) -> 保守全量失效
+                cls._snapshots.pop(key, None)
+                cls._snapshot_index.pop(key, None)
+                return
+            try:
+                # 🔒 根因防线 (2026-12-03 tags 事故): model_copy(update=) 跳过
+                # pydantic 校验, 喂错型不报错只产出坏模型 (tags 传 json 串 ->
+                # node_isp 逐字符迭代, avoid_same_isp 静默失效)。patch 前先按
+                # 目标类型校验一遍, 失败即保守全量失效回 DB 真值 —— 宁可击穿
+                # 也不让坏模型驻留快照。
+                validated = ProxyNode.model_validate({**snap[match_idx].model_dump(), **fields})
+            except Exception:
+                cls._snapshots.pop(key, None)
+                cls._snapshot_index.pop(key, None)
+                return
+            snap[match_idx] = validated
+            cls._snapshot_data_version[key] = dv
 
     def _current_data_version(self) -> int:
         """SQLite 页库变更计数值 (本连接提交不变, 其它连接提交必 +1)。
@@ -186,6 +201,7 @@ class NodeStore:
             dv = self._current_data_version()
             if dv >= 0 and dv != cls._snapshot_data_version.get(key, dv):
                 cls._snapshots.pop(key, None)
+                cls._snapshot_index.pop(key, None)
             else:
                 return snap
         with cls._snapshot_lock:
@@ -198,10 +214,12 @@ class NodeStore:
                 dv = self._current_data_version()
                 if dv >= 0 and dv != cls._snapshot_data_version.get(key, dv):
                     cls._snapshots.pop(key, None)
+                    cls._snapshot_index.pop(key, None)
                 else:
                     return snap  # 双检: 等锁期间另一线程已加载
             snap = sorted(self.list_nodes(), key=lambda n: n.name)
             cls._snapshots[key] = snap
+            cls._snapshot_index[key] = {n.name: i for i, n in enumerate(snap)}
             cls._snapshot_ts[key] = now
             cls._snapshot_data_version[key] = self._current_data_version()
             return snap

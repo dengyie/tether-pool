@@ -16,6 +16,11 @@
 import fcntl, glob, json, os, re, socket, subprocess, sys, time
 from pathlib import Path
 
+try:
+    from refresh_common import yaml_safe_load
+except ImportError:  # pragma: no cover
+    from scripts.refresh_common import yaml_safe_load
+
 # bearer-token 型订阅 URL 即凭据, 仓库不落盘: 从 /etc/ip-pool-secrets.env 读。
 def _sub_url() -> str:
     from refresh_common import sub_url  # 2026-11-23 优化 9
@@ -87,7 +92,7 @@ def fetch_and_parse():
             time.sleep(3)
         else:
             raise RuntimeError(f"fetch failed after 3 attempts: {last_err}")
-        d = yaml.safe_load(fetch_file.read_text())
+        d = yaml_safe_load(fetch_file.read_text())
         # 续费/备用等非出口条目一律剔除 (trojan 备用节点无流量价值)
         return _unbool_proxies([p for p in d.get("proxies", []) if p.get("type") in ("anytls",)])
     finally:
@@ -204,7 +209,7 @@ def main():
         # ---- 读取现状 (huawei-bridge 主核; skyward 条目按前缀隔离) ----
         # 锁内重读 CFG: 探活期间其它池可能已写入 huawei-bridge.yaml/nodes.yaml,
         # 用最新快照改本命名空间, 避免整份覆盖别人的部署 (丢更新)。
-        main_cfg = yaml.safe_load(CFG.read_text())
+        main_cfg = yaml_safe_load(CFG.read_text())
         old_proxies = {p["name"]: p for p in main_cfg["proxies"] if p["name"].startswith(PROXY_PREFIX)}
         old_listeners = {l["name"]: l for l in main_cfg["listeners"] if l["name"].startswith(LISTENER_PREFIX)}
         slot_by_idx = {}
@@ -266,14 +271,14 @@ def main():
             p["udp"] = False
             new_proxies.append(p)
             new_listeners.append({"name": k["listener"], "type": "socks", "port": k["port"],
-                                  "listen": "127.0.0.1", "proxy": k["name"]})
+                                  "listen": "127.0.0.1", "proxy": k["name"], "udp": False})
         main_cfg["proxies"] = [p for p in main_cfg["proxies"] if not p["name"].startswith(PROXY_PREFIX)]
         main_cfg["listeners"] = [l for l in main_cfg["listeners"] if not l["name"].startswith(LISTENER_PREFIX)]
         main_cfg["proxies"] += new_proxies
         main_cfg["listeners"] += new_listeners
 
         # ---- nodes.yaml 原位更新 (tier=standard 但 weight 高一档: 用户指定优先级稍高) ----
-        nodes_d = yaml.safe_load(NODES.read_text())
+        nodes_d = yaml_safe_load(NODES.read_text())
         nl = nodes_d if isinstance(nodes_d, list) else nodes_d["nodes"]
         old_node_names = {n["name"] for n in nl if NODE_RE.match(str(n["name"]))}
         keep = [n for n in nl if n["name"] not in old_node_names]

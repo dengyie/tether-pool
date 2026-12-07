@@ -17,7 +17,12 @@ stop() {
 }
 trap stop TERM INT
 
-log "keeper started (pid $$, bin=$BIN)"
+export GOGC="${GOGC:-50}"
+if [ -n "${GOMEMLIMIT:-}" ]; then
+    export GOMEMLIMIT
+fi
+
+log "keeper started (pid $$, bin=$BIN, GOGC=$GOGC, GOMEMLIMIT=${GOMEMLIMIT:-unset})"
 START=$(date +%s)
 while :; do
     "$BIN" -d "$HOME_DIR" -f "$CFG" >> "$LOG" 2>&1 &

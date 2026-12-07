@@ -124,7 +124,7 @@ def test_lock_acquire_moved_after_probe_and_before_disk_write():
         lines = _script_source(fname)
         i_probe = _first_code_line(lines, probe_line)
         i_acquire = _first_code_line(lines, "bridge_wlock = acquire_bridge_writer_lock()")
-        i_cfg_read = _first_code_line(lines, "yaml.safe_load(CFG.read_text())")
+        i_cfg_read = _first_code_line(lines, "yaml_safe_load(CFG.read_text())")
         i_write = _first_code_line(lines, write_needle)
         assert i_probe < i_acquire, f"{fname}: acquire 仍早于探活 (锁域未收缩)"
         assert i_acquire < i_cfg_read, f"{fname}: CFG 首读不在锁内"

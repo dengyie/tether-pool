@@ -201,3 +201,13 @@ def clear_skip_state(chain_name: str, state_dir) -> None:
             os.unlink(path)
         except FileNotFoundError:
             pass
+
+
+import yaml as _yaml
+
+_YAML_SAFE_LOADER = getattr(_yaml, "CSafeLoader", _yaml.SafeLoader)
+
+
+def yaml_safe_load(stream):
+    """Parse YAML safely using CSafeLoader when LibYAML is available."""
+    return _yaml.load(stream, Loader=_YAML_SAFE_LOADER)

@@ -10,8 +10,8 @@ from __future__ import annotations
 
 import os
 import re
-import yaml
 from typing import List, Dict, Any, Optional
+from core.yaml_util import yaml_safe_dump, yaml_safe_load
 
 from core.models import ProxyNode, EgressType, HealthStatus
 
@@ -138,7 +138,7 @@ class ClashImporter:
             raise FileNotFoundError(f"Clash profile not found at: {target_path}")
 
         with open(target_path, "r", encoding="utf-8") as f:
-            data = yaml.safe_load(f)
+            data = yaml_safe_load(f)
 
         if not isinstance(data, dict) or "proxies" not in data:
             raise ValueError(f"Invalid Clash profile: missing 'proxies' key in {target_path}")
@@ -239,7 +239,7 @@ class ClashImporter:
         if os.path.exists(target_path):
             try:
                 with open(target_path, "r", encoding="utf-8") as f:
-                    content = yaml.safe_load(f)
+                    content = yaml_safe_load(f)
                     if isinstance(content, dict):
                         existing_data = content
             except Exception:
@@ -251,7 +251,7 @@ class ClashImporter:
         # Atomic write back
         tmp_path = f"{target_path}.tmp"
         with open(tmp_path, "w", encoding="utf-8") as f:
-            yaml.dump(existing_data, f, allow_unicode=True, sort_keys=False)
+            yaml_safe_dump(existing_data, f, allow_unicode=True, sort_keys=False)
         os.replace(tmp_path, target_path)
         return True
 
@@ -269,7 +269,7 @@ class ClashImporter:
             raise FileNotFoundError(f"nodes.yaml not found at {nodes_yaml_path}")
 
         with open(nodes_yaml_path, "r", encoding="utf-8") as f:
-            config = yaml.safe_load(f) or {}
+            config = yaml_safe_load(f) or {}
 
         existing_nodes = config.get("nodes", [])
 
@@ -293,7 +293,7 @@ class ClashImporter:
 
         tmp_path = f"{nodes_yaml_path}.tmp"
         with open(tmp_path, "w", encoding="utf-8") as f:
-            yaml.dump(config, f, allow_unicode=True, sort_keys=False)
+            yaml_safe_dump(config, f, allow_unicode=True, sort_keys=False)
         os.replace(tmp_path, nodes_yaml_path)
 
         return len(kept_nodes)

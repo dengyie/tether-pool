@@ -4,9 +4,11 @@ api/server.py - FastAPI service for the IP Pool System
 
 import os
 import time
+import gc
 import hmac
 import yaml
 import asyncio
+from core.yaml_util import yaml_safe_load
 import urllib.parse
 from datetime import datetime, timedelta, timezone
 from contextlib import asynccontextmanager
@@ -186,7 +188,7 @@ def load_initial_nodes():
         print(f"[-] Config file not found: {CONFIG_FILE}")
         return 0
     with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-        data = yaml.safe_load(f)
+        data = yaml_safe_load(f)
         if not data or not isinstance(data, dict):
             print(f"[-] Config file {CONFIG_FILE} parsed empty; skipping node load")
             return 0
@@ -287,7 +289,10 @@ def load_initial_nodes():
                 if stale:
                     print(f"[+] Marked {len(stale)} nodes absent from {os.path.basename(CONFIG_FILE)} as DEAD "
                           f"(bindings preserved for self-healing)")
-        return len(nodes_data)
+        count = len(nodes_data)
+    del nodes_data, data, pending
+    gc.collect()
+    return count
 
 
 async def _scheduled_probe_sweep():
@@ -1024,12 +1029,11 @@ def revive_node(name: str):
     # 1) 先取 yaml 条目 (只读, 不动任何状态)。2026-12-06: 坏 yaml 是调用方
     # (管理员) 可修复的输入错误, 返回 400 而不是 500 抛栈; 全文落日志,
     # 响应体给稳定摘要 (F6 口径: 不回显可能含配置内容的解析错误串)。
-    import yaml as _yaml
     yaml_item = None
     try:
         with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-            cfg = _yaml.safe_load(f) or {}
-    except _yaml.YAMLError as exc:
+            cfg = yaml_safe_load(f) or {}
+    except yaml.YAMLError as exc:
         print(f"[-] revive '{name}': config file is not valid YAML: "
               f"{type(exc).__name__}: {exc}")
         raise HTTPException(

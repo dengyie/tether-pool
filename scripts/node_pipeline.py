@@ -1181,7 +1181,7 @@ def cmd_import(args):
     listeners = merge.get("listeners") or []
     existing_proxies = {str(l.get("proxy")) for l in listeners}
     new_ls = [{"name": f"pipe-{args.group}-{i+1:03d}", "type": "socks",
-               "port": declared[i], "listen": "127.0.0.1", "proxy": clash_names[i]}
+               "port": declared[i], "listen": "127.0.0.1", "proxy": clash_names[i], "udp": False}
               for i in range(count) if clash_names[i] not in existing_proxies]
     merge["listeners"] = listeners + new_ls
     atomic_write_text(MERGE_YAML, yaml.dump(merge, allow_unicode=True, sort_keys=False))

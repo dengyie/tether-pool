@@ -18,6 +18,11 @@ skyward 39301 之外); mihomo 一次起 727 listener 探活 (~40s), 不分批。
 import fcntl, glob, os, re, subprocess, sys, time
 from pathlib import Path
 
+try:
+    from refresh_common import yaml_safe_load
+except ImportError:  # pragma: no cover
+    from scripts.refresh_common import yaml_safe_load
+
 sys.path.insert(0, "/opt/ip-pool")
 
 # bearer-token 型订阅 URL 即凭据, 仓库不落盘: 从 /etc/ip-pool-secrets.env 读。
@@ -180,7 +185,7 @@ def fetch_and_parse():
             time.sleep(3)
         else:
             raise RuntimeError(f"fetch failed after 3 attempts: {last_err}")
-        d = yaml.safe_load(fetch_file.read_text())
+        d = yaml_safe_load(fetch_file.read_text())
         return _unbool_proxies(d.get("proxies", []))
     finally:
         shutil.rmtree(work, ignore_errors=True)
@@ -288,7 +293,7 @@ def main():
         # ---- 替换桥核 (teleapisub 前缀条目) ----
         # 锁内读 CFG: 探活期间其它池可能已写入 huawei-bridge.yaml/nodes.yaml,
         # 用最新快照改本命名空间, 避免整份覆盖别人的部署 (丢更新)。
-        main_cfg = yaml.safe_load(CFG.read_text())
+        main_cfg = yaml_safe_load(CFG.read_text())
         is_teleapisub = lambda name: str(name or "").startswith(PROXY_PREFIX)
         main_cfg["proxies"] = [p for p in main_cfg["proxies"] if not is_teleapisub(p["name"])]
         main_cfg["listeners"] = [l for l in main_cfg["listeners"] if not str(l.get("name", "")).startswith(LISTENER_PREFIX)]
@@ -297,7 +302,7 @@ def main():
             p["udp"] = False
             new_proxies.append(p)
             new_listeners.append({"name": f"{LISTENER_PREFIX}{i:03d}", "type": "socks",
-                                  "port": BASE_PORT + i, "listen": "127.0.0.1", "proxy": p["name"]})
+                                  "port": BASE_PORT + i, "listen": "127.0.0.1", "proxy": p["name"], "udp": False})
             reg = region_of(p["name"])
             # 探活拿到的真实出口国优先 (与 skyward 同款): 名字前缀只是兜底。
             # hk 名字保留 (ip-api 对部分 HK 出口返回 CN 的地理库偏差, skyward 实测教训)。
@@ -319,7 +324,7 @@ def main():
         main_cfg["listeners"] += new_listeners
 
         # ---- nodes.yaml 替换 (clash-6xxx-teleapisub- 前缀) ----
-        nodes_d = yaml.safe_load(NODES.read_text())
+        nodes_d = yaml_safe_load(NODES.read_text())
         nl = nodes_d if isinstance(nodes_d, list) else nodes_d.get("nodes")
         old_node_names = {n["name"] for n in nl if NODE_RE.match(str(n["name"]))}
         nl[:] = [n for n in nl if n["name"] not in old_node_names]

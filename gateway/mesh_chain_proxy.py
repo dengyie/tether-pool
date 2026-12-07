@@ -23,14 +23,14 @@ Why this exists (2026-11-27 root fix):
 """
 
 import asyncio
+import gc
 import os
 import socket
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import yaml  # noqa: E402
-
+from core.yaml_util import yaml_safe_load  # noqa: E402
 from gateway.transport import socks5_handshake_on_stream  # noqa: E402
 
 LISTEN_HOST = os.environ.get("MESH_CHAIN_LISTEN_HOST", "127.0.0.1")
@@ -40,6 +40,9 @@ UPSTREAM_PORT = int(os.environ.get("MESH_CHAIN_UPSTREAM_PORT", "11080"))
 NODES_FILE = os.environ.get("MESH_CHAIN_NODES_FILE", "/opt/ip-pool/config/nodes.yaml")
 DEFAULT_NODE = os.environ.get("MESH_CHAIN_DEFAULT_NODE", "aws-oregon-warp-02")
 HOP_TIMEOUT = float(os.environ.get("MESH_CHAIN_HOP_TIMEOUT", "10"))
+BUFFER_SIZE = int(os.environ.get("MESH_CHAIN_BUFFER_SIZE", "32768"))
+IDLE_TIMEOUT = float(os.environ.get("MESH_CHAIN_IDLE_TIMEOUT", "120"))
+HALF_CLOSE_GRACE = float(os.environ.get("MESH_CHAIN_HALF_CLOSE_GRACE", "5"))
 DEBUG = os.environ.get("MESH_CHAIN_DEBUG", "0") == "1"
 
 # SOCKS5 reply codes
@@ -55,6 +58,8 @@ REP_ADDRESS_NOT_SUPPORTED = 0x08
 
 _node_map: dict = {}
 _node_map_mtime: float = 0.0
+_node_map_reload_lock: asyncio.Lock | None = None
+_node_map_reload_loop: asyncio.AbstractEventLoop | None = None
 
 
 def log(*args):
@@ -73,7 +78,7 @@ def load_node_map() -> dict:
         return _node_map
     try:
         with open(NODES_FILE, "r", encoding="utf-8") as f:
-            data = yaml.safe_load(f) or {}
+            data = yaml_safe_load(f) or {}
         mapping = {}
         for item in data.get("nodes", []) or []:
             name = item.get("name")
@@ -83,33 +88,90 @@ def load_node_map() -> dict:
                 mapping[name] = (str(host), int(port))
         _node_map = mapping
         _node_map_mtime = mtime
+        del data
+        gc.collect()
         print(f"[mesh-chain] node map loaded: {len(mapping)} nodes from {NODES_FILE}", flush=True)
     except Exception as exc:  # noqa: BLE001 - keep serving the last good map
         print(f"[mesh-chain] node map reload failed ({exc}); keeping {len(_node_map)} nodes", flush=True)
     return _node_map
 
 
+async def get_node_map_async() -> dict:
+    """Fast-path mtime check; offloads blocking YAML parse to a worker thread."""
+    global _node_map_reload_lock, _node_map_reload_loop
+    try:
+        mtime = os.path.getmtime(NODES_FILE)
+    except OSError:
+        return _node_map
+    if mtime == _node_map_mtime and _node_map:
+        return _node_map
+    loop = asyncio.get_running_loop()
+    if _node_map_reload_lock is None or _node_map_reload_loop is not loop:
+        _node_map_reload_lock = asyncio.Lock()
+        _node_map_reload_loop = loop
+    async with _node_map_reload_lock:
+        try:
+            mtime = os.path.getmtime(NODES_FILE)
+        except OSError:
+            return _node_map
+        if mtime == _node_map_mtime and _node_map:
+            return _node_map
+        return await asyncio.to_thread(load_node_map)
+
+
 def _reply(writer: asyncio.StreamWriter, rep: int) -> None:
     writer.write(bytes([0x05, rep, 0x00, 0x01, 0, 0, 0, 0, 0, 0]))
+
+
+async def _close_writer_quietly(writer: asyncio.StreamWriter) -> None:
+    try:
+        writer.close()
+        await asyncio.wait_for(writer.wait_closed(), timeout=2.0)
+    except Exception:
+        pass
 
 
 async def _relay(src: asyncio.StreamReader, dst: asyncio.StreamWriter) -> None:
     try:
         while True:
-            data = await src.read(65536)
+            data = await asyncio.wait_for(src.read(BUFFER_SIZE), timeout=IDLE_TIMEOUT)
             if not data:
                 break
             dst.write(data)
             await dst.drain()
-    except (asyncio.CancelledError, ConnectionResetError, BrokenPipeError):
+    except (asyncio.CancelledError, asyncio.TimeoutError, ConnectionResetError, BrokenPipeError):
         pass
     except Exception as exc:  # noqa: BLE001 - relay errors just end the pipe
         log("relay error:", exc)
     finally:
         try:
-            dst.close()
-        except Exception:
+            if dst.can_write_eof():
+                dst.write_eof()
+        except (NotImplementedError, RuntimeError, OSError):
             pass
+
+
+async def _pump_pair(
+    client_reader: asyncio.StreamReader,
+    client_writer: asyncio.StreamWriter,
+    up_reader: asyncio.StreamReader,
+    up_writer: asyncio.StreamWriter,
+) -> None:
+    """Bidirectional pump with half-close grace so one-sided EOF cannot leak FDs."""
+    t1 = asyncio.create_task(_relay(client_reader, up_writer))
+    t2 = asyncio.create_task(_relay(up_reader, client_writer))
+    try:
+        _done, pending = await asyncio.wait({t1, t2}, return_when=asyncio.FIRST_COMPLETED)
+        for task in pending:
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout=HALF_CLOSE_GRACE)
+            except (asyncio.TimeoutError, Exception):
+                pass
+    finally:
+        for task in (t1, t2):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(t1, t2, return_exceptions=True)
 
 
 async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
@@ -150,7 +212,7 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
             _reply(writer, REP_HOST_UNREACHABLE)
             await writer.drain()
             return
-        node = load_node_map().get(node_name)
+        node = (await get_node_map_async()).get(node_name)
         if node is None:
             print(f"[mesh-chain] unknown node {node_name!r}; refusing", flush=True)
             _reply(writer, REP_HOST_UNREACHABLE)
@@ -186,7 +248,7 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
         # 3. hop 1: through the EasyTier SOCKS5 to the mesh node
         try:
             up_reader, up_writer = await asyncio.wait_for(
-                asyncio.open_connection(UPSTREAM_HOST, UPSTREAM_PORT),
+                asyncio.open_connection(UPSTREAM_HOST, UPSTREAM_PORT, limit=BUFFER_SIZE),
                 timeout=HOP_TIMEOUT,
             )
         except (asyncio.TimeoutError, OSError) as exc:
@@ -201,13 +263,13 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
             log("hop1 handshake timeout:", node_name)
             _reply(writer, REP_TTL_EXPIRED)
             await writer.drain()
-            up_writer.close()
+            await _close_writer_quietly(up_writer)
             return
         except (ConnectionError, OSError) as exc:
             log("hop1 handshake failed:", node_name, exc)
             _reply(writer, REP_CONNECTION_REFUSED)
             await writer.drain()
-            up_writer.close()
+            await _close_writer_quietly(up_writer)
             return
 
         # 4. hop 2: through the mesh node to the final destination
@@ -218,42 +280,33 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
             log("hop2 handshake timeout:", node_name, dest_host, dest_port)
             _reply(writer, REP_TTL_EXPIRED)
             await writer.drain()
-            up_writer.close()
+            await _close_writer_quietly(up_writer)
             return
         except (ConnectionError, OSError) as exc:
             log("hop2 handshake failed:", node_name, dest_host, dest_port, exc)
             _reply(writer, REP_CONNECTION_REFUSED)
             await writer.drain()
-            up_writer.close()
+            await _close_writer_quietly(up_writer)
             return
         node_stream = (up_reader, up_writer)
 
         # 5. success reply + relay both directions
         _reply(writer, REP_SUCCESS)
         await writer.drain()
-        await asyncio.gather(
-            _relay(reader, up_writer),
-            _relay(up_reader, writer),
-        )
+        await _pump_pair(reader, writer, up_reader, up_writer)
     except (asyncio.TimeoutError, asyncio.IncompleteReadError, ConnectionResetError):
         return
     except Exception as exc:  # noqa: BLE001 - never kill the server on one client
         log("client handler error:", exc)
     finally:
-        try:
-            writer.close()
-        except Exception:
-            pass
+        await _close_writer_quietly(writer)
         if node_stream is not None:
-            try:
-                node_stream[1].close()
-            except Exception:
-                pass
+            await _close_writer_quietly(node_stream[1])
 
 
 async def main() -> None:
     load_node_map()
-    server = await asyncio.start_server(handle_client, LISTEN_HOST, LISTEN_PORT)
+    server = await asyncio.start_server(handle_client, LISTEN_HOST, LISTEN_PORT, limit=BUFFER_SIZE)
     print(f"[mesh-chain] listening {LISTEN_HOST}:{LISTEN_PORT} "
           f"-> upstream SOCKS5 {UPSTREAM_HOST}:{UPSTREAM_PORT} "
           f"(default node {DEFAULT_NODE})", flush=True)
