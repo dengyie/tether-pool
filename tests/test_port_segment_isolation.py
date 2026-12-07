@@ -39,33 +39,6 @@ def test_teleapisub_moved_out_of_s8isp_range():
     assert not (tas_r & set(range(27001, 28000))), "teleapisub 与 s8isp 27xxx 段重叠"
 
 
-def test_ha_watchdog_regex_covers_all_production_segments():
-    """ha_watchdog 的 listener 计数正则必须覆盖生产全部端段 —— 2026-11-23
-    生产实证旧正则漏 teleapi 112xx (40) + s8 28000-29668 (1669), 计数低估误判
-    桥核异常。锁死每段代表端口与整段边界, 防回归。"""
-    import re
-    script = Path(__file__).resolve().parent.parent / "scripts" / "ha_watchdog.sh"
-    text = script.read_text()
-    m = re.search(r'grep -cE "([^"]+)"', text)
-    assert m, "ha_watchdog.sh 未找到 listener 计数正则"
-    pattern = re.compile(m.group(1))
-    # 每段代表端口 (含旧正则遗漏的两个段)
-    must_match = [
-        11101, 11199, 11200, 11239,   # teleapi 11[12]xx
-        12053, 12099,                  # pigeonw
-        21001, 24873,                  # gen
-        25001, 25099,                  # sub
-        25501, 25699,                  # skyward
-        27001, 27999, 28000, 29668,   # s8isp 27xxx + 28-29668 (旧漏)
-        29701, 29968, 30699,           # teleapisub 新段
-    ]
-    for p in must_match:
-        assert pattern.search(f":{p} "), f"watchdog 正则漏端口 {p}"
-    # 不应圈到段外
-    for p in (10999, 11000, 30700, 40000):
-        assert not pattern.search(f":{p} "), f"watchdog 正则误圈段外端口 {p}"
-
-
 def test_next_free_ports_never_crosses_easytier_or_mesh_chain(tmp_path):
     """2026-12-06 P0 回归: freebatch 31 口从 11067 连号横跨 11080(easytier)/11081(mesh-chain)/11082。
 

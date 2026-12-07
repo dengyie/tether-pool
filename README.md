@@ -192,9 +192,6 @@ ip-pool/
 │   └── templates/
 │       └── dashboard.html      # Responsive web monitoring & operation console
 ├── adapters/
-│   ├── cpa_adapter.py          # Claude/OpenAI Proxy configuration exporter
-│   ├── gemini_adapter.py       # Gemini Web reverse routing adapter
-│   ├── playwright_pool.py      # Python crawler & Playwright pool SDK
 │   └── tetherpool_client.py    # Zero-dependency HTTP client for the control plane
 ├── tests/                      # Pytest isolated unit test suite (514 passing tests)
 ├── demo.py                     # Interactive end-to-end verification showcase

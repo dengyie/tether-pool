@@ -189,9 +189,6 @@ ip-pool/
 │   └── templates/
 │       └── dashboard.html      # 现代化内嵌单文件 Web 控制台
 ├── adapters/
-│   ├── cpa_adapter.py          # Claude/OpenAI Proxy (CPA) 导出适配器
-│   ├── gemini_adapter.py       # Gemini Web 逆向出站适配器
-│   ├── playwright_pool.py      # Python 爬虫与 Playwright 代理池 SDK
 │   └── tetherpool_client.py    # 控制面零依赖 HTTP 客户端
 ├── tests/                      # 隔离沙箱自动化单元测试 (514 项全绿)
 ├── demo.py                     # 端到端交互式全功能演练脚本

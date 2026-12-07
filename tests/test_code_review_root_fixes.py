@@ -442,3 +442,87 @@ def test_core_allocator_no_adapter_import_and_suppress_mesh_feedback_default(mon
         cwd=str(REPO), env=env, capture_output=True, text=True, check=False,
     )
     assert proc.returncode == 0, proc.stderr
+
+
+# ---------------------------------------------------------------------------
+# Live-observed gateway & standby watchdog fixes
+# ---------------------------------------------------------------------------
+
+def test_gateway_zero_byte_eof_does_not_log_error(tmp_path, monkeypatch, caplog):
+    """0-byte client disconnect/EOF before HTTP headers must not emit ERROR traceback."""
+    import logging
+    from core.router import Router
+
+    monkeypatch.setenv("IP_POOL_TARGET_HEALTH_STATE", str(tmp_path / "th.json"))
+    st = Storage(str(tmp_path / "gw.db"))
+    try:
+        gw = gw_server.ForwardProxyGateway(st, Router(st))
+        closed = {"flag": False}
+
+        class _Writer:
+            def get_extra_info(self, key, default=None):
+                return ("127.0.0.1", 12345) if key == "peername" else default
+
+            def is_closing(self):
+                return closed["flag"]
+
+            def close(self):
+                closed["flag"] = True
+
+            async def wait_closed(self):
+                pass
+
+        async def _run():
+            reader = asyncio.StreamReader()
+            reader.feed_eof()
+            await gw.handle_client(reader, _Writer())
+
+        with caplog.at_level(logging.ERROR, logger="tetherpool.gateway"):
+            asyncio.run(_run())
+
+        assert closed["flag"] is True
+        assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+    finally:
+        st.close()
+
+
+def test_gateway_pinned_upstream_logs_nonempty_timeout_reason(tmp_path, monkeypatch, caplog):
+    """_open_pinned_upstream must log non-empty reason (e.g. TimeoutError) when TimeoutError fires."""
+    import logging
+    from core.router import Router
+
+    monkeypatch.setenv("IP_POOL_TARGET_HEALTH_STATE", str(tmp_path / "th2.json"))
+    st = Storage(str(tmp_path / "gw_pin.db"))
+    try:
+        st.upsert_node(ProxyNode(
+            name="pin-node-1",
+            host="127.0.0.1",
+            port=21001,
+            region="jp",
+            egress_type="clash_proxy",
+            status=HealthStatus.HEALTHY.value,
+        ))
+        gw = gw_server.ForwardProxyGateway(st, Router(st))
+
+        async def _timeout_connect(*a, **k):
+            raise asyncio.TimeoutError()
+
+        monkeypatch.setattr(gw, "connect_upstream_adaptive", _timeout_connect)
+
+        with caplog.at_level(logging.ERROR, logger="tetherpool.gateway"):
+            with pytest.raises(gw_server.UpstreamFailoverError):
+                asyncio.run(gw._open_pinned_upstream("pin-node-1", "www.cloudflare.com", 443, None))
+
+        errs = [r.getMessage() for r in caplog.records if "pinned upstream" in r.getMessage()]
+        assert errs and "TimeoutError" in errs[0]
+    finally:
+        st.close()
+
+
+def test_standby_watchdog_probes_auth_exempt_metrics():
+    script_path = REPO / "scripts" / "ip_pool_standby_watchdog.sh"
+    text = script_path.read_text(encoding="utf-8")
+    assert "http://${TEBI_MESH}:${TEBI_GW_PORT}/metrics" in text
+    assert 'http://${TEBI_MESH}:${TEBI_GW_PORT}/"' not in text
+    res = subprocess.run(["bash", "-n", str(script_path)], capture_output=True, text=True, check=False)
+    assert res.returncode == 0, res.stderr

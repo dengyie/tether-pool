@@ -50,11 +50,10 @@ for i in 1 2; do
 done
 [ "$OK" -eq 1 ] || { FAIL=1; MSG="$MSG tebi-api-DOWN"; }
 
-# 2) tebi 网关可用性: HTTP 层探测 (期望 407 proxy-auth-required; 只看"有进程在服务",
-#    不携带任何业务凭据)。注意: 不能用 bash /dev/tcp —— 实测 mesh 下对任意 IP:port
-#    (含不存在的 10.144.144.99 与关闭的 9102) 都误报 open, TCP 可连不代表端口活着;
-#    HTTP 层则能区分 (9101=407/0.37s, 9102=000/8s 超时)。
-GW_CODE=$(curl -s -m 8 -o /dev/null -w "%{http_code}" "http://${TEBI_MESH}:${TEBI_GW_PORT}/" 2>/dev/null)
+# 2) tebi 网关可用性: 探测免密 /metrics 端点 (200=活着, 000/5xx=故障, 不触发 407 告警日志)。
+#    注意: 不能用 bash /dev/tcp —— 实测 mesh 下对任意 IP:port 都误报 open;
+#    HTTP 层则能区分 (9101/metrics=200, 关闭端口=000/8s 超时)。
+GW_CODE=$(curl -s -m 8 -o /dev/null -w "%{http_code}" "http://${TEBI_MESH}:${TEBI_GW_PORT}/metrics" 2>/dev/null)
 GW_CODE=${GW_CODE: -3}; [ -n "$GW_CODE" ] || GW_CODE=000
 case "$GW_CODE" in
   000|5*) FAIL=1; MSG="$MSG tebi-gateway-DOWN($GW_CODE)" ;;

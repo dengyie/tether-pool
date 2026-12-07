@@ -187,13 +187,17 @@ start_services() {
         fi
     done
 
-    # 1. Start Control Plane (FastAPI) on :9100 — keeper 守护 (2026-11-28 review P0:
-    #    裸 nohup 崩溃即静默停服; 复用 bridge_keeper 退避语义, 2s→60s 封顶)
+    EMBED_GW=${IP_POOL_EMBED_GATEWAY:-1}
+
+    # 1. Start Core Service (API :9100 + optional embedded Gateway :9101) — keeper 守护
     if [ -f "$PID_API" ] && ps -p "$(cat "$PID_API")" > /dev/null 2>&1; then
-        echo "[*] Control Plane already running with PID $(cat "$PID_API")"
+        echo "[*] IP-Pool Core already running with PID $(cat "$PID_API")"
     else
-        echo "[*] Starting Control Plane on $HOST:$PORT (keeper-supervised)..."
-        nohup "$DIR/scripts/service_keeper.sh" api \
+        echo "[*] Starting IP-Pool Core on $HOST:$PORT (embed_gateway=$EMBED_GW, keeper-supervised)..."
+        IP_POOL_EMBED_GATEWAY="$EMBED_GW" \
+            GATEWAY_HOST="$GATEWAY_HOST" GATEWAY_PORT="$GATEWAY_PORT" \
+            GATEWAY_ATTEMPT_TIMEOUT="${GATEWAY_ATTEMPT_TIMEOUT:-8}" \
+            nohup "$DIR/scripts/service_keeper.sh" api \
             "$LOG_API" \
             "$DIR/.venv/bin/uvicorn" api.server:app --host "$HOST" --port "$PORT" --workers 1 \
             --log-config "$DIR/config/uvicorn-logging.json" > /dev/null 2>&1 &
@@ -201,21 +205,25 @@ start_services() {
         sleep 1
     fi
 
-    # 2. Start Unified Forward Proxy Gateway on :9101 — keeper 守护 (同上)
-    if [ -f "$PID_GW" ] && ps -p "$(cat "$PID_GW")" > /dev/null 2>&1; then
-        echo "[*] Forward Gateway already running with PID $(cat "$PID_GW")"
-    else
-        echo "[*] Starting Unified Forward Gateway on $GATEWAY_HOST:$GATEWAY_PORT (keeper-supervised)..."
-        # GATEWAY_ATTEMPT_TIMEOUT: 单次上游拨号总预算。AWS 中转家宽链
-        # (网关→桥→mihomo→AWS→vendor) CONNECT 建立需 1.5–4s, 默认 2.0s 必超时。
-        GATEWAY_HOST="$GATEWAY_HOST" GATEWAY_PORT="$GATEWAY_PORT" \
-            GATEWAY_ATTEMPT_TIMEOUT="${GATEWAY_ATTEMPT_TIMEOUT:-8}" \
-            nohup "$DIR/scripts/service_keeper.sh" gateway \
-            "$LOG_GW" \
-            "$VENV_PYTHON" gateway/server.py > /dev/null 2>&1 &
-        echo $! > "$PID_GW"
-        sleep 1
-    fi
+    # 2. Separate Gateway only when explicitly opting out of embedded core mode
+    case "$EMBED_GW" in
+        1|true|TRUE|yes|YES)
+            ;;
+        *)
+            if [ -f "$PID_GW" ] && ps -p "$(cat "$PID_GW")" > /dev/null 2>&1; then
+                echo "[*] Forward Gateway already running with PID $(cat "$PID_GW")"
+            else
+                echo "[*] Starting Unified Forward Gateway on $GATEWAY_HOST:$GATEWAY_PORT (keeper-supervised)..."
+                GATEWAY_HOST="$GATEWAY_HOST" GATEWAY_PORT="$GATEWAY_PORT" \
+                    GATEWAY_ATTEMPT_TIMEOUT="${GATEWAY_ATTEMPT_TIMEOUT:-8}" \
+                    nohup "$DIR/scripts/service_keeper.sh" gateway \
+                    "$LOG_GW" \
+                    "$VENV_PYTHON" gateway/server.py > /dev/null 2>&1 &
+                echo $! > "$PID_GW"
+                sleep 1
+            fi
+            ;;
+    esac
 
     echo ""
     echo "=========================================================="
@@ -277,7 +285,9 @@ status_services() {
     fi
 
     if [ -f "$PID_GW" ] && ps -p "$(cat "$PID_GW")" > /dev/null 2>&1; then
-        echo "  [●] Forward Gateway (PID $(cat "$PID_GW")) is RUNNING on :$GATEWAY_PORT"
+        echo "  [●] Forward Gateway (standalone PID $(cat "$PID_GW")) is RUNNING on :$GATEWAY_PORT"
+    elif [ "${IP_POOL_EMBED_GATEWAY:-1}" = "1" ] && [ -f "$PID_API" ] && ps -p "$(cat "$PID_API")" > /dev/null 2>&1; then
+        echo "  [●] Forward Gateway (embedded in Core) is RUNNING on :$GATEWAY_PORT"
     else
         echo "  [○] Forward Gateway is STOPPED"
     fi

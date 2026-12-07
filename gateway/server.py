@@ -824,7 +824,7 @@ class ForwardProxyGateway:
             self._record_attempts(1)
             # 2026-11-23 G2 同口径: 内部细节只落日志, 不进客户端响应体。
             logger.error("pinned upstream %s connect failed for %s: %s",
-                         node.name, target_host, exc)
+                         node.name, target_host, fmt_exc(exc))
             raise UpstreamFailoverError(
                 ERR_NO_HEALTHY_TARGET,
                 f"Pinned node {node.name} connect failed; no failover (pinned semantics)",
@@ -1246,7 +1246,18 @@ class ForwardProxyGateway:
 
         try:
             # 1. Read HTTP request line and headers
-            header_data = await asyncio.wait_for(client_reader.readuntil(b"\r\n\r\n"), timeout=15.0)
+            try:
+                header_data = await asyncio.wait_for(client_reader.readuntil(b"\r\n\r\n"), timeout=15.0)
+            except (asyncio.IncompleteReadError, asyncio.TimeoutError, ConnectionResetError, BrokenPipeError):
+                logger.debug("Gateway client closed/timed out before HTTP headers (%s)", client_ip)
+                client_writer.close()
+                return
+            except asyncio.LimitOverrunError:
+                await self._write_and_close(
+                    client_writer,
+                    b"HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                )
+                return
             header_text = header_data.decode("iso-8859-1")
             lines = header_text.split("\r\n")
             if not lines or not lines[0]:
