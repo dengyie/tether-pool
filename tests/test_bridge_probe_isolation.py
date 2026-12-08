@@ -1,4 +1,5 @@
 """tests/test_bridge_probe_isolation.py - 探活段隔离与 /proc/net/tcp 回退探测单测。"""
+import inspect
 import os
 import subprocess
 import sys
@@ -13,10 +14,10 @@ import teleapi_pool_refresh as teleapi  # noqa: E402
 
 
 EXPECTED_SEGMENTS = {
-    "sub": (39001, 42999),
-    "pigeonw": (43001, 43499),
-    "skyward": (43501, 43999),
-    "teleapi": (44001, 46999),
+    "sub": (61001, 64999),
+    "pigeonw": (30001, 30499),
+    "skyward": (30501, 30999),
+    "teleapi": (31001, 32760),
 }
 
 
@@ -34,8 +35,9 @@ def test_probe_pool_values_match_segments():
         assert mod.PROBE_POOL == seg_start, f"{name}.PROBE_POOL={mod.PROBE_POOL} != {seg_start}"
 
 
-def test_probe_pool_segments_disjoint_from_each_other_and_listener_ports():
-    listener_bridge_range = set(range(11000, 27001))
+def test_probe_pool_segments_disjoint_from_each_other_bridge_and_ephemeral_ports():
+    listener_bridge_range = set(range(11000, 30000))
+    ephemeral_range = set(range(32768, 61000))
     seen_ports = set()
     for name, (start, end) in bridge_probe.PROBE_POOL_SEGMENTS.items():
         seg = set(range(start, end + 1))
@@ -45,21 +47,37 @@ def test_probe_pool_segments_disjoint_from_each_other_and_listener_ports():
 
         overlap_with_bridge = seg & listener_bridge_range
         assert not overlap_with_bridge, (
-            f"{name} probe segment {start}-{end} overlaps listener bridge ports 11000..27000"
+            f"{name} probe segment {start}-{end} overlaps listener bridge ports 11000..29999"
+        )
+
+        overlap_with_ephemeral = seg & ephemeral_range
+        assert not overlap_with_ephemeral, (
+            f"{name} probe segment {start}-{end} overlaps ephemeral range 32768..60999"
         )
 
 
+def test_default_external_controller_port_outside_ephemeral_range():
+    sig = inspect.signature(bridge_probe.probe_via_listeners)
+    default_ec = sig.parameters["external_controller"].default
+    assert default_ec == "127.0.0.1:65000"
+    ec_port = int(default_ec.rsplit(":", 1)[1])
+    assert ec_port not in range(32768, 61000)
+    assert ec_port not in range(11000, 30000)
+    for start, end in bridge_probe.PROBE_POOL_SEGMENTS.values():
+        assert not (start <= ec_port <= end)
+
+
 def test_parse_proc_net_tcp_parses_listen_0a_and_ignores_established_01():
-    # 0x9859 = 39001, 0xA7F9 = 43001, 0xA9ED = 43501, 0xABE1 = 44001, 0x0016 = 22
+    # 0xEE49 = 61001, 0x7531 = 30001, 0x7725 = 30501, 0x7919 = 31001
     text = """  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
-   0: 0100007F:9859 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 101001 1 00000000 100 0 0 10 0
-   1: 0100007F:A7F9 0100007F:C350 01 00000000:00000000 00:00000000 00000000     0        0 101002 1 00000000 20 4 30 10 -1
-   2: 00000000000000000000000000000000:A9ED 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000 0 0 101003 1 00000000 100 0 0 10 0
-   3: 0100007F:ABE1 00000000:0000 06 00000000:00000000 00:00000000 00000000     0        0 101004 1 00000000
+   0: 0100007F:EE49 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 101001 1 00000000 100 0 0 10 0
+   1: 0100007F:7531 0100007F:C350 01 00000000:00000000 00:00000000 00000000     0        0 101002 1 00000000 20 4 30 10 -1
+   2: 00000000000000000000000000000000:7725 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000 0 0 101003 1 00000000 100 0 0 10 0
+   3: 0100007F:7919 00000000:0000 06 00000000:00000000 00:00000000 00000000     0        0 101004 1 00000000
    4: malformed_line_without_columns
 """
     got = bridge_probe._parse_proc_net_tcp(text)
-    assert got == {(39001, "101001"), (43501, "101003")}
+    assert got == {(61001, "101001"), (30501, "101003")}
 
 
 def test_proc_inode_to_pid_and_proc_listening_ports(tmp_path, monkeypatch):
@@ -73,8 +91,8 @@ def test_proc_inode_to_pid_and_proc_listening_ports(tmp_path, monkeypatch):
     tcp_file = tmp_path / "tcp"
     tcp_file.write_text(
         "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
-        "   0: 0100007F:A7F9 00000000:0000 0A 00000000:00000000 00:00000000 00000000 0 0 101001 1\n"
-        "   1: 0100007F:A7FA 00000000:0000 0A 00000000:00000000 00:00000000 00000000 0 0 202002 1\n",
+        "   0: 0100007F:7531 00000000:0000 0A 00000000:00000000 00:00000000 00000000 0 0 101001 1\n"
+        "   1: 0100007F:7532 00000000:0000 0A 00000000:00000000 00:00000000 00000000 0 0 202002 1\n",
         encoding="utf-8",
     )
     missing_tcp6 = tmp_path / "tcp6_missing"
@@ -83,7 +101,7 @@ def test_proc_inode_to_pid_and_proc_listening_ports(tmp_path, monkeypatch):
     monkeypatch.setattr(bridge_probe, "_PROC_NET_TCP_PATHS", (str(tcp_file), str(missing_tcp6)))
 
     assert bridge_probe._proc_inode_to_pid() == {"101001": 4242}
-    assert bridge_probe._proc_listening_ports() == {(43001, 4242), (43002, None)}
+    assert bridge_probe._proc_listening_ports() == {(30001, 4242), (30002, None)}
 
     # Neither /proc/net/tcp nor /proc/net/tcp6 readable -> None
     monkeypatch.setattr(
@@ -104,9 +122,9 @@ def test_listening_ports_uses_proc_when_ss_missing(monkeypatch):
         raise AssertionError(f"unexpected subprocess call: {cmd}")
 
     monkeypatch.setattr(bridge_probe.subprocess, "run", fake_run)
-    monkeypatch.setattr(bridge_probe, "_proc_listening_ports", lambda: {(43001, 777)})
+    monkeypatch.setattr(bridge_probe, "_proc_listening_ports", lambda: {(30001, 777)})
 
-    assert bridge_probe._listening_ports() == {(43001, 777)}
+    assert bridge_probe._listening_ports() == {(30001, 777)}
     assert calls == ["ss"]
 
 
@@ -120,7 +138,7 @@ def test_listening_ports_falls_back_to_lsof_when_ss_and_proc_unavailable(monkeyp
                 0,
                 stdout=(
                     "COMMAND   PID USER   FD   TYPE DEVICE SIZE/OFF NODE NAME\n"
-                    "mihomo   888 mango   18u  IPv4 0x1    0t0      TCP 127.0.0.1:43501 (LISTEN)\n"
+                    "mihomo   888 mango   18u  IPv4 0x1    0t0      TCP 127.0.0.1:30501 (LISTEN)\n"
                 ),
                 stderr="",
             )
@@ -128,7 +146,7 @@ def test_listening_ports_falls_back_to_lsof_when_ss_and_proc_unavailable(monkeyp
 
     monkeypatch.setattr(bridge_probe.subprocess, "run", fake_run)
     monkeypatch.setattr(bridge_probe, "_proc_listening_ports", lambda: None)
-    assert bridge_probe._listening_ports() == {(43501, 888)}
+    assert bridge_probe._listening_ports() == {(30501, 888)}
 
     # All three unavailable -> None
     def all_fail(cmd, *args, **kwargs):
@@ -160,13 +178,13 @@ def test_probe_via_listeners_fails_fast_when_proc_reports_occupied_port(monkeypa
 
     monkeypatch.setattr(bridge_probe.subprocess, "run", fake_run)
     monkeypatch.setattr(bridge_probe.subprocess, "Popen", fail_popen)
-    monkeypatch.setattr(bridge_probe, "_proc_listening_ports", lambda: {(43002, 9999)})
+    monkeypatch.setattr(bridge_probe, "_proc_listening_ports", lambda: {(30002, 9999)})
 
     proxies = [
         {"name": "p1", "type": "socks5", "server": "1.2.3.4", "port": 1001},
         {"name": "p2", "type": "socks5", "server": "1.2.3.5", "port": 1002},
     ]
-    got = bridge_probe.probe_via_listeners(proxies, 43001, str(tmp_path / "probe"))
+    got = bridge_probe.probe_via_listeners(proxies, 30001, str(tmp_path / "probe"))
     assert got == []
     assert popen_called == []
     assert run_cmds == [["ss", "-tlnp"]]

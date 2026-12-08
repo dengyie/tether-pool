@@ -35,7 +35,7 @@ LOCK = Path("/tmp/pigeonw_pool_refresh.lock")
 BACKUP_DIR = Path("/opt/ip-pool/config/backups")
 BASE_PORT = 12053
 MAX_PORT = 12099          # 槽位扩容上限
-PROBE_POOL = 43001        # 临时探活监听段 (43001-43499, 与 sub 39001-42999 隔离)
+PROBE_POOL = 30001        # 临时探活监听段 (30001-30499, 避开业务桥与 ephemeral 32768-60999)
 KEEP_BACKUPS = 7
 PROXY_PREFIX = "PIGEONW-"
 # 2026-11-19 可用性根修: 死链接计数 (连续 3 轮 fetch 失败/空订阅 → 淘汰本源全部节点)

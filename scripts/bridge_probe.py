@@ -29,10 +29,10 @@ from typing import Dict, Optional, Set, Tuple
 MIHOMO_BIN = "/opt/ip-pool/bin/mihomo"
 
 PROBE_POOL_SEGMENTS: Dict[str, Tuple[int, int]] = {
-    "sub": (39001, 42999),
-    "pigeonw": (43001, 43499),
-    "skyward": (43501, 43999),
-    "teleapi": (44001, 46999),
+    "sub": (61001, 64999),
+    "pigeonw": (30001, 30499),
+    "skyward": (30501, 30999),
+    "teleapi": (31001, 32760),
 }
 
 _PROC_NET_TCP_PATHS: Tuple[str, ...] = ("/proc/net/tcp", "/proc/net/tcp6")
@@ -250,7 +250,7 @@ def probe_via_listeners(
     probe_pool: int,
     probe_dir: str,
     mode: str = "direct",
-    external_controller: str = "127.0.0.1:39998",
+    external_controller: str = "127.0.0.1:65000",
     allow_lan: bool = None,
     max_workers: int = 50,
     extra_proxies=None,

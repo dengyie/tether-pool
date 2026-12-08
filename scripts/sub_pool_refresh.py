@@ -69,7 +69,7 @@ BACKUP_DIR = Path("/opt/ip-pool/config/backups")
 BASE_PORT = 25947
 MAX_PORT = 26999          # 25947-27000 为 huawei-bridge 空闲连续段 (2026-11-22 扩容 499→1053 slots);
                           # 25501-25946 被本桥 skyward(35)/teleapisub(246) listener 占用, sub 段必须跳过
-PROBE_POOL = 39001
+PROBE_POOL = 61001
 KEEP_BACKUPS = 7
 JUNK_SERVERS = {"127.0.0.1", "localhost", "::1", "0.0.0.0"}
 
@@ -426,7 +426,7 @@ def probe_via_listeners(proxies, extra_proxies=None):
     # F9 (二轮 review): 与 pigeonw 刷新共享的探活实现抽到 scripts/bridge_probe.py
     from bridge_probe import probe_via_listeners as _shared
     return _shared(proxies, probe_pool=PROBE_POOL, probe_dir="/tmp/mihomo-probe-sub",
-                   mode="direct", external_controller="127.0.0.1:39998", max_workers=50,
+                   mode="direct", external_controller="127.0.0.1:65000", max_workers=50,
                    extra_proxies=extra_proxies)
 
 _CN_REGION = {
