@@ -1,0 +1,172 @@
+"""tests/test_bridge_probe_isolation.py - 探活段隔离与 /proc/net/tcp 回退探测单测。"""
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+import bridge_probe  # noqa: E402
+import pigeonw_pool_refresh as pigeonw  # noqa: E402
+import skyward_pool_refresh as skyward  # noqa: E402
+import sub_pool_refresh as sub  # noqa: E402
+import teleapi_pool_refresh as teleapi  # noqa: E402
+
+
+EXPECTED_SEGMENTS = {
+    "sub": (39001, 42999),
+    "pigeonw": (43001, 43499),
+    "skyward": (43501, 43999),
+    "teleapi": (44001, 46999),
+}
+
+
+def test_probe_pool_values_match_segments():
+    assert bridge_probe.PROBE_POOL_SEGMENTS == EXPECTED_SEGMENTS
+    mods = {
+        "sub": sub,
+        "pigeonw": pigeonw,
+        "skyward": skyward,
+        "teleapi": teleapi,
+    }
+    for name, mod in mods.items():
+        seg_start, seg_end = bridge_probe.PROBE_POOL_SEGMENTS[name]
+        assert seg_start < seg_end
+        assert mod.PROBE_POOL == seg_start, f"{name}.PROBE_POOL={mod.PROBE_POOL} != {seg_start}"
+
+
+def test_probe_pool_segments_disjoint_from_each_other_and_listener_ports():
+    listener_bridge_range = set(range(11000, 27001))
+    seen_ports = set()
+    for name, (start, end) in bridge_probe.PROBE_POOL_SEGMENTS.items():
+        seg = set(range(start, end + 1))
+        overlap_with_other = seen_ports & seg
+        assert not overlap_with_other, f"{name} overlaps other probe segments: {sorted(overlap_with_other)[:5]}"
+        seen_ports |= seg
+
+        overlap_with_bridge = seg & listener_bridge_range
+        assert not overlap_with_bridge, (
+            f"{name} probe segment {start}-{end} overlaps listener bridge ports 11000..27000"
+        )
+
+
+def test_parse_proc_net_tcp_parses_listen_0a_and_ignores_established_01():
+    # 0x9859 = 39001, 0xA7F9 = 43001, 0xA9ED = 43501, 0xABE1 = 44001, 0x0016 = 22
+    text = """  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 0100007F:9859 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 101001 1 00000000 100 0 0 10 0
+   1: 0100007F:A7F9 0100007F:C350 01 00000000:00000000 00:00000000 00000000     0        0 101002 1 00000000 20 4 30 10 -1
+   2: 00000000000000000000000000000000:A9ED 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000 0 0 101003 1 00000000 100 0 0 10 0
+   3: 0100007F:ABE1 00000000:0000 06 00000000:00000000 00:00000000 00000000     0        0 101004 1 00000000
+   4: malformed_line_without_columns
+"""
+    got = bridge_probe._parse_proc_net_tcp(text)
+    assert got == {(39001, "101001"), (43501, "101003")}
+
+
+def test_proc_inode_to_pid_and_proc_listening_ports(tmp_path, monkeypatch):
+    proc_root = tmp_path / "proc"
+    (proc_root / "4242" / "fd").mkdir(parents=True)
+    (proc_root / "4242" / "fd" / "10").symlink_to("socket:[101001]")
+    (proc_root / "4242" / "fd" / "11").symlink_to("/dev/null")
+    (proc_root / "notapid" / "fd").mkdir(parents=True)
+    (proc_root / "notapid" / "fd" / "1").symlink_to("socket:[999999]")
+
+    tcp_file = tmp_path / "tcp"
+    tcp_file.write_text(
+        "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+        "   0: 0100007F:A7F9 00000000:0000 0A 00000000:00000000 00:00000000 00000000 0 0 101001 1\n"
+        "   1: 0100007F:A7FA 00000000:0000 0A 00000000:00000000 00:00000000 00000000 0 0 202002 1\n",
+        encoding="utf-8",
+    )
+    missing_tcp6 = tmp_path / "tcp6_missing"
+
+    monkeypatch.setattr(bridge_probe, "_PROC_ROOT", str(proc_root))
+    monkeypatch.setattr(bridge_probe, "_PROC_NET_TCP_PATHS", (str(tcp_file), str(missing_tcp6)))
+
+    assert bridge_probe._proc_inode_to_pid() == {"101001": 4242}
+    assert bridge_probe._proc_listening_ports() == {(43001, 4242), (43002, None)}
+
+    # Neither /proc/net/tcp nor /proc/net/tcp6 readable -> None
+    monkeypatch.setattr(
+        bridge_probe,
+        "_PROC_NET_TCP_PATHS",
+        (str(tmp_path / "missing_tcp"), str(missing_tcp6)),
+    )
+    assert bridge_probe._proc_listening_ports() is None
+
+
+def test_listening_ports_uses_proc_when_ss_missing(monkeypatch):
+    calls = []
+
+    def fake_run(cmd, *args, **kwargs):
+        calls.append(cmd[0])
+        if cmd[0] == "ss":
+            raise FileNotFoundError("ss not installed")
+        raise AssertionError(f"unexpected subprocess call: {cmd}")
+
+    monkeypatch.setattr(bridge_probe.subprocess, "run", fake_run)
+    monkeypatch.setattr(bridge_probe, "_proc_listening_ports", lambda: {(43001, 777)})
+
+    assert bridge_probe._listening_ports() == {(43001, 777)}
+    assert calls == ["ss"]
+
+
+def test_listening_ports_falls_back_to_lsof_when_ss_and_proc_unavailable(monkeypatch):
+    def fake_run(cmd, *args, **kwargs):
+        if cmd[0] == "ss":
+            raise FileNotFoundError("ss not installed")
+        if cmd[0] == "lsof":
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=(
+                    "COMMAND   PID USER   FD   TYPE DEVICE SIZE/OFF NODE NAME\n"
+                    "mihomo   888 mango   18u  IPv4 0x1    0t0      TCP 127.0.0.1:43501 (LISTEN)\n"
+                ),
+                stderr="",
+            )
+        raise AssertionError(f"unexpected cmd: {cmd}")
+
+    monkeypatch.setattr(bridge_probe.subprocess, "run", fake_run)
+    monkeypatch.setattr(bridge_probe, "_proc_listening_ports", lambda: None)
+    assert bridge_probe._listening_ports() == {(43501, 888)}
+
+    # All three unavailable -> None
+    def all_fail(cmd, *args, **kwargs):
+        raise FileNotFoundError(cmd[0])
+
+    monkeypatch.setattr(bridge_probe.subprocess, "run", all_fail)
+    assert bridge_probe._listening_ports() is None
+
+
+def test_probe_via_listeners_fails_fast_when_proc_reports_occupied_port(monkeypatch, tmp_path):
+    """ss 缺失但 /proc/net/tcp 报告探活段端口被占时, 必须 fail-fast 返回 [] 且不得起 mihomo Popen。"""
+    fake_bin = tmp_path / "fake-mihomo"
+    fake_bin.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
+    os.chmod(fake_bin, 0o755)
+    monkeypatch.setattr(bridge_probe, "MIHOMO_BIN", str(fake_bin))
+
+    popen_called = []
+    run_cmds = []
+
+    def fake_run(cmd, *args, **kwargs):
+        run_cmds.append(cmd)
+        if cmd[0] == "ss":
+            raise FileNotFoundError("ss not installed")
+        raise AssertionError(f"unexpected subprocess.run: {cmd}")
+
+    def fail_popen(*args, **kwargs):
+        popen_called.append((args, kwargs))
+        raise AssertionError("Popen must not be called when probe port range is occupied")
+
+    monkeypatch.setattr(bridge_probe.subprocess, "run", fake_run)
+    monkeypatch.setattr(bridge_probe.subprocess, "Popen", fail_popen)
+    monkeypatch.setattr(bridge_probe, "_proc_listening_ports", lambda: {(43002, 9999)})
+
+    proxies = [
+        {"name": "p1", "type": "socks5", "server": "1.2.3.4", "port": 1001},
+        {"name": "p2", "type": "socks5", "server": "1.2.3.5", "port": 1002},
+    ]
+    got = bridge_probe.probe_via_listeners(proxies, 43001, str(tmp_path / "probe"))
+    assert got == []
+    assert popen_called == []
+    assert run_cmds == [["ss", "-tlnp"]]

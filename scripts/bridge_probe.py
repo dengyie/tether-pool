@@ -6,7 +6,7 @@ sub_pool_refresh.py 与 pigeonw_pool_refresh.py 此前各持一份 ~90% 相同�
 probe_via_listeners: 起临时 mihomo 核, 为每个 proxy 开一个本地 socks listener,
 经明文 ip-api 查询出口 IP。差异只有三处常量 —— 全部参数化:
 
-  - PROBE_POOL   监听段起点 (sub 39001 / pigeonw 39101, 避免并发冲突)
+  - PROBE_POOL   监听段起点 (见 PROBE_POOL_SEGMENTS, 避免并发冲突)
   - PROBE_DIR    独立 datadir (共享 /tmp 曾有并发写坏 geo 缓存事故)
   - MODE / 控制器 两脚本各自的 mihomo 顶层配置偏好
   - MAX_WORKERS  探活线程数 (sub 50 / pigeonw 20)
@@ -24,8 +24,19 @@ import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Dict, Optional, Set, Tuple
 
 MIHOMO_BIN = "/opt/ip-pool/bin/mihomo"
+
+PROBE_POOL_SEGMENTS: Dict[str, Tuple[int, int]] = {
+    "sub": (39001, 42999),
+    "pigeonw": (43001, 43499),
+    "skyward": (43501, 43999),
+    "teleapi": (44001, 46999),
+}
+
+_PROC_NET_TCP_PATHS: Tuple[str, ...] = ("/proc/net/tcp", "/proc/net/tcp6")
+_PROC_ROOT: str = "/proc"
 
 
 def _parse_ss_ports(text):
@@ -57,15 +68,90 @@ def _parse_lsof_ports(text):
     return pairs
 
 
+def _parse_proc_net_tcp(text: str) -> Set[Tuple[int, str]]:
+    """从 /proc/net/tcp{,6} 文本提取处于 LISTEN (第 4 列 st == '0A') 的 (port, inode) 对。"""
+    pairs: Set[Tuple[int, str]] = set()
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) < 10 or parts[3].upper() != "0A":
+            continue
+        if ":" not in parts[1]:
+            continue
+        hex_port = parts[1].rsplit(":", 1)[1]
+        try:
+            port = int(hex_port, 16)
+        except ValueError:
+            continue
+        if port <= 0:
+            continue
+        inode = parts[9]
+        if not inode.isdigit():
+            continue
+        pairs.add((port, inode))
+    return pairs
+
+
+def _proc_inode_to_pid() -> Dict[str, int]:
+    """扫描 /proc/[0-9]*/fd/* 符号链接, 构建 socket inode -> pid 映射。"""
+    mapping: Dict[str, int] = {}
+    try:
+        proc_entries = os.scandir(_PROC_ROOT)
+    except (PermissionError, FileNotFoundError, OSError):
+        return mapping
+    with proc_entries:
+        for ent in proc_entries:
+            if not ent.name.isdigit():
+                continue
+            pid = int(ent.name)
+            fd_dir = os.path.join(_PROC_ROOT, ent.name, "fd")
+            try:
+                fd_entries = os.scandir(fd_dir)
+            except (PermissionError, FileNotFoundError, OSError):
+                continue
+            with fd_entries:
+                for fd_ent in fd_entries:
+                    try:
+                        target = os.readlink(fd_ent.path)
+                    except (PermissionError, FileNotFoundError, OSError):
+                        continue
+                    if target.startswith("socket:[") and target.endswith("]"):
+                        inode = target[8:-1]
+                        if inode:
+                            mapping.setdefault(inode, pid)
+    return mapping
+
+
+def _proc_listening_ports() -> Optional[Set[Tuple[int, Optional[int]]]]:
+    """读取 /proc/net/tcp{,6} 返回 (port, pid) 集合; 仅当两者皆不可读时返回 None。"""
+    parsed: Set[Tuple[int, str]] = set()
+    readable = False
+    for path in _PROC_NET_TCP_PATHS:
+        try:
+            text = Path(path).read_text(encoding="utf-8", errors="replace")
+            readable = True
+        except (PermissionError, FileNotFoundError, OSError):
+            continue
+        parsed |= _parse_proc_net_tcp(text)
+    if not readable:
+        return None
+    if not parsed:
+        return set()
+    inode_pid = _proc_inode_to_pid()
+    return {(port, inode_pid.get(inode)) for port, inode in parsed}
+
+
 def _listening_ports():
-    """(端口, pid) 集合; ss 不可用 (如 macOS 本地调试) 时回退 lsof, 再不行返回 None。"""
+    """(端口, pid) 集合; 优先 ss -tlnp, 不可用/空时回退 /proc/net/tcp{,6}, 再回退 lsof, 均不可得返回 None。"""
     try:
         r = subprocess.run(["ss", "-tlnp"], capture_output=True, text=True, timeout=5)
         if r.returncode == 0 and r.stdout.strip():
             return _parse_ss_ports(r.stdout)
     except Exception:
         pass
-    try:  # macOS / 无 ss 环境: lsof 按端口归属查
+    proc_ports = _proc_listening_ports()
+    if proc_ports is not None:
+        return proc_ports
+    try:  # macOS / 无 ss 且无 /proc 环境: lsof 按端口归属查
         r = subprocess.run(["lsof", "-nP", "-iTCP", "-sTCP:LISTEN"],
                            capture_output=True, text=True, timeout=5)
         if r.returncode == 0:
@@ -194,7 +280,7 @@ def probe_via_listeners(
     # 39001+ 端口段, 新核 listener 端口冲突被 mihomo 静默跳过, 探活 connect
     # 连到孤儿核的旧配置 -> 假活 (s10-only 探活 16 活全是假象, 清核后 0 活)。
     # 起核前先确认段空闲, 占用即 fail-fast —— 不带着污染探活。
-    # ss/lsof 不可得 (_listening_ports 返回 None, 如裸 macOS) 时跳过, 走宽松兜底。
+    # ss / /proc/net/tcp{,6} / lsof 均不可得 (_listening_ports 返回 None) 时跳过, 走宽松兜底。
     _want_ports = {probe_pool + i for i in range(len(proxies))}
     _occupied = _listening_ports()
     if _occupied is not None:

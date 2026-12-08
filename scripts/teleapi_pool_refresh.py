@@ -12,8 +12,8 @@
   3) 失败 [TELEAPISUB_REFRESH_FAIL] 可 grep 告警
   4) 悬空绑定清理 (旧节点名上的 allocation 直接释放, 消费端下次 acquire 重绑)
 
-安全性: flock 互斥; 探活独立段 39401 (sub 39001 / pigeonw 39101 / genfix 39201 /
-skyward 39301 之外); mihomo 一次起 727 listener 探活 (~40s), 不分批。
+安全性: flock 互斥; 探活独立段 44001 (sub 39001 / pigeonw 43001 / skyward 43501 /
+genfix 39201 之外); mihomo 一次起 727 listener 探活 (~40s), 不分批。
 """
 import fcntl, glob, os, re, subprocess, sys, time
 from pathlib import Path
@@ -41,7 +41,7 @@ MAX_PORT = 30699          # 753 端口 (生产实证 71 个端口双池争抢, m
                           # 搬 29701+ (实测 ss 全空闲, 现有最高 29668), 与 sub/skyward/
                           # s8isp(27xxx)/gen(21-24xxx) 全隔离。消费方按节点名钉, 端口
                           # 换段随全量替换机制天然生效, 无需单独迁移。
-PROBE_POOL = 39401        # 临时探活监听段 (四个既有段之外)
+PROBE_POOL = 44001        # 临时探活监听段 (44001-46999, 与 sub/pigeonw/skyward 隔离)
 PROBE_DIR = "/tmp/mihomo-probe-teleapisub"
 KEEP_BACKUPS = 7
 PROXY_PREFIX = "TELEAPISUB-"
