@@ -223,20 +223,42 @@ def test_render_ingress_policy_atomic_write_and_mihomo_validation(tmp_path):
             received_queries.append(self.path)
             body = json.dumps(
                 {
+                    "entry_id": "hk-1",
+                    "entry_region": "hk",
+                    "user_tier": "standard",
+                    "target_region": "sg",
+                    "target_service": None,
+                    "generated_at": "2026-12-08T07:00:00Z",
                     "candidates": [
                         {
-                            "exit_node": "exit-sg-1",
-                            "route_via": "direct",
-                            "dialer_hint": "socks5",
-                            "effective_rtt_ms": 23.5,
+                            "node_name": "clash-317-pigeonw-17",
+                            "host": "10.0.0.17",
+                            "port": 1080,
+                            "region": "sg",
+                            "egress_type": "residential",
+                            "tier": "standard",
+                            "route_via": "mesh",
+                            "dialer_hint": "EasyTier-mesh-socks",
+                            "effective_rtt_ms": 775.9,
+                            "quality_score": 92.0,
+                            "score": 88.5,
+                            "reasons": ["tier_match"],
                         },
                         {
-                            "exit_node": "exit-sg-2",
-                            "route_via": "mesh",
-                            "dialer_hint": "relay",
+                            "node_name": "exit-sg-2",
+                            "host": "203.0.113.2",
+                            "port": 1080,
+                            "region": "sg",
+                            "egress_type": "datacenter",
+                            "tier": "standard",
+                            "route_via": "direct",
+                            "dialer_hint": "direct-socks",
                             "effective_rtt_ms": 31.2,
+                            "quality_score": 85.0,
+                            "score": 82.0,
+                            "reasons": [],
                         },
-                    ]
+                    ],
                 }
             ).encode("utf-8")
             self.send_response(200)
@@ -316,9 +338,12 @@ def test_render_ingress_policy_atomic_write_and_mihomo_validation(tmp_path):
         assert secret not in res_ok.stdout + res_ok.stderr
         leftovers = [p for p in out_file.parent.iterdir() if p.name.startswith(".render_policy_")]
         assert leftovers == []
-        parsed = yaml.safe_load(out_file.read_text(encoding="utf-8"))
+        content = out_file.read_text(encoding="utf-8")
+        assert "clash-317-pigeonw-17: route_via=mesh dialer_hint=EasyTier-mesh-socks effective_rtt_ms=775.9" in content
+        assert "exit-sg-2: route_via=direct dialer_hint=direct-socks effective_rtt_ms=31.2" in content
+        parsed = yaml.safe_load(content)
         assert parsed["proxy-groups"][0]["name"] == "backbone-hk-1-standard"
-        assert parsed["proxy-groups"][0]["proxies"] == ["exit-sg-1", "exit-sg-2"]
+        assert parsed["proxy-groups"][0]["proxies"] == ["clash-317-pigeonw-17", "exit-sg-2"]
         assert any("entry_id=hk-1" in q and "target_region=sg" in q for q in received_queries)
 
         # 3. Also verify latency_prober runs cleanly under /usr/bin/python3
@@ -331,3 +356,66 @@ def test_render_ingress_policy_atomic_write_and_mihomo_validation(tmp_path):
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_extract_candidates_policy_decision_response_shape():
+    payload = {
+        "entry_id": "hk-1",
+        "entry_region": "hk",
+        "user_tier": "premium",
+        "target_region": "us",
+        "target_service": "openai",
+        "generated_at": "2026-12-08T07:00:00Z",
+        "candidates": [
+            {
+                "node_name": "clash-317-pigeonw-17",
+                "host": "10.0.0.17",
+                "port": 1080,
+                "region": "us",
+                "egress_type": "residential",
+                "tier": "premium",
+                "route_via": "mesh",
+                "dialer_hint": "EasyTier-mesh-socks",
+                "effective_rtt_ms": 775.9,
+                "quality_score": 95.0,
+                "score": 91.2,
+                "reasons": ["low_rtt", "tier_match"],
+            },
+            {
+                "node_name": "us-native-01",
+                "host": "198.51.100.1",
+                "port": 1080,
+                "region": "us",
+                "egress_type": "native_ipv4",
+                "tier": "premium",
+                "route_via": "direct",
+                "dialer_hint": "direct-socks",
+                "effective_rtt_ms": None,
+                "quality_score": 90.0,
+                "score": 84.0,
+                "reasons": [],
+            },
+        ],
+    }
+    candidates = render_policy._extract_candidates(payload)
+    assert candidates == [
+        {
+            "name": "clash-317-pigeonw-17",
+            "route_via": "mesh",
+            "dialer_hint": "EasyTier-mesh-socks",
+            "effective_rtt_ms": 775.9,
+        },
+        {
+            "name": "us-native-01",
+            "route_via": "direct",
+            "dialer_hint": "direct-socks",
+            "effective_rtt_ms": "-",
+        },
+    ]
+    rendered = render_policy.render_policy_yaml(
+        "hk-1", "premium", candidates, target_region="us", target_service="openai"
+    )
+    assert "clash-317-pigeonw-17: route_via=mesh dialer_hint=EasyTier-mesh-socks effective_rtt_ms=775.9" in rendered
+    assert "us-native-01: route_via=direct dialer_hint=direct-socks effective_rtt_ms=-" in rendered
+    parsed = yaml.safe_load(rendered)
+    assert parsed["proxy-groups"][0]["proxies"] == ["clash-317-pigeonw-17", "us-native-01"]

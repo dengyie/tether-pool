@@ -100,7 +100,8 @@ def _extract_candidates(payload: Any) -> List[Dict[str, Any]]:
                 candidates.append({"name": name})
         elif isinstance(item, dict):
             name = (
-                item.get("exit_node")
+                item.get("node_name")
+                or item.get("exit_node")
                 or item.get("node")
                 or item.get("name")
                 or item.get("proxy")
