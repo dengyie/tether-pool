@@ -80,6 +80,21 @@ def make_auth_dependency(
                     return
                 raise HTTPException(status_code=401, detail="Unauthorized")
 
+            if scope == "agent":
+                backbone_token = (service_tokens.get("backbone") or "").strip()
+                if not (api_token or admin_token or backbone_token):
+                    raise HTTPException(
+                        status_code=503,
+                        detail="backbone agent auth is not configured; set IP_POOL_API_TOKEN, IP_POOL_ADMIN_TOKEN, or IP_POOL_SERVICE_TOKENS=backbone=<token>",
+                    )
+                if token and (
+                    secret_eq(token, api_token)
+                    or secret_eq(token, admin_token)
+                    or secret_eq(token, backbone_token)
+                ):
+                    return
+                raise HTTPException(status_code=401, detail="Unauthorized")
+
             raise RuntimeError(f"unknown backbone auth scope: {scope!r}")
 
         return dependency

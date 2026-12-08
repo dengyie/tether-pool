@@ -481,6 +481,54 @@ http://<account_id>:<gateway_password>@<gateway_host>:9101
 
 ---
 
+## 六·补充二、Backbone 延迟矩阵、路由策略与用量对账 (P2)
+
+所有 `/v1/backbone/*` 路由均由 `api/auth.py` 精确放行至路由级 fail-closed 依赖（未知 `/v1/backbone/*` 路径仍受全局鉴权中间件拦截）。
+
+| 端点 | 鉴权 Scope | 允许的凭据 |
+|---|---|---|
+| `POST /v1/backbone/latency` | `agent` | `IP_POOL_API_TOKEN` / `IP_POOL_ADMIN_TOKEN` / `IP_POOL_SERVICE_TOKENS["backbone"]` |
+| `GET /v1/backbone/latency` | `agent` | 同上 |
+| `GET /v1/backbone/policy` | `agent` | 同上 |
+| `POST /v1/backbone/policy/evaluate` | `agent` | 同上 |
+| `POST /v1/backbone/usage/ingest` | `agent` | 同上 |
+| `GET /v1/backbone/usage/summary` | `agent` | 同上 |
+| `GET /v1/backbone/reconcile` | `agent` | 同上 |
+
+- `agent` scope 无需额外携带 `?service=backbone`；三类令牌均未配置时返回 `503`，令牌无效/缺失返回 `401`。
+
+### 1. 延迟矩阵 (`POST /v1/backbone/latency` & `GET /v1/backbone/latency`)
+
+- `POST /v1/backbone/latency`：接收 `{"samples": [{"entry_id", "exit_node", "rtt_ms", "success_rate"}]}`（1–500 条，`rtt_ms > 0`，`0 <= success_rate <= 1`），按 `(entry_id, exit_node)` 原子 upsert，返回 `{"upserted": N}`。
+- `GET /v1/backbone/latency`：支持 `entry_id`、`exit_node`、`max_age_seconds`（1–86400）、`limit`（1–2000，默认 500）过滤，返回 `LatencyMatrixCell` 列表。
+
+### 2. 路由策略评估 (`GET /v1/backbone/policy` & `POST /v1/backbone/policy/evaluate`)
+
+- `GET /v1/backbone/policy` 以查询参数接收与 `PolicyEvaluateRequest` 等价的参数（必填 `entry_id`；可选 `user_tier=standard|premium`、`target_region`、`target_service`、`egress_type`、`limit=1..100`、`max_latency_age_seconds=30..86400`）。
+- `POST /v1/backbone/policy/evaluate` 以 JSON 请求体接收 `PolicyEvaluateRequest`。
+- `entry_id` 不存在时返回 `404`。
+- 过滤与决策规则：
+  - 剔除 `status` 为 `dead`/`frozen`/`disabled` 或含 `frozen` 标签的出口节点。
+  - 若指定 `egress_type`，剔除不匹配节点；若指定 `target_service`，遵循 `region_guard`（如 `muse2api` 剔除 CN 出口）及该服务的活跃隔离记录。
+  - 读取 `max_latency_age_seconds` 窗口内新鲜延迟矩阵（跳过 `success_rate == 0` 的样本），无新鲜数据时回退到节点探测 `latency_ms`。
+  - 同区域族（`cn-* -> cn`、`us-* -> us`）决策 `route_via="direct"`、`dialer_hint="DIRECT"`；跨区域决策 `route_via="mesh"`、`dialer_hint="EasyTier-mesh-socks"`。
+  - 综合 `target_region` 匹配、`user_tier` 偏好、`quality_score`、`effective_rtt_ms`、`success_rate` 及直连加分生成确定性排序与 `reasons`。
+
+### 3. 用量上报、汇总与对账 (`POST /v1/backbone/usage/ingest`, `GET /v1/backbone/usage/summary`, `GET /v1/backbone/reconcile`)
+
+- `POST /v1/backbone/usage/ingest`：接收 `{"batch_id", "date_utc?", "records": [{"exit_node", "bytes_in", "bytes_out", "connections", "entry_id"}]}`（1–500 条）。在遥测库单事务内按 `batch_id` 去重幂等写入 `backbone_exit_usage`（并清理超过 7 天的旧批次），返回 `{"batch_id", "accepted", "duplicate"}`。
+- `GET /v1/backbone/usage/summary`：按 `date_utc`（默认今日 UTC）、`entry_id`、`exit_node`、`limit` 汇总用量行与总量。
+- `GET /v1/backbone/reconcile`：对比接入侧（`entry_id != "gateway"`）与网关出口侧（`entry_id == "gateway"`）字节总量，计算 `drift_bytes`、`drift_ratio` 与 `alert`（超 `drift_threshold` 时为 `true`），并附带 `by_entry` / `by_exit` 明细。
+
+### 4. Backbone Prometheus 指标 (`/metrics`)
+
+- `ip_pool_backbone_entries_total`（gauge）：已注册接入入口总数
+- `ip_pool_backbone_entries_published`（gauge）：TTL 内有效发布入口数
+- `ip_pool_backbone_latency_pairs`（gauge）：延迟矩阵 `(entry_id, exit_node)` 记录数
+- `ip_pool_backbone_exit_bytes_total{direction="in|out",entry_id="..."}`（counter）：按方向与入口汇总的累计流量字节数
+
+---
+
 ## 七、故障域与死节点自愈指标 (R3 / R7)
 
 以下指标由网关进程写入共享的 `runtime_metrics` 表，由控制面 `/metrics` 端点统一渲染，因此**只需抓取控制面一个端点**。

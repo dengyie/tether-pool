@@ -13,7 +13,7 @@ import socket
 import struct
 import time
 import urllib.parse
-from typing import Optional, Tuple, Dict, Any
+from typing import Optional, Tuple, Dict, List, Any
 
 # Ensure project root is in sys.path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -272,6 +272,7 @@ class ForwardProxyGateway:
         # 直方图事务 —— 成功路径上唯一的写操作。改为内存累计 + 5s 批量刷盘,
         # 崩溃最多丢 5s 的 ops 计数 (非计费数据, 可接受)。
         self._metrics_buffer: list = []
+        self._exit_usage_buffer: Dict[str, List[int]] = {}
         self._metrics_flush_interval = max(
             1.0, float(os.environ.get("GATEWAY_METRICS_FLUSH_SEC", "5"))
         )
@@ -968,14 +969,23 @@ class ForwardProxyGateway:
     async def _relay_and_monitor(self, client_reader, client_writer, upstream_node,
                                  remote_reader, remote_writer) -> None:
         """双分支共用的转发尾段: 泵流 (CONNECT 已写 200 / HTTP 已写请求行) +
-        流中断反馈 + 确保上游 socket 关闭。upstream_reset 是唯一计入节点反馈
-        的 outcome (P0 语义: 客户端先断/正常 EOF 不算上游之过)。
+        流中断反馈 + 出口流量计量 + 确保上游 socket 关闭。upstream_reset 是唯一计入
+        节点反馈的 outcome (P0 语义: 客户端先断/正常 EOF 不算上游之过)。
         """
+        counters = [0, 0]
         try:
-            outcome = await pump_streams(client_reader, client_writer, remote_reader, remote_writer)
+            outcome = await pump_streams(
+                client_reader, client_writer, remote_reader, remote_writer,
+                byte_counters=counters,
+            )
             if outcome == "upstream_reset":
                 self._handle_midstream_eol(upstream_node.name, outcome)
         finally:
+            node_name = getattr(upstream_node, "name", "") if upstream_node is not None else ""
+            if node_name:
+                self._ensure_metrics_collector().record_exit_usage(
+                    node_name, counters[1], counters[0], 1
+                )
             remote_writer.close()
 
     def _metrics_exempt(self, method: str, target: str) -> bool:

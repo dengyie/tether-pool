@@ -249,6 +249,27 @@ class StorageBase:
 
                 CREATE INDEX IF NOT EXISTS idx_history_time ON probe_history(probed_at);
                 CREATE INDEX IF NOT EXISTS idx_circuit_events_time ON circuit_events(created_at);
+
+                CREATE TABLE IF NOT EXISTS backbone_exit_usage (
+                    date_utc TEXT NOT NULL,
+                    exit_node TEXT NOT NULL,
+                    entry_id TEXT NOT NULL,
+                    bytes_in INTEGER NOT NULL DEFAULT 0,
+                    bytes_out INTEGER NOT NULL DEFAULT 0,
+                    connections INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (date_utc, exit_node, entry_id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_backbone_usage_date_entry
+                    ON backbone_exit_usage(date_utc, entry_id);
+
+                CREATE TABLE IF NOT EXISTS backbone_usage_batches (
+                    batch_id TEXT PRIMARY KEY,
+                    ingested_at TEXT NOT NULL,
+                    record_count INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_backbone_batches_at
+                    ON backbone_usage_batches(ingested_at);
             """)
 
     def _bump_table_version(self, conn, table_name: str = "nodes") -> int:
@@ -469,6 +490,17 @@ class StorageBase:
                 CREATE INDEX IF NOT EXISTS idx_backbone_entries_region ON backbone_entries(region);
                 CREATE INDEX IF NOT EXISTS idx_backbone_entries_publish
                     ON backbone_entries(enabled, health, health_checked_at);
+
+                CREATE TABLE IF NOT EXISTS backbone_latency_matrix (
+                    entry_id TEXT NOT NULL,
+                    exit_node TEXT NOT NULL,
+                    rtt_ms REAL NOT NULL,
+                    success_rate REAL NOT NULL,
+                    measured_at TEXT NOT NULL,
+                    PRIMARY KEY (entry_id, exit_node)
+                );
+                CREATE INDEX IF NOT EXISTS idx_backbone_latency_entry
+                    ON backbone_latency_matrix(entry_id, measured_at);
             """)
 
             # Migration for existing databases

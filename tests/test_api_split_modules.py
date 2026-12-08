@@ -26,6 +26,8 @@ SPLIT_MODULES = (
     "api/routes_nodes.py",
     "api/routes_export.py",
     "api/routes_allocation.py",
+    "api/backbone.py",
+    "api/backbone_p2.py",
 )
 
 
@@ -114,6 +116,12 @@ def test_app_registers_all_expected_paths_and_methods():
         "/v1/entries/{entry_id}": {"GET", "PUT", "DELETE"},
         "/v1/entries/{entry_id}/health": {"POST"},
         "/v1/backbone/entries": {"GET"},
+        "/v1/backbone/latency": {"GET", "POST"},
+        "/v1/backbone/policy": {"GET"},
+        "/v1/backbone/policy/evaluate": {"POST"},
+        "/v1/backbone/usage/ingest": {"POST"},
+        "/v1/backbone/usage/summary": {"GET"},
+        "/v1/backbone/reconcile": {"GET"},
     }
     for path, methods in expected.items():
         assert path in route_methods, f"Missing route: {path}"

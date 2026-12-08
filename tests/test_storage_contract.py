@@ -16,7 +16,10 @@ import api.lifecycle
 import api.routes_allocation
 import api.routes_export
 import api.routes_nodes
+import api.backbone
+import api.backbone_p2
 import api.server
+import core.backbone_policy
 from core.storage import Storage
 
 _STORAGE_REF = re.compile(r"\bstorage\.([A-Za-z_][A-Za-z0-9_]*)")
@@ -27,6 +30,9 @@ _API_MODULES = (
     api.routes_nodes,
     api.routes_export,
     api.routes_allocation,
+    api.backbone,
+    api.backbone_p2,
+    core.backbone_policy,
 )
 
 
@@ -55,5 +61,5 @@ def test_api_server_storage_contract():
 def test_storage_contract_covers_critical_methods():
     """契约面不能退化成空集：关键方法必须在引用清单里（防 regex 失效静默通过）。"""
     refs = _referenced_storage_attrs()
-    for critical in ("upsert_nodes", "list_frozen_due", "record_circuit_event"):
+    for critical in ("upsert_nodes", "list_frozen_due", "record_circuit_event", "upsert_latency_samples", "ingest_exit_usage", "get_backbone_reconcile"):
         assert critical in refs, f"storage.{critical} 应被 api/* 引用"

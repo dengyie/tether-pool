@@ -84,6 +84,7 @@ class MetricsCollector:
         lines.append("")
 
         lines.extend(self._runtime_metrics_block())
+        lines.extend(self._backbone_metrics_block())
 
         return "\n".join(lines) + "\n"
 
@@ -202,4 +203,43 @@ class MetricsCollector:
                 lines.append(f'ip_pool_quarantine_active{{service="{_escape_label(svc)}"}} {len(per_service[svc])}')
             lines.append("")
 
+        return lines
+
+    def _backbone_metrics_block(self) -> List[str]:
+        if not hasattr(self.storage, "get_backbone_metrics_summary"):
+            return []
+        try:
+            summary = self.storage.get_backbone_metrics_summary()
+        except Exception:
+            return []
+        if not isinstance(summary, dict):
+            return []
+
+        lines: List[str] = [
+            "# HELP ip_pool_backbone_entries_total Total registered backbone ingress entries",
+            "# TYPE ip_pool_backbone_entries_total gauge",
+            f'ip_pool_backbone_entries_total {int(summary.get("entries_total", 0))}',
+            "",
+            "# HELP ip_pool_backbone_entries_published Currently published backbone ingress entries",
+            "# TYPE ip_pool_backbone_entries_published gauge",
+            f'ip_pool_backbone_entries_published {int(summary.get("entries_published", 0))}',
+            "",
+            "# HELP ip_pool_backbone_latency_pairs Recorded (entry_id, exit_node) latency matrix pairs",
+            "# TYPE ip_pool_backbone_latency_pairs gauge",
+            f'ip_pool_backbone_latency_pairs {int(summary.get("latency_pairs", 0))}',
+            "",
+        ]
+        exit_bytes = summary.get("exit_bytes_by_entry") or []
+        if exit_bytes:
+            lines.append("# HELP ip_pool_backbone_exit_bytes_total Cumulative backbone traffic bytes by direction and entry_id")
+            lines.append("# TYPE ip_pool_backbone_exit_bytes_total counter")
+            for item in exit_bytes:
+                eid = _escape_label(item.get("entry_id", "unknown"))
+                lines.append(
+                    f'ip_pool_backbone_exit_bytes_total{{direction="in",entry_id="{eid}"}} {int(item.get("bytes_in", 0))}'
+                )
+                lines.append(
+                    f'ip_pool_backbone_exit_bytes_total{{direction="out",entry_id="{eid}"}} {int(item.get("bytes_out", 0))}'
+                )
+            lines.append("")
         return lines

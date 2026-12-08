@@ -22,6 +22,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from api import auth, lifecycle, routes_allocation, routes_export
 from api.auth import ADMIN_PATH_PREFIXES, AUTH_COOKIE_NAME
 from api.backbone import build_router, make_auth_dependency
+from api.backbone_p2 import build_p2_router
 from api.routes_allocation import build_allocation_router
 from api.routes_export import (
     _EXPORT_CLASH_DEFAULT_LIMIT,
@@ -251,15 +252,22 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Backbone ingress registry (P0) + domain routers
+# Backbone ingress registry (P0 + P2) + domain routers
+_backbone_auth_dep = make_auth_dependency(
+    get_api_token=lambda: API_TOKEN,
+    get_admin_token=lambda: ADMIN_TOKEN,
+    get_service_tokens=lambda: SERVICE_TOKENS,
+)
 app.include_router(
     build_router(
         get_storage=lambda: storage,
-        auth_dependency=make_auth_dependency(
-            get_api_token=lambda: API_TOKEN,
-            get_admin_token=lambda: ADMIN_TOKEN,
-            get_service_tokens=lambda: SERVICE_TOKENS,
-        ),
+        auth_dependency=_backbone_auth_dep,
+    )
+)
+app.include_router(
+    build_p2_router(
+        get_storage=lambda: storage,
+        auth_dependency=_backbone_auth_dep,
     )
 )
 _nodes_router = build_nodes_router(_STATE)

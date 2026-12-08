@@ -4,8 +4,8 @@ pump_streams 是网关热路径: 半关闭语义 + 失败来源分类 (read/writ
 产出 'upstream_reset' / 'upstream_eof' / 'client_first' / 'client_error' / 'both_error'。
 """
 import asyncio
-
 import logging
+from typing import List, Optional
 
 logger = logging.getLogger("tetherpool.gateway.relay")
 
@@ -17,7 +17,14 @@ BUFFER_SIZE = 65536
 HALF_CLOSE_GRACE_SECONDS = 5.0
 
 
-async def pump_streams(r1: asyncio.StreamReader, w1: asyncio.StreamWriter, r2: asyncio.StreamReader, w2: asyncio.StreamWriter) -> str:
+async def pump_streams(
+    r1: asyncio.StreamReader,
+    w1: asyncio.StreamWriter,
+    r2: asyncio.StreamReader,
+    w2: asyncio.StreamWriter,
+    *,
+    byte_counters: Optional[List[int]] = None,
+) -> str:
     """
     Bidirectionally pumps data between client and upstream proxy.
 
@@ -41,7 +48,7 @@ async def pump_streams(r1: asyncio.StreamReader, w1: asyncio.StreamWriter, r2: a
     把「客户端活跃上传时上游死亡」(t1 写半边失败) 误判为 client_error —— 半个
     EOF 闭环一直开着。
     """
-    async def _forward(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+    async def _forward(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, idx: int):
         result = ("eof", None)
         try:
             while True:
@@ -59,6 +66,8 @@ async def pump_streams(r1: asyncio.StreamReader, w1: asyncio.StreamWriter, r2: a
                 try:
                     writer.write(data)
                     await writer.drain()
+                    if byte_counters is not None:
+                        byte_counters[idx] += len(data)
                 except asyncio.CancelledError:
                     raise
                 except Exception:
@@ -73,8 +82,8 @@ async def pump_streams(r1: asyncio.StreamReader, w1: asyncio.StreamWriter, r2: a
             except (NotImplementedError, RuntimeError, OSError):
                 pass
 
-    t1 = asyncio.create_task(_forward(r1, w2))  # 读客户端, 写上游
-    t2 = asyncio.create_task(_forward(r2, w1))  # 读上游, 写客户端
+    t1 = asyncio.create_task(_forward(r1, w2, 0))  # 读客户端, 写上游 (bytes_out)
+    t2 = asyncio.create_task(_forward(r2, w1, 1))  # 读上游, 写客户端 (bytes_in)
     try:
         done, pending = await asyncio.wait({t1, t2}, return_when=asyncio.FIRST_COMPLETED)
         t1_done, t1_res = t1 in done, None

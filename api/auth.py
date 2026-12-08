@@ -23,6 +23,21 @@ ADMIN_PATH_PREFIXES = (
     "/v1/nodes", "/v1/config/", "/v1/probe", "/v1/circuit/", "/v1/entries",
 )
 
+# Exact /v1/backbone/* paths that enforce fail-closed route-level auth via
+# Depends(require_manifest) / Depends(require_agent). Bypassing the global
+# middleware prevents POST/GET agent requests without ?service= from being
+# rejected before reaching FastAPI route dependencies, while unknown paths
+# remain subject to the global middleware.
+_BACKBONE_SELF_AUTH_PATHS = frozenset({
+    "/v1/backbone/entries",
+    "/v1/backbone/latency",
+    "/v1/backbone/policy",
+    "/v1/backbone/policy/evaluate",
+    "/v1/backbone/usage/ingest",
+    "/v1/backbone/usage/summary",
+    "/v1/backbone/reconcile",
+})
+
 _AUTH_PEEK_BODY_LIMIT = 256 * 1024
 
 
@@ -109,7 +124,7 @@ def make_bearer_auth_middleware(state: Any):
         # 2026-12-06: guard 纳入 ADMIN_TOKEN —— 旧条件 `API_TOKEN or SERVICE_TOKENS`
         # 漏掉「仅 ADMIN_TOKEN」部署, 中间件整体旁路使管理令牌沦为死配置。
         if api_token or service_tokens or admin_token:
-            if request.url.path != "/health":
+            if request.url.path != "/health" and request.url.path not in _BACKBONE_SELF_AUTH_PATHS:
                 token = _provided_token(request, cookie_name=cookie_name)
                 svc = await _request_service(request) if service_tokens else None
                 service_token_admin_path = is_admin_path(request.url.path, prefixes=admin_prefixes)
