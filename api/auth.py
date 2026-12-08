@@ -141,6 +141,17 @@ def make_bearer_auth_middleware(state: Any):
                     # 管理专用令牌: 仅 admin 路径; 消费方 token 不能借此变成
                     # 管理凭据 (上面 service_token_admin_path 分支仍拒绝它们)。
                     authorized = True
+                elif (
+                    request.url.path == "/v1/nodes"
+                    and request.method in ("GET", "HEAD")
+                    and service_tokens
+                    and svc in (None, "backbone")
+                    and token
+                    and _tok_eq(token, (service_tokens.get("backbone") or "").strip())
+                ):
+                    # Least-privilege read-only node listing for backbone latency probers.
+                    # Never grants writes, single-node admin routes, or other service tokens.
+                    authorized = True
                 elif service_token_admin_path:
                     # A consumer token must never become an admin credential merely by
                     # adding ?service=<consumer> to an infrastructure route.
