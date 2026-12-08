@@ -16,11 +16,12 @@ steer 配置与 `_steer_node_universe` 留在 gateway (热路径 `_open_upstream
 import asyncio
 import collections
 import logging
+import os
 import time
 from typing import Dict
 
 from core.models import HealthStatus, ProxyNode
-from core.prober import Prober
+from core.prober import Prober, _is_mesh_node
 from core.target_health import TARGET_CLASS_CANARIES
 
 logger = logging.getLogger("tetherpool.gateway")
@@ -56,6 +57,7 @@ class TargetHealthProbeLoop:
         gw = self._gw
         prober = Prober(gw.storage, timeout=gw.target_probe_timeout)
         sem = asyncio.Semaphore(gw.target_probe_concurrency)
+        mesh_sem = asyncio.Semaphore(int(os.environ.get("IP_POOL_MESH_PROBE_CONCURRENCY", "6")))
         while True:
             await asyncio.sleep(gw.target_probe_interval)
             round_start = time.monotonic()
@@ -88,28 +90,47 @@ class TargetHealthProbeLoop:
                 round_fail: Dict[str, int] = {}
                 round_skip: Dict[str, int] = {}
                 round_errs: "collections.Counter[str]" = collections.Counter()
-                for cls, url in TARGET_CLASS_CANARIES.items():
-                    async def _one(node: ProxyNode, cls=cls, url=url):
+
+                async def _probe_node(node: ProxyNode):
+                    due = []
+                    for cls, url in TARGET_CLASS_CANARIES.items():
                         # 慢性坏退避 (2026-12-05): 已判坏且未到重检时刻的
                         # (node,class) 沿用上轮判决, 不再每轮白烧 8s 超时 ——
                         # 91 个绑定节点对 google/openai 单向阻断, 每轮 25-30s
                         # 探测全是噪声; 判决在 hold_until 前保持, steering 不放行。
                         if not gw.target_health.should_probe(node.name, cls):
                             round_skip[cls] = round_skip.get(cls, 0) + 1
-                            return
-                        async with sem:
-                            res = await prober.probe_target_service(node, url)
-                        gw.target_health.record(node.name, cls, res.success, res.error or "")
-                        if res.success:
-                            round_ok[cls] = round_ok.get(cls, 0) + 1
                         else:
-                            round_fail[cls] = round_fail.get(cls, 0) + 1
-                            # 聚合同类错误签名: 系统性故障 (依赖/代码/网络) 会
-                            # 表现为成千上万条同字符串失败, 这是"静默全灭"的探针。
-                            round_errs[(res.error or "unknown")[:80]] += 1
+                            due.append((cls, url))
+                    if not due:
+                        return
 
-                    # return_exceptions: 单个探测异常不得吞掉本轮其余结果 (un-awaited 孤儿任务教训)
-                    await asyncio.gather(*[_one(n) for n in healthy], return_exceptions=True)
+                    async def _probe_due_classes():
+                        for cls, url in due:
+                            try:
+                                res = await prober.probe_target_service(node, url)
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception:
+                                continue
+                            gw.target_health.record(node.name, cls, res.success, res.error or "")
+                            if res.success:
+                                round_ok[cls] = round_ok.get(cls, 0) + 1
+                            else:
+                                round_fail[cls] = round_fail.get(cls, 0) + 1
+                                # 聚合同类错误签名: 系统性故障 (依赖/代码/网络) 会
+                                # 表现为成千上万条同字符串失败, 这是"静默全灭"的探针。
+                                round_errs[(res.error or "unknown")[:80]] += 1
+
+                    async with sem:
+                        if _is_mesh_node(node):
+                            async with mesh_sem:
+                                await _probe_due_classes()
+                        else:
+                            await _probe_due_classes()
+
+                # return_exceptions: 单个探测异常不得吞掉本轮其余结果 (un-awaited 孤儿任务教训)
+                await asyncio.gather(*[_probe_node(n) for n in healthy], return_exceptions=True)
                 counts = gw.target_health.bad_counts()
                 # 轮末释放探活 client 池 (2026-12-05 内存治理): 每节点 1 个
                 # AsyncClient 常驻连接池, 412 个约 100MB, 而两轮之间的空闲期

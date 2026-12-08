@@ -31,7 +31,6 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from core.yaml_util import yaml_safe_load  # noqa: E402
 from gateway.transport import socks5_handshake_on_stream  # noqa: E402
 
 LISTEN_HOST = os.environ.get("MESH_CHAIN_LISTEN_HOST", "127.0.0.1")
@@ -68,6 +67,159 @@ def log(*args):
         print("[mesh-chain]", *args, flush=True)
 
 
+def _strip_yaml_inline_comment(text: str) -> str:
+    """Strip an unquoted YAML `# ...` comment while preserving `#` inside quotes."""
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and in_double:
+            i += 2
+            continue
+        if ch == "'" and not in_double:
+            if in_single and i + 1 < n and text[i + 1] == "'":
+                i += 2
+                continue
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == "#" and not in_single and not in_double:
+            if i == 0 or text[i - 1].isspace():
+                return text[:i].rstrip()
+        i += 1
+    return text.rstrip()
+
+
+def _unquote_yaml_scalar(val: str) -> str | None:
+    s = val.strip()
+    if not s:
+        return None
+    if len(s) >= 2 and s[0] == "'" and s[-1] == "'":
+        return s[1:-1].replace("''", "'")
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        inner = s[1:-1]
+        out = []
+        i = 0
+        n = len(inner)
+        while i < n:
+            if inner[i] == "\\" and i + 1 < n:
+                nxt = inner[i + 1]
+                if nxt in ('"', "\\", "/"):
+                    out.append(nxt)
+                elif nxt == "n":
+                    out.append("\n")
+                elif nxt == "t":
+                    out.append("\t")
+                elif nxt == "r":
+                    out.append("\r")
+                else:
+                    out.append("\\" + nxt)
+                i += 2
+            else:
+                out.append(inner[i])
+                i += 1
+        return "".join(out)
+    if s in ("null", "Null", "NULL", "~"):
+        return None
+    return s
+
+
+def _parse_nodes_yaml_streaming(path: str) -> dict[str, tuple[str, int]]:
+    """Stream-parse block YAML under top-level `nodes:` without importing PyYAML."""
+    mapping: dict[str, tuple[str, int]] = {}
+    in_nodes = False
+    list_indent: int | None = None
+    item_key_indent: int | None = None
+    cur_name: str | None = None
+    cur_host: str | None = None
+    cur_port: str | None = None
+
+    def _flush() -> None:
+        nonlocal cur_name, cur_host, cur_port
+        if cur_name and cur_host and cur_port is not None:
+            port_val = int(cur_port)
+            if port_val:
+                mapping[cur_name] = (cur_host, port_val)
+        cur_name = None
+        cur_host = None
+        cur_port = None
+
+    def _assign_kv(key_raw: str, val_raw: str) -> None:
+        nonlocal cur_name, cur_host, cur_port
+        key = _unquote_yaml_scalar(key_raw)
+        if key not in ("name", "host", "port"):
+            return
+        val = _unquote_yaml_scalar(val_raw)
+        if key == "name":
+            cur_name = val
+        elif key == "host":
+            cur_host = val
+        elif key == "port":
+            cur_port = val
+
+    with open(path, "r", encoding="utf-8") as f:
+        for line_idx, raw in enumerate(f):
+            line = raw.rstrip("\r\n")
+            if line_idx == 0:
+                line = line.lstrip("\ufeff")
+            cleaned = _strip_yaml_inline_comment(line)
+            if not cleaned or not cleaned.strip():
+                continue
+            indent = len(cleaned) - len(cleaned.lstrip(" "))
+            stripped = cleaned.lstrip(" ")
+
+            if not in_nodes:
+                if indent == 0 and stripped == "nodes:":
+                    in_nodes = True
+                continue
+
+            if indent == 0 and not stripped.startswith("-"):
+                if stripped == "---":
+                    continue
+                _flush()
+                in_nodes = False
+                list_indent = None
+                item_key_indent = None
+                if stripped == "nodes:":
+                    in_nodes = True
+                continue
+
+            if stripped == "-" or stripped.startswith("- "):
+                if list_indent is None or indent == list_indent:
+                    list_indent = indent
+                    _flush()
+                    item_key_indent = None
+                    after_dash = stripped[1:]
+                    rest = after_dash.lstrip(" ")
+                    if not rest:
+                        continue
+                    item_key_indent = indent + 1 + (len(after_dash) - len(rest))
+                    if ":" in rest:
+                        k, _, v = rest.partition(":")
+                        if not v or v[0].isspace():
+                            _assign_kv(k, v)
+                    continue
+                if indent > list_indent:
+                    continue
+
+            if item_key_indent is None:
+                if list_indent is not None and indent > list_indent:
+                    item_key_indent = indent
+                else:
+                    continue
+
+            if indent == item_key_indent and ":" in stripped:
+                k, _, v = stripped.partition(":")
+                if not v or v[0].isspace():
+                    _assign_kv(k, v)
+
+    if in_nodes:
+        _flush()
+    return mapping
+
+
 def load_node_map() -> dict:
     """nodes.yaml -> {name: (host, port)}; reloads only when the file changes."""
     global _node_map, _node_map_mtime
@@ -78,19 +230,22 @@ def load_node_map() -> dict:
     if mtime == _node_map_mtime and _node_map:
         return _node_map
     try:
-        with open(NODES_FILE, "r", encoding="utf-8") as f:
-            data = yaml_safe_load(f) or {}
-        mapping = {}
-        for item in data.get("nodes", []) or []:
-            name = item.get("name")
-            host = item.get("host")
-            port = item.get("port")
-            if name and host and port:
-                mapping[name] = (str(host), int(port))
+        mapping = _parse_nodes_yaml_streaming(NODES_FILE)
+        if not mapping and os.path.getsize(NODES_FILE) > 0:
+            from core.yaml_util import yaml_safe_load
+
+            with open(NODES_FILE, "r", encoding="utf-8") as f:
+                data = yaml_safe_load(f) or {}
+            for item in data.get("nodes", []) or []:
+                name = item.get("name")
+                host = item.get("host")
+                port = item.get("port")
+                if name and host and port:
+                    mapping[name] = (str(host), int(port))
+            del data
+            gc.collect()
         _node_map = mapping
         _node_map_mtime = mtime
-        del data
-        gc.collect()
         print(f"[mesh-chain] node map loaded: {len(mapping)} nodes from {NODES_FILE}", flush=True)
     except Exception as exc:  # noqa: BLE001 - keep serving the last good map
         print(f"[mesh-chain] node map reload failed ({exc}); keeping {len(_node_map)} nodes", flush=True)

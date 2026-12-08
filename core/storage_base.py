@@ -149,6 +149,7 @@ class StorageBase:
             conn.row_factory = sqlite3.Row
             try:
                 conn.execute("PRAGMA foreign_keys = ON;")
+                conn.execute("PRAGMA synchronous = NORMAL;")
                 # WAL 自动 checkpoint 上限 (HA 加固): 默认 1000 页在长事务读者
                 # (探活线程池) 存在时可能压不住, WAL 无限增长最终打满磁盘
                 # (97% 事故同型)。10000 页 ≈ 40MB, checkpoint 由后续写自然触发。
@@ -211,9 +212,14 @@ class StorageBase:
             try:
                 conn.execute("PRAGMA journal_mode = WAL;")
                 conn.execute("PRAGMA synchronous = NORMAL;")
-                conn.execute("PRAGMA wal_autocheckpoint = 2000;")
+                conn.execute("PRAGMA wal_autocheckpoint = 1000;")
                 conn.execute("PRAGMA cache_size = -512;")
                 conn.execute("PRAGMA busy_timeout = 10000;")
+                try:
+                    conn.execute("PRAGMA mmap_size = 67108864;")
+                except sqlite3.OperationalError as _mmap_exc:
+                    logging.getLogger("tetherpool.storage").debug(
+                        "Telemetry mmap_size unavailable on this connection: %s", _mmap_exc)
             except sqlite3.OperationalError as e:
                 logging.getLogger("tetherpool.storage").warning(
                     "Telemetry PRAGMA setup degraded on new connection: %s", e)
@@ -248,6 +254,7 @@ class StorageBase:
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_history_time ON probe_history(probed_at);
+                CREATE INDEX IF NOT EXISTS idx_history_probed_node_success ON probe_history(probed_at, node_name, success);
                 CREATE INDEX IF NOT EXISTS idx_circuit_events_time ON circuit_events(created_at);
 
                 CREATE TABLE IF NOT EXISTS backbone_exit_usage (

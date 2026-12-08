@@ -296,6 +296,7 @@ class CircuitBreaker:
     # Envoy success_rate_minimum_hosts 思想: 小样本不做统计性拒绝 —— 全池节点数
     # 低于该值时 (单测/极小部署) guard 直接放行, 否则 1 个节点 dead = 100% 必拦。
     MIN_POOL_FOR_GUARD = 20
+    MIN_DOMAIN_SIZE_FOR_GUARD = 2
 
     @classmethod
     def allow_trip(cls, node: ProxyNode, conn) -> Tuple[bool, str]:
@@ -331,7 +332,7 @@ class CircuitBreaker:
                 "AND status != 'disabled' AND tags NOT LIKE '%\"frozen\"%'",
                 (domain, domain)).fetchone()
             total, dead = (row[0] or 0), (row[1] or 0)
-            if total > 0 and (dead + 1) / total > cls.DOMAIN_DEAD_RATIO_CAP:
+            if total >= cls.MIN_DOMAIN_SIZE_FOR_GUARD and (dead + 1) / total > cls.DOMAIN_DEAD_RATIO_CAP:
                 return False, f"ejection_capped_domain_over_{int(cls.DOMAIN_DEAD_RATIO_CAP * 100)}pct"
         row = conn.execute(
             "SELECT COUNT(*), SUM(CASE WHEN status='dead' THEN 1 ELSE 0 END) "

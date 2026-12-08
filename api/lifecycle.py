@@ -180,32 +180,35 @@ async def scheduled_probe_sweep(state: Any) -> None:
     state._probe_pending = True
     try:
         async with probe_lock:
-            print("[*] Starting scheduled full pool probe...")
-            _t0 = time.perf_counter()
-            results = await state.prober.probe_all(concurrency=state.PROBE_CONCURRENCY)
-            elapsed = time.perf_counter() - _t0
-            healthy = sum(1 for r in results if r.success)
-            # 静默降级护栏 (2026-12-05 review): 池过半不健时健康率本身就不可信,
-            # 打印占比便于事后比对数轮趋势 —— target 探活那次全灭若发生在这里,
-            # 会在 n 轮日志里以低于 50% 的占比连续出现, 不再无痕。
-            # 2026-12-06 修正: 旧条件 `healthy and ...` 在 0 健康时反而不告警 ——
-            # 巡检全灭是最严重的静默降级。改为「有结果且健康率 <50%」即告警
-            # (含 0/N); results 为空仍不告警, 不把空池误报成降级。
-            ratio = (healthy / len(results)) * 100 if results else 0.0
-            print(f"[+] Scheduled probe finished: {healthy}/{len(results)} nodes healthy "
-                  f"({ratio:.1f}%) in {elapsed:.0f}s.")
-            if results and healthy / len(results) < 0.5:
-                print(f"[!] WARNING: probe healthy ratio {ratio:.1f}% < 50% — "
-                      f"suspect systematic node/exit failure, check probe logs.")
-            # prune 是 7 天历史的大 DELETE (百万行级), 事务持有写锁可达秒级;
-            # 必须移出事件环 (三轮 review #5: 事件环上一次锁等待冻结全部端点 10s)
-            keep_days = state.PROBE_HISTORY_KEEP_DAYS
-            pruned = await asyncio.to_thread(state.storage.prune_event_tables,
-                                             keep_days=keep_days)
-            pruned_total = {k: v for k, v in pruned.items() if v}
-            if pruned_total:
-                detail = ", ".join(f"{k}={v}" for k, v in pruned_total.items())
-                print(f"[+] Pruned stale event rows (>{keep_days}d): {detail}")
+            try:
+                print("[*] Starting scheduled full pool probe...")
+                _t0 = time.perf_counter()
+                results = await state.prober.probe_all(concurrency=state.PROBE_CONCURRENCY)
+                elapsed = time.perf_counter() - _t0
+                healthy = sum(1 for r in results if r.success)
+                # 静默降级护栏 (2026-12-05 review): 池过半不健时健康率本身就不可信,
+                # 打印占比便于事后比对数轮趋势 —— target 探活那次全灭若发生在这里,
+                # 会在 n 轮日志里以低于 50% 的占比连续出现, 不再无痕。
+                # 2026-12-06 修正: 旧条件 `healthy and ...` 在 0 健康时反而不告警 ——
+                # 巡检全灭是最严重的静默降级。改为「有结果且健康率 <50%」即告警
+                # (含 0/N); results 为空仍不告警, 不把空池误报成降级。
+                ratio = (healthy / len(results)) * 100 if results else 0.0
+                print(f"[+] Scheduled probe finished: {healthy}/{len(results)} nodes healthy "
+                      f"({ratio:.1f}%) in {elapsed:.0f}s.")
+                if results and healthy / len(results) < 0.5:
+                    print(f"[!] WARNING: probe healthy ratio {ratio:.1f}% < 50% — "
+                          f"suspect systematic node/exit failure, check probe logs.")
+                # prune 是 7 天历史的大 DELETE (百万行级), 事务持有写锁可达秒级;
+                # 必须移出事件环 (三轮 review #5: 事件环上一次锁等待冻结全部端点 10s)
+                keep_days = state.PROBE_HISTORY_KEEP_DAYS
+                pruned = await asyncio.to_thread(state.storage.prune_event_tables,
+                                                 keep_days=keep_days)
+                pruned_total = {k: v for k, v in pruned.items() if v}
+                if pruned_total:
+                    detail = ", ".join(f"{k}={v}" for k, v in pruned_total.items())
+                    print(f"[+] Pruned stale event rows (>{keep_days}d): {detail}")
+            finally:
+                await state.prober.close_clients()
     finally:
         state._probe_pending = False
 
@@ -222,6 +225,8 @@ async def background_probe_loop(state: Any) -> None:
 async def sick_probe_sweep(state: Any) -> None:
     """One sick-sweep tick: fast re-probe of DEGRADED nodes only (extracted
     for test drivability, same pattern as _scheduled_probe_sweep)."""
+    if state._probe_lock.locked():
+        return
     # list_nodes 是全表查询 (3600 行), 移出事件环 (review #5)
     sick = (await asyncio.to_thread(state.storage.list_nodes,
                                     status=HealthStatus.DEGRADED.value))[:state.PROBE_SICK_CAP]
@@ -404,10 +409,11 @@ def node_lifecycle_janitor_sweep(state: Any) -> dict:
                     thawed.append(name)
             except Exception as e:
                 print(f"[-] Janitor thaw {name} failed: {e}")
+    thawed_set = set(thawed)
     # ---- 冻结层 (24h): 只处理未冻结的 (idempotent) ----
     freeze_cutoff = (now - timedelta(hours=freeze_hours)).isoformat()
     for node in storage.list_dead_since_before(freeze_cutoff):
-        if "frozen" in node.tags:
+        if node.name in thawed_set or "frozen" in node.tags:
             continue
         if storage.freeze_node(node.name):
             frozen.append(node.name)
@@ -418,6 +424,8 @@ def node_lifecycle_janitor_sweep(state: Any) -> dict:
         for name in storage.list_chronic_failed(
                 ratio_window_days, ratio_min_probes, ratio_max_ok):
             try:
+                if name in thawed_set:
+                    continue
                 node = storage.get_node(name)
                 if not node or "frozen" in node.tags:
                     continue

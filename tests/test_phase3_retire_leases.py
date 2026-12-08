@@ -32,7 +32,7 @@ def test_fresh_storage_has_no_leases_table_and_wal_tuned(tmp_path):
             assert hot_ckpt == 1000
         with st._get_telemetry_conn() as tconn:
             tel_ckpt = tconn.execute("PRAGMA wal_autocheckpoint").fetchone()[0]
-            assert tel_ckpt == 2000
+            assert tel_ckpt == 1000
     finally:
         st.close()
 
