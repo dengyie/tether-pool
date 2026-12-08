@@ -28,6 +28,11 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+import errno
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 import hashlib
 import json
 import math
@@ -191,6 +196,29 @@ def _save_state_atomic(state_path: Path, inode: int, offset: int) -> None:
         raise
 
 
+def _bridge_lock_path(state_path: Path) -> Path:
+    return state_path.with_name(state_path.name + ".lock")
+
+
+def _acquire_bridge_lock(state_path: Path) -> Optional[Any]:
+    lock_path = _bridge_lock_path(state_path)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_file = open(lock_path, "a+", encoding="utf-8")
+    if fcntl is None:
+        return lock_file
+    try:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        lock_file.close()
+        return None
+    except OSError as exc:
+        lock_file.close()
+        if exc.errno in (errno.EAGAIN, errno.EACCES):
+            return None
+        raise
+    return lock_file
+
+
 def _parse_nonneg_int(value: Any) -> Optional[int]:
     if isinstance(value, bool) or not isinstance(value, int):
         return None
@@ -253,12 +281,13 @@ def _aggregate_slice(
     complete_bytes: bytes,
     allowed_entries: Set[str],
     start_offset: int,
-) -> Tuple[Dict[str, Dict[str, Dict[str, int]]], int, int, int]:
+) -> Tuple[Dict[str, Dict[str, Dict[str, int]]], int, int, int, Dict[str, str]]:
     """Parse complete lines and aggregate usage per (date_utc, entry_id).
 
-    Returns (grouped_by_date, matched_lines, skipped_non_backbone, malformed_lines).
+    Returns (grouped_by_date, matched_lines, skipped_non_backbone, malformed_lines, day_digests).
     """
     grouped: Dict[str, Dict[str, Dict[str, int]]] = {}
+    day_hashers: Dict[str, Any] = {}
     matched_lines = 0
     skipped_non_backbone = 0
     malformed_lines = 0
@@ -329,9 +358,15 @@ def _aggregate_slice(
         rec["bytes_in"] += up
         rec["bytes_out"] += down
         rec["connections"] += 1
+        day_hashers.setdefault(date_utc, hashlib.sha256()).update(
+            f"{line_offset}:".encode("ascii") + raw_line
+        )
         matched_lines += 1
 
-    return grouped, matched_lines, skipped_non_backbone, malformed_lines
+    day_digests: Dict[str, str] = {
+        d: h.hexdigest() for d, h in day_hashers.items()
+    }
+    return grouped, matched_lines, skipped_non_backbone, malformed_lines, day_digests
 
 
 def _build_batch_payloads(
@@ -340,17 +375,23 @@ def _build_batch_payloads(
     start_offset: int,
     end_offset: int,
     complete_bytes: bytes,
+    day_digests: Optional[Dict[str, str]] = None,
 ) -> List[Dict[str, Any]]:
     if not grouped:
         return []
 
-    slice_sha = hashlib.sha256(complete_bytes).hexdigest()
-    digest = hashlib.sha256(
-        f"{inode}:{start_offset}:{end_offset}:{slice_sha}".encode("utf-8")
-    ).hexdigest()[:24]
-
+    fallback_sha: Optional[str] = None
     payloads: List[Dict[str, Any]] = []
     for date_utc in sorted(grouped.keys()):
+        if day_digests is not None and date_utc in day_digests:
+            day_sha = day_digests[date_utc]
+        else:
+            if fallback_sha is None:
+                fallback_sha = hashlib.sha256(complete_bytes).hexdigest()
+            day_sha = fallback_sha
+        digest = hashlib.sha256(
+            f"{inode}:{start_offset}:{date_utc}:{day_sha}".encode("utf-8")
+        ).hexdigest()[:24]
         day_bucket = grouped[date_utc]
         records = [
             {
@@ -444,26 +485,73 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
         return 2
 
-    try:
-        allowed_entries = _resolve_allowed_entries(base, token, timeout, args.entries)
-    except (urllib.error.URLError, OSError, ValueError) as exc:
-        print(f"Error: cannot resolve allowed entries from {base}: {exc}", file=sys.stderr)
-        return 2
+    lock_file: Optional[Any] = None
+    if not args.dry_run:
+        lock_path = _bridge_lock_path(state_path)
+        try:
+            lock_file = _acquire_bridge_lock(state_path)
+        except OSError as exc:
+            print(f"Error: cannot acquire bridge lock {lock_path}: {exc}", file=sys.stderr)
+            return 2
+        if lock_file is None:
+            print(f"[bridge] another instance holds lock ({lock_path}); skipping")
+            return 0
 
-    if not log_path.exists():
-        print(f"[bridge] log file missing ({log_path}); nothing to ingest")
-        return 0
-
-    saved_inode, saved_offset = _load_state(state_path)
     try:
-        current_inode, start_offset, end_offset, complete_bytes, was_reset = _read_complete_slice(
-            log_path, saved_inode, saved_offset
+        try:
+            allowed_entries = _resolve_allowed_entries(base, token, timeout, args.entries)
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            print(f"Error: cannot resolve allowed entries from {base}: {exc}", file=sys.stderr)
+            return 2
+
+        if not log_path.exists():
+            print(f"[bridge] log file missing ({log_path}); nothing to ingest")
+            return 0
+
+        saved_inode, saved_offset = _load_state(state_path)
+        try:
+            current_inode, start_offset, end_offset, complete_bytes, was_reset = _read_complete_slice(
+                log_path, saved_inode, saved_offset
+            )
+        except OSError as exc:
+            print(f"Error: cannot read traffic log {log_path}: {exc}", file=sys.stderr)
+            return 2
+
+        if end_offset == start_offset:
+            if args.dry_run:
+                print(
+                    json.dumps(
+                        {
+                            "dry_run": True,
+                            "log_path": str(log_path),
+                            "inode": current_inode,
+                            "start_offset": start_offset,
+                            "end_offset": end_offset,
+                            "batches": [],
+                        },
+                        indent=2,
+                    )
+                )
+                return 0
+            if was_reset and saved_inode is not None:
+                _save_state_atomic(state_path, current_inode, start_offset)
+            print(
+                f"[bridge] no new complete lines (inode={current_inode}, offset={start_offset})"
+            )
+            return 0
+
+        grouped, matched_lines, skipped_non_backbone, malformed_lines, day_digests = _aggregate_slice(
+            complete_bytes, allowed_entries, start_offset
         )
-    except OSError as exc:
-        print(f"Error: cannot read traffic log {log_path}: {exc}", file=sys.stderr)
-        return 2
+        payloads = _build_batch_payloads(
+            grouped,
+            current_inode,
+            start_offset,
+            end_offset,
+            complete_bytes,
+            day_digests=day_digests,
+        )
 
-    if end_offset == start_offset:
         if args.dry_run:
             print(
                 json.dumps(
@@ -473,73 +561,53 @@ def main(argv: Optional[List[str]] = None) -> int:
                         "inode": current_inode,
                         "start_offset": start_offset,
                         "end_offset": end_offset,
-                        "batches": [],
+                        "matched_lines": matched_lines,
+                        "skipped_non_backbone": skipped_non_backbone,
+                        "malformed_lines": malformed_lines,
+                        "batches": payloads,
                     },
                     indent=2,
                 )
             )
             return 0
-        if was_reset and saved_inode is not None:
-            _save_state_atomic(state_path, current_inode, start_offset)
+
+        ingest_url = f"{base}/v1/backbone/usage/ingest"
+        posted_batches = 0
+        for payload in payloads:
+            try:
+                _request(ingest_url, token, timeout, payload)
+            except urllib.error.HTTPError as exc:
+                print(
+                    f"[bridge] ingest FAILED for batch {payload['batch_id']} "
+                    f"(HTTP {exc.code}: {exc.reason}); cursor kept at offset={start_offset}",
+                    file=sys.stderr,
+                )
+                return 1
+            except (urllib.error.URLError, OSError, ValueError) as exc:
+                print(
+                    f"[bridge] ingest FAILED for batch {payload['batch_id']} "
+                    f"({exc}); cursor kept at offset={start_offset}",
+                    file=sys.stderr,
+                )
+                return 1
+            posted_batches += 1
+
+        _save_state_atomic(state_path, current_inode, end_offset)
         print(
-            f"[bridge] no new complete lines (inode={current_inode}, offset={start_offset})"
+            f"[bridge] advanced cursor {start_offset}->{end_offset} (inode={current_inode}): "
+            f"matched={matched_lines}, skipped_other={skipped_non_backbone}, "
+            f"malformed={malformed_lines}, batches={posted_batches}"
         )
         return 0
-
-    grouped, matched_lines, skipped_non_backbone, malformed_lines = _aggregate_slice(
-        complete_bytes, allowed_entries, start_offset
-    )
-    payloads = _build_batch_payloads(
-        grouped, current_inode, start_offset, end_offset, complete_bytes
-    )
-
-    if args.dry_run:
-        print(
-            json.dumps(
-                {
-                    "dry_run": True,
-                    "log_path": str(log_path),
-                    "inode": current_inode,
-                    "start_offset": start_offset,
-                    "end_offset": end_offset,
-                    "matched_lines": matched_lines,
-                    "skipped_non_backbone": skipped_non_backbone,
-                    "malformed_lines": malformed_lines,
-                    "batches": payloads,
-                },
-                indent=2,
-            )
-        )
-        return 0
-
-    ingest_url = f"{base}/v1/backbone/usage/ingest"
-    posted_batches = 0
-    for payload in payloads:
-        try:
-            _request(ingest_url, token, timeout, payload)
-        except urllib.error.HTTPError as exc:
-            print(
-                f"[bridge] ingest FAILED for batch {payload['batch_id']} "
-                f"(HTTP {exc.code}: {exc.reason}); cursor kept at offset={start_offset}",
-                file=sys.stderr,
-            )
-            return 1
-        except (urllib.error.URLError, OSError, ValueError) as exc:
-            print(
-                f"[bridge] ingest FAILED for batch {payload['batch_id']} "
-                f"({exc}); cursor kept at offset={start_offset}",
-                file=sys.stderr,
-            )
-            return 1
-        posted_batches += 1
-
-    _save_state_atomic(state_path, current_inode, end_offset)
-    print(
-        f"[bridge] advanced cursor {start_offset}->{end_offset} (inode={current_inode}): "
-        f"matched={matched_lines}, skipped_other={skipped_non_backbone}, "
-        f"malformed={malformed_lines}, batches={posted_batches}"
-    )
-    return 0
+    finally:
+        if lock_file is not None:
+            try:
+                if fcntl is not None:
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            finally:
+                lock_file.close()
 
 
 if __name__ == "__main__":

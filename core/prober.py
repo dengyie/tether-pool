@@ -4,6 +4,7 @@ core/prober.py - Asynchronous dual-stack health prober with Circuit Breaker Inte
 
 import asyncio
 import collections
+from contextlib import asynccontextmanager
 import ipaddress
 import os
 import datetime
@@ -140,6 +141,21 @@ class Prober:
         self._node_locks_guard = threading.Lock()
         self._clients: "collections.OrderedDict[tuple, httpx.AsyncClient]" = collections.OrderedDict()
         self._clients_guard = threading.Lock()
+        self._client_in_flight: dict[int, int] = {}
+        self._deferred_close: dict[int, httpx.AsyncClient] = {}
+
+    def _ensure_client_state(self) -> threading.Lock:
+        guard = getattr(self, "_clients_guard", None)
+        if guard is None:  # Keep lightweight __new__-constructed test probers valid.
+            guard = threading.Lock()
+            self._clients_guard = guard
+        if not hasattr(self, "_clients") or self._clients is None:
+            self._clients = collections.OrderedDict()
+        if not hasattr(self, "_client_in_flight") or self._client_in_flight is None:
+            self._client_in_flight = {}
+        if not hasattr(self, "_deferred_close") or self._deferred_close is None:
+            self._deferred_close = {}
+        return guard
 
     def _get_client(self, proxy_url: str, **kwargs) -> httpx.AsyncClient:
         """按 (proxy_url, kwargs) 取缓存的 AsyncClient; miss 时新建并 LRU 驱逐。
@@ -147,11 +163,7 @@ class Prober:
         httpx.AsyncClient 官方支持跨 task 共享 (内部连接池自带锁);
         close 由 close_clients()/LRU 驱逐负责, 不再 async with 每次关闭。"""
         key = (proxy_url, tuple(sorted(kwargs.items())))
-        guard = getattr(self, "_clients_guard", None)
-        if guard is None:  # Keep lightweight __new__-constructed test probers valid.
-            guard = threading.Lock()
-            self._clients_guard = guard
-            self._clients = collections.OrderedDict()
+        guard = self._ensure_client_state()
         with guard:
             client = self._clients.get(key)
             if client is not None and not client.is_closed:
@@ -167,8 +179,33 @@ class Prober:
             self._clients[key] = client
             while len(self._clients) > self._CLIENT_POOL_MAX:
                 _, stale = self._clients.popitem(last=False)
-                self._evict_client(stale)
+                if self._client_in_flight.get(id(stale), 0) > 0:
+                    self._deferred_close[id(stale)] = stale
+                else:
+                    self._evict_client(stale)
             return client
+
+    @asynccontextmanager
+    async def _use_client(self, proxy_url: str, **kwargs):
+        """Borrow a pooled AsyncClient and defer eviction/close until exit."""
+        client = self._get_client(proxy_url, **kwargs)
+        guard = self._ensure_client_state()
+        cid = id(client)
+        with guard:
+            self._client_in_flight[cid] = self._client_in_flight.get(cid, 0) + 1
+        try:
+            yield client
+        finally:
+            deferred: Optional[httpx.AsyncClient] = None
+            with guard:
+                remaining = self._client_in_flight.get(cid, 0) - 1
+                if remaining > 0:
+                    self._client_in_flight[cid] = remaining
+                else:
+                    self._client_in_flight.pop(cid, None)
+                    deferred = self._deferred_close.pop(cid, None)
+            if deferred is not None:
+                await _aclose_quietly(deferred)
 
     def _evict_client(self, stale: httpx.AsyncClient) -> None:
         """真正关闭被驱逐的 client。
@@ -189,17 +226,22 @@ class Prober:
 
     async def close_clients(self):
         """关停全部缓存 client (server shutdown / 测试 teardown 调用)。"""
-        guard = getattr(self, "_clients_guard", None)
-        if guard is None:
-            return
+        guard = self._ensure_client_state()
+        to_close_now: List[httpx.AsyncClient] = []
         with guard:
             clients = list(self._clients.values())
             self._clients.clear()
-        for c in clients:
-            try:
-                await c.aclose()
-            except Exception:
-                pass
+            for c in clients:
+                cid = id(c)
+                if self._client_in_flight.get(cid, 0) > 0:
+                    self._deferred_close[cid] = c
+                else:
+                    to_close_now.append(c)
+            for cid in list(self._deferred_close.keys()):
+                if self._client_in_flight.get(cid, 0) <= 0:
+                    to_close_now.append(self._deferred_close.pop(cid))
+        for c in to_close_now:
+            await _aclose_quietly(c)
 
     def _node_lock(self, node_name: str) -> asyncio.Lock:
         # asyncio.Lock is loop-bound; probe_all and direct API calls share this
@@ -303,8 +345,10 @@ class Prober:
                     # follow_redirects 显式对齐 probe_target_service (默认 True):
                     # kwargs 参与池键, 不写显式值会让同节点占两个池槽 (2026-12-03
                     # review P3 根修)。
-                    client = self._get_client(proxy_url, timeout=self.timeout, follow_redirects=True)
-                    return await client.get(target_url)
+                    async with self._use_client(
+                        proxy_url, timeout=self.timeout, follow_redirects=True
+                    ) as client:
+                        return await client.get(target_url)
 
                 resp = await asyncio.wait_for(_req(), timeout=self.timeout + 1.0)
                 latency = round((time.perf_counter() - start_t) * 1000, 1)
@@ -425,20 +469,22 @@ class Prober:
         proxy_url = proxy_url_for_node(node)
         start_t = time.perf_counter()
         try:
-            client = self._get_client(proxy_url, timeout=self.timeout, follow_redirects=False)
             # probe_node 一直有 wait_for 总预算, target 探活却只靠 httpx 的
             # connect/read/write 分项 timeout —— 单项 8s 可叠加成数十秒,
             # 一轮 1200 次探测的总时长不可控 (轮长/间隔失衡的复发面)。
             # 与 probe_node 同口径包一层硬预算。
-            resp = await asyncio.wait_for(
-                client.get(
-                    target_url,
-                    headers={
-                        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
-                    }
-                ),
-                timeout=self.timeout + 1.0,
-            )
+            async with self._use_client(
+                proxy_url, timeout=self.timeout, follow_redirects=False
+            ) as client:
+                resp = await asyncio.wait_for(
+                    client.get(
+                        target_url,
+                        headers={
+                            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
+                        }
+                    ),
+                    timeout=self.timeout + 1.0,
+                )
             latency = round((time.perf_counter() - start_t) * 1000, 1)
 
             # httpx 0.28 移除了 Response.is_permanent_redirect; 旧写法在

@@ -10,7 +10,9 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from fastapi.testclient import TestClient
 
+import api.server
 from api import lifecycle
 from core.circuit import CircuitBreaker
 from core.models import EgressType, HealthStatus, ProbeResult, ProxyNode
@@ -530,3 +532,172 @@ def test_storage_pragmas_and_chronic_failed_covering_index(tmp_path):
     finally:
         st.close()
         cleanup_sqlite_artifacts(db_path)
+
+
+# ---------------------------------------------------------------------------
+# 6. Prober in-flight client close deferral & POST /v1/probe close_clients
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_close_clients_defers_while_probes_in_flight_and_closes_on_exit(
+    tmp_path, monkeypatch
+):
+    db_path = str(tmp_path / "prober_inflight.db")
+    st = Storage(db_path=db_path)
+    try:
+        node = _mk_node("inflight-node-1", host="203.0.113.5", port=1080)
+        st.upsert_node(node)
+        prober = prober_mod.Prober(st)
+
+        created_clients = []
+        entered_count = 0
+        both_entered = asyncio.Event()
+        release_event = asyncio.Event()
+
+        class _StubResponse:
+            def __init__(self, text: str):
+                self.status_code = 200
+                self.text = text
+                self.is_redirect = False
+                self.headers = {}
+
+        class _StubAsyncClient:
+            def __init__(self, proxy=None, **kwargs):
+                self.proxy = proxy
+                self.kwargs = kwargs
+                self.is_closed = False
+                self.aclose_calls = 0
+                created_clients.append(self)
+
+            async def get(self, url, **kwargs):
+                nonlocal entered_count
+                entered_count += 1
+                if entered_count >= 2:
+                    both_entered.set()
+                await release_event.wait()
+                if self.is_closed:
+                    raise RuntimeError("client closed while request in flight")
+                if "ipify.org" in url:
+                    return _StubResponse("198.51.100.42\n")
+                return _StubResponse("ok")
+
+            async def aclose(self):
+                self.is_closed = True
+                self.aclose_calls += 1
+
+        monkeypatch.setattr(prober_mod.httpx, "AsyncClient", _StubAsyncClient)
+
+        task_node = asyncio.create_task(prober.probe_node(node, retries=0))
+        task_target = asyncio.create_task(
+            prober.probe_target_service(node, "https://api.openai.com/v1/models")
+        )
+        await asyncio.wait_for(both_entered.wait(), timeout=5.0)
+
+        assert len(created_clients) == 2
+        assert len(prober._clients) == 2
+        assert all(not c.is_closed for c in created_clients)
+
+        # Concurrent close_clients() clears _clients immediately but defers aclose()
+        await prober.close_clients()
+        assert len(prober._clients) == 0
+        assert len(prober._deferred_close) == 2
+        assert all(not c.is_closed and c.aclose_calls == 0 for c in created_clients)
+
+        release_event.set()
+        res_node, res_target = await asyncio.gather(task_node, task_target)
+        assert res_node.success is True
+        assert res_node.exit_ip == "198.51.100.42"
+        assert res_target.success is True
+
+        assert all(c.is_closed and c.aclose_calls == 1 for c in created_clients)
+        assert prober._deferred_close == {}
+        assert prober._client_in_flight == {}
+    finally:
+        st.close()
+        cleanup_sqlite_artifacts(db_path)
+
+
+@pytest.mark.asyncio
+async def test_lru_eviction_defers_aclose_until_use_client_exits(monkeypatch):
+    prober = prober_mod.Prober.__new__(prober_mod.Prober)
+    prober._CLIENT_POOL_MAX = 2
+    created_clients = []
+
+    class _StubAsyncClient:
+        def __init__(self, proxy=None, **kwargs):
+            self.proxy = proxy
+            self.is_closed = False
+            self.aclose_calls = 0
+            created_clients.append(self)
+
+        async def aclose(self):
+            self.is_closed = True
+            self.aclose_calls += 1
+
+    monkeypatch.setattr(prober_mod.httpx, "AsyncClient", _StubAsyncClient)
+
+    async with prober._use_client("socks5h://10.0.0.1:1080", timeout=5) as c0:
+        prober._get_client("socks5h://10.0.0.2:1080", timeout=5)
+        prober._get_client("socks5h://10.0.0.3:1080", timeout=5)  # evicts c0 while borrowed
+        await asyncio.sleep(0)
+        if prober_mod._EVICT_CLOSE_TASKS:
+            await asyncio.gather(*list(prober_mod._EVICT_CLOSE_TASKS))
+
+        assert c0 not in prober._clients.values()
+        assert id(c0) in prober._deferred_close
+        assert c0.is_closed is False
+        assert c0.aclose_calls == 0
+
+    assert c0.is_closed is True
+    assert c0.aclose_calls == 1
+    assert id(c0) not in prober._deferred_close
+    assert prober._client_in_flight == {}
+
+    await prober.close_clients()
+    assert all(c.is_closed and c.aclose_calls == 1 for c in created_clients)
+
+
+def test_post_probe_endpoint_closes_clients_inside_probe_lock(monkeypatch):
+    fail_probe = False
+    close_calls = 0
+    close_while_locked = []
+
+    async def fake_probe_all(concurrency=50, force=False):
+        if fail_probe:
+            raise RuntimeError("simulated endpoint probe failure")
+        return []
+
+    async def fake_close_clients():
+        nonlocal close_calls
+        close_calls += 1
+        close_while_locked.append(api.server._probe_lock.locked())
+
+    monkeypatch.setattr(api.server, "API_TOKEN", "")
+    monkeypatch.setattr(api.server, "ADMIN_TOKEN", "")
+    monkeypatch.setattr(api.server, "SERVICE_TOKENS", {})
+    monkeypatch.setattr(api.server.prober, "probe_all", fake_probe_all)
+    monkeypatch.setattr(api.server.prober, "close_clients", fake_close_clients)
+    monkeypatch.setattr(api.server, "_probe_pending", False)
+    monkeypatch.setattr(api.server, "_last_probe_trigger_at", 0.0)
+
+    client = TestClient(api.server.app)
+
+    # Normal path
+    res = client.post("/v1/probe")
+    assert res.status_code == 200
+    assert res.json()["coalesced"] is False
+    assert close_calls == 1
+    assert close_while_locked == [True]
+    assert api.server._probe_pending is False
+    assert not api.server._probe_lock.locked()
+
+    # Exception path: close_clients() still executes inside _probe_lock in finally
+    fail_probe = True
+    monkeypatch.setattr(api.server, "_last_probe_trigger_at", 0.0)
+    with pytest.raises(RuntimeError, match="simulated endpoint probe failure"):
+        client.post("/v1/probe")
+    assert close_calls == 2
+    assert close_while_locked == [True, True]
+    assert api.server._probe_pending is False
+    assert not api.server._probe_lock.locked()

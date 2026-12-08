@@ -1,6 +1,7 @@
 """tests/test_ingress_usage_bridge.py - Auth /v1/nodes contract & ingress_usage_bridge tests."""
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import fcntl
 import hashlib
 import importlib.util
 import json
@@ -434,9 +435,9 @@ def test_deterministic_batch_id_and_storage_idempotency(tmp_path, monkeypatch, s
     log_file.write_bytes(raw_bytes)
     ino = log_file.stat().st_ino
 
-    expected_slice_sha = hashlib.sha256(raw_bytes).hexdigest()
+    day_sha = hashlib.sha256(b"0:" + raw_bytes).hexdigest()
     expected_digest = hashlib.sha256(
-        f"{ino}:0:{len(raw_bytes)}:{expected_slice_sha}".encode("utf-8")
+        f"{ino}:0:2026-12-08:{day_sha}".encode("utf-8")
     ).hexdigest()[:24]
     expected_batch_id = f"bridge-2026-12-08-{expected_digest}"
 
@@ -600,6 +601,170 @@ def test_dry_run_and_cursor_not_advanced_on_http_failure(tmp_path, monkeypatch, 
     cap_fail = capsys.readouterr()
     assert secret not in cap_fail.out
     assert secret not in cap_fail.err
+
+
+def test_multiday_partial_failure_retry_with_appended_next_day_no_double_count(
+    tmp_path, monkeypatch, storage
+):
+    monkeypatch.setenv("IP_POOL_API_TOKEN", "api-tok")
+    monkeypatch.setattr(api.server, "API_TOKEN", "api-tok")
+    monkeypatch.setattr(api.server, "ADMIN_TOKEN", "")
+    monkeypatch.setattr(api.server, "SERVICE_TOKENS", {})
+
+    log_file = tmp_path / "traffic.log"
+    state_file = tmp_path / "state.json"
+
+    # Initial slice: 2026-12-07 (2 lines) + 2026-12-08 (1 line)
+    initial_lines = [
+        json.dumps({"user": "mango", "node": "huawei-sh-1", "up": 100, "down": 200, "at": 1796687990}),
+        json.dumps({"user": "mango", "node": "hk-azure-1", "up": 50, "down": 75, "at": 1796687999}),
+        json.dumps({"user": "mango", "node": "huawei-sh-1", "up": 300, "down": 400, "at": 1796688001}),
+    ]
+    log_file.write_text("\n".join(initial_lines) + "\n", encoding="utf-8")
+
+    client = TestClient(api.server.app)
+    fail_day8 = True
+    posted_responses = []
+
+    def live_client_request(url, token, timeout, payload=None):
+        assert payload is not None
+        if fail_day8 and payload["date_utc"] == "2026-12-08":
+            raise urllib.error.HTTPError(url, 503, "Service Unavailable", {}, None)
+        res = client.post(
+            "/v1/backbone/usage/ingest",
+            json=payload,
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert res.status_code == 200
+        body = res.json()
+        posted_responses.append((payload["date_utc"], payload["batch_id"], body))
+        return body
+
+    monkeypatch.setattr(bridge, "_request", live_client_request)
+
+    # First run: 2026-12-07 commits, 2026-12-08 fails -> cursor must NOT advance
+    rc1 = bridge.main([
+        "--entries", "huawei-sh-1,hk-azure-1",
+        "--log-path", str(log_file),
+        "--state-file", str(state_file),
+    ])
+    assert rc1 == 1
+    assert not state_file.exists()
+    assert len(posted_responses) == 1
+    first_day7_date, first_day7_batch_id, first_day7_resp = posted_responses[0]
+    assert first_day7_date == "2026-12-07"
+    assert first_day7_resp["duplicate"] is False
+
+    # Append additional 2026-12-08 lines + non-backbone lines before retry
+    appended_lines = [
+        json.dumps({"user": "mango", "node": "tebi-relay", "up": 9999, "down": 9999, "at": 1796688005}),
+        json.dumps({"user": "mango", "node": "huawei-sh-1", "up": 150, "down": 250, "at": 1796688010}),
+        json.dumps({"user": "mango", "node": "hk-azure-1", "up": 40, "down": 60, "at": 1796688020}),
+    ]
+    with open(log_file, "a", encoding="utf-8") as handle:
+        handle.write("\n".join(appended_lines) + "\n")
+
+    # Retry succeeds
+    fail_day8 = False
+    rc2 = bridge.main([
+        "--entries", "huawei-sh-1,hk-azure-1",
+        "--log-path", str(log_file),
+        "--state-file", str(state_file),
+    ])
+    assert rc2 == 0
+    assert json.loads(state_file.read_text(encoding="utf-8"))["offset"] == log_file.stat().st_size
+
+    assert len(posted_responses) == 3
+    retry_day7_date, retry_day7_batch_id, retry_day7_resp = posted_responses[1]
+    assert retry_day7_date == "2026-12-07"
+    assert retry_day7_batch_id == first_day7_batch_id
+    assert retry_day7_resp["duplicate"] is True
+    assert retry_day7_resp["accepted"] == 0
+
+    retry_day8_date, _, retry_day8_resp = posted_responses[2]
+    assert retry_day8_date == "2026-12-08"
+    assert retry_day8_resp["duplicate"] is False
+
+    summary_day7 = storage.get_exit_usage_summary(date_utc="2026-12-07")
+    assert summary_day7.total_bytes_in == 150
+    assert summary_day7.total_bytes_out == 275
+    assert summary_day7.total_connections == 2
+
+    summary_day8 = storage.get_exit_usage_summary(date_utc="2026-12-08")
+    assert summary_day8.total_bytes_in == 490
+    assert summary_day8.total_bytes_out == 710
+    assert summary_day8.total_connections == 3
+
+
+def test_bridge_skips_cleanly_when_lock_held(tmp_path, monkeypatch, capsys):
+    secret = "lock-test-admin-secret"
+    monkeypatch.setenv("IP_POOL_ADMIN_TOKEN", secret)
+    monkeypatch.delenv("IP_POOL_API_TOKEN", raising=False)
+    monkeypatch.delenv("IP_POOL_BACKBONE_TOKEN", raising=False)
+    monkeypatch.delenv("IP_POOL_SERVICE_TOKENS", raising=False)
+
+    log_file = tmp_path / "traffic.log"
+    state_file = tmp_path / "state" / "ingress_bridge_state.json"
+    state_file.parent.mkdir(parents=True, exist_ok=True)
+    log_file.write_text(
+        json.dumps({"user": "mango", "node": "huawei-sh-1", "up": 120, "down": 340, "at": 1796716883}) + "\n",
+        encoding="utf-8",
+    )
+    initial_state = json.dumps({"inode": log_file.stat().st_ino, "offset": 0}, sort_keys=True) + "\n"
+    state_file.write_text(initial_state, encoding="utf-8")
+
+    http_calls = []
+
+    def fake_request(url, token, timeout, payload=None):
+        http_calls.append((url, payload))
+        return {"batch_id": payload["batch_id"], "accepted": 1, "duplicate": False}
+
+    monkeypatch.setattr(bridge, "_request", fake_request)
+
+    lock_path = state_file.with_name(state_file.name + ".lock")
+    lock_fh = open(lock_path, "a+", encoding="utf-8")
+    try:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        # Normal run skips immediately with exit 0, zero HTTP calls, cursor unchanged
+        rc_locked = bridge.main([
+            "--log-path", str(log_file),
+            "--state-file", str(state_file),
+        ])
+        assert rc_locked == 0
+        assert http_calls == []
+        assert state_file.read_text(encoding="utf-8") == initial_state
+        cap_locked = capsys.readouterr()
+        assert "another instance holds lock" in cap_locked.out
+        assert secret not in cap_locked.out + cap_locked.err
+
+        # --dry-run still succeeds without blocking on the held lock
+        rc_dry = bridge.main([
+            "--dry-run",
+            "--entries", "huawei-sh-1",
+            "--log-path", str(log_file),
+            "--state-file", str(state_file),
+        ])
+        assert rc_dry == 0
+        assert http_calls == []
+        assert state_file.read_text(encoding="utf-8") == initial_state
+        cap_dry = capsys.readouterr()
+        dry_json = json.loads(cap_dry.out)
+        assert dry_json["dry_run"] is True
+        assert len(dry_json["batches"]) == 1
+    finally:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+        lock_fh.close()
+
+    # Once lock is released, normal run proceeds and advances cursor
+    rc_unlocked = bridge.main([
+        "--entries", "huawei-sh-1",
+        "--log-path", str(log_file),
+        "--state-file", str(state_file),
+    ])
+    assert rc_unlocked == 0
+    assert len(http_calls) == 1
+    assert json.loads(state_file.read_text(encoding="utf-8"))["offset"] == log_file.stat().st_size
 
 
 def test_usr_bin_python3_help_and_live_http_smoke(tmp_path):

@@ -390,9 +390,12 @@ def build_nodes_router(state: Any) -> APIRouter:
             try:
                 async with probe_lock:
                     print(f"[probe] sweep starting (force={force}, queued_behind_sweep={was_locked})")
-                    results = await state.prober.probe_all(concurrency=state.PROBE_CONCURRENCY, force=force)
-                    healthy = sum(1 for r in results if r.success)
-                    print(f"[probe] sweep finished: {healthy}/{len(results)} healthy (force={force})")
+                    try:
+                        results = await state.prober.probe_all(concurrency=state.PROBE_CONCURRENCY, force=force)
+                        healthy = sum(1 for r in results if r.success)
+                        print(f"[probe] sweep finished: {healthy}/{len(results)} healthy (force={force})")
+                    finally:
+                        await state.prober.close_clients()
             finally:
                 state._probe_pending = False
 
