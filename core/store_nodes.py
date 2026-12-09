@@ -106,6 +106,11 @@ class NodeStore:
     # 稳态成功探活的 history 采样率 (2026-12-03): 失败/翻转轮全记, 仅 healthy
     # 稳态续命轮按 1/N 概率落 probe_history。0<d<=1; 设 1.0 恢复全量记录。
     PROBE_HISTORY_SAMPLE_RATE = float(os.environ.get("IP_POOL_PROBE_HISTORY_SAMPLE", "0.1"))
+    # 平滑延迟 α (§110, 2026-12-10): 导出评分改用 EWMA 而非单次探测 —— 实测
+    # 单采样在 min_score 崖 (700ms 档位) 抖动就能翻转 83/67, 现役 30 成员里
+    # 6 个仅凭一次幸运采样入列。α=0.3 半衰期约 2-3 轮 (10-15min), 既跟手又抗噪。
+    # 设 1.0 退化回"完全跟随最新探测"的旧行为 (rollback 开关)。
+    LATENCY_EWMA_ALPHA = min(1.0, max(0.05, float(os.environ.get("IP_POOL_LATENCY_EWMA_ALPHA", "0.3"))))
     # 按 db_path 分桶: 类是 mixin 全局唯一, 测试里多 Storage 实例指向不同
     # SQLite 文件, 单值类级缓存会把 A 库的快照喂给 B 库 (test_gateway 串扰实证)
     _snapshots: Dict[str, List[ProxyNode]] = {}
@@ -369,6 +374,14 @@ class NodeStore:
                     configured_tier=node.configured_tier
                 )
 
+                # §110: 平滑延迟 —— 只在成功探测推进; 失败轮保留上一个可信值,
+                # 避免把 0/超时值灌进 EWMA。首个样本直接取实测值。
+                cur_ewma = node.latency_ewma
+                if res.success and res.latency_ms and res.latency_ms > 0:
+                    alpha = self.LATENCY_EWMA_ALPHA
+                    base = cur_ewma if (cur_ewma and cur_ewma > 0) else res.latency_ms
+                    cur_ewma = round(alpha * res.latency_ms + (1.0 - alpha) * base, 1)
+
                 if res.success:
                     from core.ban import refresh_isp_tag
                     updated_node = refresh_isp_tag(node, res.exit_ip)
@@ -387,6 +400,7 @@ class NodeStore:
                         UPDATE nodes SET
                             exit_ip = ?,
                             latency_ms = ?,
+                            latency_ewma = ?,
                             status = ?,
                             circuit_state = ?,
                             fail_count = 0,
@@ -403,7 +417,7 @@ class NodeStore:
                             last_probe_error = NULL
                         WHERE name = ?
                     """, (
-                        res.exit_ip, res.latency_ms, new_state, new_state,
+                        res.exit_ip, res.latency_ms, cur_ewma, new_state, new_state,
                         new_fails, new_succs, next_allowed_str, now_str,
                         q_tier, q_score,
                         json.dumps(new_tags, ensure_ascii=False),
@@ -470,6 +484,7 @@ class NodeStore:
             last_probed_at=now_str,
             tier=q_tier,
             quality_score=q_score,
+            latency_ewma=cur_ewma,
             last_probe_error=(res.error or "")[:120] or None,
         )
         if res.success:

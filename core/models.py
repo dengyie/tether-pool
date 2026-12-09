@@ -54,6 +54,11 @@ class ProxyNode(BaseModel):
     weight: int = 100
     exit_ip: Optional[str] = None
     latency_ms: Optional[float] = None
+    # 平滑延迟 (2026-12-10 §110): 探活成功时按 α=0.3 更新, 半衰期约 2-3 轮。
+    # 导出评分优先用它 —— 单次探测在 min_score 档位崖上抖动 200ms 就能翻转 83/67,
+    # 实测现役 30 成员中 6 个是"一次幸运采样"入列 (末次 362ms / 中位 1198ms)。
+    # 仅导出侧消费; allocator/gateway/quality_score 仍用未平滑的 latency_ms。
+    latency_ewma: Optional[float] = None
     status: str = HealthStatus.UNPROBED.value
     fail_count: int = 0
     last_probed_at: Optional[str] = None

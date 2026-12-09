@@ -531,7 +531,10 @@ class StorageBase:
                 # 防 yaml 重载复活)。DEAD 落锤时写, 离开 DEAD 时清。
                 ("dead_since", "TEXT", "NULL"),
                 # 最近探活失败摘要 (2026-11-19 P1-5 skip 语义可见化)
-                ("last_probe_error", "TEXT", "NULL")
+                ("last_probe_error", "TEXT", "NULL"),
+                # 平滑延迟 (§110): 存量行 NULL -> 导出侧回退 latency_ms,
+                # 累积 1 轮探活后即收敛, 无需回填
+                ("latency_ewma", "REAL", "NULL")
             ]:
                 if col not in existing_cols:
                     conn.execute(f"ALTER TABLE nodes ADD COLUMN {col} {col_type} DEFAULT {default_val}")
@@ -662,6 +665,7 @@ class StorageBase:
             weight=row["weight"],
             exit_ip=row["exit_ip"],
             latency_ms=row["latency_ms"],
+            latency_ewma=row["latency_ewma"] if "latency_ewma" in keys else None,
             status=row["status"],
             fail_count=row["fail_count"],
             last_probed_at=row["last_probed_at"],

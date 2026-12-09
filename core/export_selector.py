@@ -82,10 +82,32 @@ class Selection:
         return tuple(n.name for n in self.nodes)
 
 
+def effective_latency(node: ProxyNode) -> Optional[float]:
+    """Latency the export should rank on: the prober's EWMA when there is one.
+
+    §110 (2026-12-10): a single probe sample swings by hundreds of ms on this
+    pool's tail, and `export_score` quantises latency into buckets with
+    `min_score` falling exactly between the 700 ms bucket (20 pts -> 83) and the
+    next one (10 pts -> 67). Measured on production: 6 of 30 exported members
+    were there only because one probe came back fast (e.g. last 362 ms, median
+    1198 ms), and 55 of 1387 healthy nodes flipped eligibility purely by
+    estimator choice. They enter on a lucky sample and leave on the next slow
+    one — both a quality defect and the remaining churn engine after §109.
+
+    Falls back to the last sample when the node has no EWMA yet (rows written
+    before this column existed, or a node whose first probe has not been
+    recorded), so behaviour is unchanged until the prober catches up.
+    """
+    ewma = node.latency_ewma
+    if ewma is not None and ewma > 0:
+        return ewma
+    return node.latency_ms
+
+
 def export_score(node: ProxyNode) -> int:
     """Consumer-facing score: latency + stability + exit_ip - fraud, no provenance."""
     return IPQualityEvaluator.export_score(
-        latency_ms=node.latency_ms,
+        latency_ms=effective_latency(node),
         status=node.status,
         consecutive_failures=node.consecutive_failures,
         exit_ip=node.exit_ip,
@@ -98,7 +120,7 @@ def quality_key(node: ProxyNode) -> Tuple[int, float, str]:
     Deterministic for a fixed node set: no dependency on dict order, insertion
     order or wall clock.
     """
-    latency = node.latency_ms
+    latency = effective_latency(node)
     return (-export_score(node), float("inf") if latency is None else float(latency), node.name)
 
 

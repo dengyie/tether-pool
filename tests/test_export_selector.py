@@ -8,7 +8,12 @@ membership), which is what makes the churn/diversity rules testable in isolation
 
 import itertools
 
-from core.export_selector import SelectionConfig, select_nodes
+from core.export_selector import (
+    SelectionConfig,
+    effective_latency,
+    export_score,
+    select_nodes,
+)
 from core.models import HealthStatus, ProxyNode
 
 _HOST_SEQ = itertools.count(1)
@@ -26,6 +31,7 @@ def _n(
     host=None,
     port=None,
     consecutive_failures=0,
+    latency_ewma=None,
 ):
     i = next(_HOST_SEQ)
     if exit_ip is _AUTO:
@@ -38,6 +44,7 @@ def _n(
         egress_type=egress_type,
         status=status,
         latency_ms=latency,
+        latency_ewma=latency_ewma,
         exit_ip=exit_ip,
         fault_domain=fault_domain,
         consecutive_failures=consecutive_failures,
@@ -191,6 +198,41 @@ def test_equal_score_band_jitter_must_not_rotate_the_pool():
     assert third.newcomers == 5
     assert sum(1 for n in third.nodes if n.name.startswith("up")) == 5
     assert sum(1 for n in third.nodes if n.name.startswith("cur")) == 25
+
+
+def test_smoothed_latency_disqualifies_a_one_lucky_probe():
+    """§110: 生产实测 sub-892 末次 362ms / 中位 1198ms 仍然在导出名单里。
+
+    A single fast sample must not buy an export slot for a node that is normally
+    over a second: it scores 67 on the smoothed value (< min_score 70) and drops
+    out, which is both the quality fix and the churn fix (it used to enter on the
+    lucky probe and leave on the next slow one).
+    """
+    lucky = _n("lucky", latency=362, latency_ewma=1198)
+    steady = _n("steady", latency=362)
+    sel = select_nodes([lucky, steady], SelectionConfig(limit=5))
+
+    assert effective_latency(lucky) == 1198
+    assert export_score(lucky) == 67
+    assert export_score(steady) == 83
+    assert _names(sel) == ["steady"]
+    assert sel.eligible == 1
+
+
+def test_smoothed_latency_absent_falls_back_to_last_sample():
+    """Pre-EWMA rows (and yaml-only nodes) must keep the old behaviour."""
+    raw = _n("raw", latency=362)
+    assert effective_latency(raw) == 362
+    assert export_score(raw) == 83
+
+
+def test_smoothed_latency_is_the_ranking_tie_breaker():
+    """Same score band, same raw sample: the smoothed value decides the order."""
+    smooth = _n("smooth", latency=500, latency_ewma=650)
+    fast = _n("fast", latency=500)
+    sel = select_nodes([smooth, fast], SelectionConfig(limit=2))
+    assert _names(sel) == ["fast", "smooth"]
+    assert export_score(smooth) == export_score(fast) == 83
 
 
 def test_zero_newcomer_budget_freezes_membership():

@@ -320,3 +320,44 @@ async def test_force_probe_of_half_open_keeps_retries(temp_env, monkeypatch):
     res = await prober.probe_node(storage.get_node("stuck-halfopen-01"), retries=1, force=True)
     assert res.success is True
     assert len(attempts) == 2, "force probe of a HALF_OPEN node must keep the retry budget"
+
+
+def test_latency_ewma_smooths_a_single_probe(temp_env):
+    """§110: 导出评分用平滑延迟, 单次快探不能代表节点真实延迟。
+
+    生产实测: 现役 30 成员里 6 个仅凭一次幸运采样入列 (末次 362ms/中位 1198ms),
+    下一轮慢探就掉出去 —— 既是质量缺陷也是 §109 之后仅剩的换手引擎。
+    """
+    storage, _ = temp_env
+    node = ProxyNode(
+        name="ewma-tokyo-01",
+        host="10.144.144.9",
+        port=10899,
+        region="tokyo",
+        egress_type=EgressType.WARP_IPV6.value,
+        status=HealthStatus.HEALTHY.value,
+        latency_ms=600.0,
+    )
+    storage.upsert_node(node)
+    alpha = storage.LATENCY_EWMA_ALPHA
+
+    # 首个成功探测: 没有历史 -> 直接取实测值
+    storage.update_probe_result(ProbeResult(
+        node_name="ewma-tokyo-01", success=True, exit_ip="2001:db8::9", latency_ms=600.0))
+    n1 = storage.get_node("ewma-tokyo-01")
+    assert n1.latency_ms == 600.0
+    assert n1.latency_ewma == 600.0
+
+    # 第二次快探: 只有 alpha 的权重进入平滑值 (600 -> ~510), 不会被单采样带走
+    storage.update_probe_result(ProbeResult(
+        node_name="ewma-tokyo-01", success=True, exit_ip="2001:db8::9", latency_ms=300.0))
+    n2 = storage.get_node("ewma-tokyo-01")
+    assert n2.latency_ms == 300.0
+    assert n2.latency_ewma == pytest.approx(
+        round(alpha * 300.0 + (1.0 - alpha) * 600.0, 1))
+
+    # 失败轮不推进 EWMA (避免把超时值灌进平滑值)
+    storage.update_probe_result(ProbeResult(
+        node_name="ewma-tokyo-01", success=False, error="timeout"))
+    n3 = storage.get_node("ewma-tokyo-01")
+    assert n3.latency_ewma == pytest.approx(n2.latency_ewma)
