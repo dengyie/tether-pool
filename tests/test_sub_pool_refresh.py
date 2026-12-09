@@ -50,6 +50,95 @@ def test_flag_cc_only_matches_flag_pairs():
     assert spr._flag_cc("SG Singapore") is None
 
 
+# --------------------------------------- 源级地理纠偏 (实测确认的源才重标)
+@pytest.mark.parametrize("name,region", [
+    # SUB35 实证: 名字写香港/韩国/新加坡, 实测出口统一 JP (cc 12/12 + CF loc 双源一致)
+    ("s35-香港-01", "jp"),
+    ("s35-韩国-02", "jp"),
+    ("s35-日本-01", "jp"),
+    ("s35-新加坡-03", "jp"),
+    # 未登记重标的源保持名字派生 (s28 是 brd pin 的 US 静态节点, 明文 HTTP
+    # 探活观测到轮换池 KR, 但 CONNECT 实拨仍是 US —— 不得据 cc 重标)
+    ("s28-US-静态20🇺🇸「紐約」", "us-west"),
+    ("s1-HK_11【商宽】", "hk"),
+    ("s9-中国-01【家宽】", "cn"),
+    ("东京 IEPL 专线", "misc"),
+])
+def test_deploy_region_source_override_then_name(name, region):
+    assert spr.deploy_region(name) == region
+
+
+def test_source_region_override_is_explicit_allowlist():
+    """只允许人工实测确认的源进入重标表: 全局「cc 优先」已被证伪
+    (brd pin 的明文 HTTP/CONNECT 出口不一致 + geo 库互斥), 不得回退成 cc 优先。"""
+    assert spr.SOURCE_REGION_OVERRIDE == {"s35": "jp"}
+    src = (Path(__file__).resolve().parent.parent / "scripts" / "sub_pool_refresh.py").read_text()
+    assert "_region_from_cc" not in src
+    assert "deploy_region(p[\"name\"], cc)" not in src
+
+
+# --------------------------------------- 重标表与实测的一致性兜底 (槽位复用告警)
+@pytest.mark.parametrize("ccs,disagrees", [
+    (["JP", "jp", "JP"], False),          # 全吻合
+    (["JP", None, "jp"], False),          # None 不计入
+    ([None, None], False),                # 无实测 -> 不下结论
+    (["US", "US", "US", "JP"], True),     # 3/4 冲突 -> 疑似槽位复用/上游迁移
+    (["US", "JP"], True),                 # 1/2 < 0.6
+    (["JP", "JP", "US"], False),          # 2/3 = 0.667 >= 0.6
+])
+def test_override_cc_disagrees_detects_slot_reuse(ccs, disagrees):
+    assert spr.override_cc_disagrees("s35", ccs) is disagrees
+
+
+def test_override_cc_disagrees_ignores_unlisted_source():
+    """未登记重标的源不参与校验 (否则每个源都会被误报)。"""
+    assert spr.override_cc_disagrees("s1", ["US", "US"]) is False
+    assert spr.override_cc_disagrees("s28", ["KR"]) is False
+
+
+def test_track_override_samples_cc_even_without_relabel():
+    """槽位复用盲区 (2026-12-10 二轮复盘): 新机场若也把节点标成 日本-*, 与
+    override 同值就不会触发重标; 旧实现据此不收 cc -> SUSPECT 护栏静默跳过。
+    采样必须覆盖该源全部节点。"""
+    geo_fixed, cc_by_src = [], {}
+    reg = spr.track_override("s35-日本-01", "US", "socks5", geo_fixed, cc_by_src)
+    assert reg == "jp"
+    assert geo_fixed == []                      # 名字已同值, 不构成重标
+    assert cc_by_src == {"s35": ["US"]}         # 但实测 cc 仍入采样 -> 可告警
+    assert spr.override_cc_disagrees("s35", cc_by_src["s35"]) is True
+
+
+def test_track_override_excludes_http_pin_proxy_cc():
+    """http 型 pin 代理的明文探活 cc 走轮换池不可信 (s28 实证), 不入采样。"""
+    geo_fixed, cc_by_src = [], {}
+    spr.track_override("s35-香港-01", "KR", "http", geo_fixed, cc_by_src)
+    assert geo_fixed == [("s35-香港-01", "jp")]
+    assert cc_by_src == {}
+
+
+def test_track_override_ignores_unlisted_source_cc():
+    geo_fixed, cc_by_src = [], {}
+    spr.track_override("s28-美国-01", "KR", "socks5", geo_fixed, cc_by_src)
+    assert cc_by_src == {}
+
+
+# ------------------------------------------------ 错误串脱敏 (URL 即凭据铁律)
+@pytest.mark.parametrize("raw,want_in,secret", [
+    ("HTTP 403 https://120.79.227.62:8881/api/v1/client/subscribe?token=abc123", "120.79.227.62", "abc123"),
+    ("urllib: https://sub.example.com/link/9f8e7d6c5b?clash=1", "sub.example.com", "9f8e7d6c5b"),
+    ("rejected: token=deadbeef&uid=42", "token=***", "deadbeef"),
+])
+def test_redact_secrets_masks_url_path_and_credentials(raw, want_in, secret):
+    out = spr.redact_secrets(raw)
+    assert want_in in out
+    assert secret not in out
+
+
+def test_redact_secrets_keeps_plain_text():
+    assert spr.redact_secrets("connection reset by peer") == "connection reset by peer"
+    assert spr.redact_secrets("") == ""
+
+
 # ---------------------------------------------------------------- 源内规范
 def test_normalize_prefixes_and_filters_junk():
     src = [
@@ -132,6 +221,55 @@ def test_fetch_sends_browser_ua(monkeypatch):
     monkeypatch.setattr(spr.urllib.request, "urlopen", fake_urlopen)
     assert spr.fetch_and_parse("https://example.com/sub") == []
     assert seen["ua"] == "clash-verge/1.6.6"
+
+
+def test_fetch_filters_yaml_info_entries(monkeypatch):
+    """2026-12-09 SUB35: YAML 订阅的信息行 (剩余流量/套餐到期/重置剩余/每次连接
+    先刷新…) 常伪装成真实 server:port 节点, 必须在 YAML 路径按名字剔除 ——
+    此前只有 base64 URI 路径过滤, 漏网会入池成 sN-剩余流量：… 垃圾节点。"""
+    payload = (
+        "proxies:\n"
+        "  - {name: '香港-01', type: vless, server: 43.165.173.107, port: 10001}\n"
+        "  - {name: '剩余流量：117.97 GB', type: vless, server: 43.165.173.107, port: 10000}\n"
+        "  - {name: '距离下次重置剩余：10 天', type: vless, server: 43.165.173.107, port: 10000}\n"
+        "  - {name: '套餐到期：2027-10-19', type: vless, server: 43.165.173.107, port: 10000}\n"
+        "  - {name: '每次连接先刷新！！', type: vless, server: 43.165.173.107, port: 10000}\n"
+    ).encode()
+
+    class Resp:
+        def read(self):
+            return payload
+
+    monkeypatch.setattr(spr.urllib.request, "urlopen", lambda req, timeout: Resp())
+    out = spr.fetch_and_parse("https://example.com/sub")
+    assert [p["name"] for p in out] == ["香港-01"]
+
+
+def test_fetch_yaml_filter_keeps_legit_names(monkeypatch):
+    """过滤器误杀回归 (2026-12-10): 信息行词表含「订阅/重置/刷新」等宽词, 但
+    真实机房节点名是 地区+编号/带宽/机房标签, 不该被吞。这是「加词」的代价
+    上限 —— 一旦真实线路名命中词表, 会静默少节点、无任何日志。"""
+    payload = (
+        "proxies:\n"
+        "  - {name: '🇯🇵日本-东京-01【IEPL】', type: vless, server: 1.1.1.1, port: 443}\n"
+        "  - {name: 'US-LA_02 机房 10Gbps', type: vless, server: 1.1.1.2, port: 443}\n"
+        "  - {name: 'HK-03 商宽 订阅专线', type: vless, server: 1.1.1.3, port: 443}\n"
+        "  - {name: 'SG_04 原生IP 重置版', type: vless, server: 1.1.1.4, port: 443}\n"
+        "  - {name: '剩余流量：1.2 TB', type: vless, server: 1.1.1.1, port: 1}\n"
+    ).encode()
+
+    class Resp:
+        def read(self):
+            return payload
+
+    monkeypatch.setattr(spr.urllib.request, "urlopen", lambda req, timeout: Resp())
+    out = spr.fetch_and_parse("https://example.com/sub")
+    names = [p["name"] for p in out]
+    # 信息行仍被剔除
+    assert "剩余流量：1.2 TB" not in names
+    # 真实线路名即便含「订阅/重置」也不该被吞 (2026-12-10 词表收紧回归)
+    assert names == ["🇯🇵日本-东京-01【IEPL】", "US-LA_02 机房 10Gbps",
+                     "HK-03 商宽 订阅专线", "SG_04 原生IP 重置版"]
 
 
 def _http_error(code, body=b""):
@@ -313,3 +451,109 @@ def test_alive_dedup_before_deploy():
     deduped = list(by_name.values())
     assert len(deduped) == 2 and deduped[0] is a
     assert {x[1]["name"] for x in deduped} == {"s11-香港01", "s12-东京01"}
+
+
+# ------------------------------------------------- 粘性槽位 (2026-12-10 F9)
+def _slots(names, prev=None, nxt=0, base=1000, top=1005):
+    return spr.assign_slots(names, prev or {}, nxt, base_port=base, max_port=top)
+
+
+def test_assign_slots_stable_under_reordering():
+    """同一批上游换顺序 (存活序变化) 必须得到同样的端口 —— 这正是旧实现
+    会静默改绑的地方: 名字嵌 alive 序号, 顺序一动全员换上游。"""
+    first = ["a", "b", "c"]
+    assign, nxt, stats = _slots(first, nxt=3)
+    assert {k: v["port"] for k, v in assign.items()} == {"a": 1000, "b": 1001, "c": 1002}
+    # 第二轮: 顺序变成 c,b,a, 台账沿用
+    second = ["c", "a", "b"]
+    assign2, nxt2, stats2 = _slots(second, assign, nxt)
+    assert {k: v["port"] for k, v in assign2.items()} == {"a": 1000, "b": 1001, "c": 1002}
+    assert stats2["reused"] == 3 and stats2["new"] == 0 and stats2["released"] == 0
+    assert nxt2 == nxt
+
+
+def test_assign_slots_death_keeps_survivors_and_frees_port():
+    assign, nxt, _ = _slots(["a", "b", "c"], nxt=0)   # 序号从 0 起
+    # b 掉线: a/c 端口不变, 新上游 d 拿 b 释放出的最低空闲口
+    assign2, nxt2, stats2 = _slots(["a", "c", "d"], assign, nxt)
+    assert assign2["a"]["port"] == 1000 and assign2["c"]["port"] == 1002
+    assert assign2["d"]["port"] == 1001
+    assert stats2["released"] == 1 and stats2["new"] == 1
+    # 关键: 端口可回收, 但序号单调 —— d 的名字与曾经的 b 不同名, 因此老绑定
+    # 变悬空走既有退役路径 (epoch+审计), 不会被"同名换上游"静默迁移。
+    assert assign2["d"]["seq"] == 3 and assign2["d"]["seq"] != assign["b"]["seq"]
+
+
+def test_assign_slots_next_seq_outruns_every_known_seq():
+    prev = {"a": {"port": 1000, "seq": 7}, "gone": {"port": 1001, "seq": 41}}
+    assign, nxt, _ = _slots(["a", "new"], prev, nxt=0)
+    assert assign["new"]["seq"] == 42 and nxt == 43
+
+
+def test_assign_slots_ignores_out_of_range_and_colliding_ledger_entries():
+    """台账越界/自撞不得把刷新带进非法端口段, 视为无记录重新分配。"""
+    prev = {"a": {"port": 999999, "seq": 1}, "b": {"port": 1000, "seq": 2},
+            "c": {"port": 1000, "seq": 3}}
+    assign, _, _ = _slots(["a", "b", "c"], prev)
+    ports = {k: v["port"] for k, v in assign.items()}
+    assert len(set(ports.values())) == 3
+    assert all(1000 <= p <= 1005 for p in ports.values())
+    assert ports["b"] == 1000          # 先入优先保留
+    assert ports["a"] != 999999
+
+
+def test_assign_slots_reports_dropped_when_no_free_port():
+    assign, _, stats = _slots(["a", "b", "c", "d"], nxt=4)   # 只有 6 口, 4 个上游够用
+    assert stats["dropped"] == 0
+    full, _, stats_full = spr.assign_slots(
+        ["x%d" % i for i in range(4)], {}, 0, base_port=1000, max_port=1002)
+    assert stats_full["dropped"] == 1 and len(full) == 3
+
+
+def test_seed_slots_from_nodes_preserves_current_names():
+    """bootstrap 继承现有 nodes.yaml 映射 —— 首次启用粘性槽位不得全池改名
+    (改名会把 158 个存量绑定一次性打散)。"""
+    nodes = [
+        {"name": "clash-25951-sub-004", "host": "127.0.0.1", "port": 25951,
+         "vendor_name": "s1-香港01"},
+        {"name": "clash-25960-sub-013", "host": "127.0.0.1", "port": 25960,
+         "vendor_name": "s35-日本-01"},
+        {"name": "aws-tokyo-native-v4", "host": "10.144.144.3", "port": 10801},
+        {"name": "clash-25950-sub-003", "host": "127.0.0.1", "port": 25950},  # 无 vendor_name
+    ]
+    seeded = spr.seed_slots_from_nodes(nodes)
+    assert seeded == {
+        "s1-香港01": {"port": 25951, "seq": 4},
+        "s35-日本-01": {"port": 25960, "seq": 13},
+    }
+    # 同样上游集合重新分配 => 名字与端口逐字不变
+    assign, _, _ = spr.assign_slots(list(seeded), seeded, 14)
+    assert {(k, v["port"], v["seq"]) for k, v in assign.items()} == {
+        ("s1-香港01", 25951, 4), ("s35-日本-01", 25960, 13)}
+
+
+def test_slot_state_roundtrip_is_0600_and_secret_free(tmp_path):
+    path = tmp_path / "sub_slots.json"
+    spilled = {"version": 1, "next_seq": 5, "slots": {"s35-日本-01": {"port": 25960, "seq": 13}}}
+    spr.save_slot_state(spilled, path=path)
+    assert oct(path.stat().st_mode & 0o777) == "0o600"
+    loaded = spr.load_slot_state(path=path)
+    assert loaded["slots"] == spilled["slots"] and loaded["next_seq"] == 5
+    text = path.read_text()
+    for junk in ("http://", "https://", "token=", "uuid", "password"):
+        assert junk not in text
+
+
+def test_load_slot_state_tolerates_corruption(tmp_path):
+    path = tmp_path / "bad.json"
+    path.write_text("{not json")
+    assert spr.load_slot_state(path=path) == {"version": 1, "next_seq": 0, "slots": {}}
+    path.write_text('{"version": 1, "next_seq": 2, "slots": {"a": {"port": "x", "seq": 1}}}')
+    state = spr.load_slot_state(path=path)
+    assert state["slots"] == {} and state["next_seq"] == 2
+
+
+def test_slot_ledger_saved_only_after_verified_deploy():
+    """台账先落盘会让失败回滚轮把端口/序号写歪 —— 必须排在 listeners 验证之后。"""
+    src = (Path(__file__).resolve().parent.parent / "scripts" / "sub_pool_refresh.py").read_text()
+    assert src.index("wait_for_listeners(_ports") < src.index("save_slot_state({\"version\": 1")

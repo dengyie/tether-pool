@@ -73,6 +73,134 @@ PROBE_POOL = 61001
 KEEP_BACKUPS = 7
 JUNK_SERVERS = {"127.0.0.1", "localhost", "::1", "0.0.0.0"}
 
+# --- 粘性槽位台账 (2026-12-10 F9 根修) -------------------------------------
+# 旧实现在 alive 顺序上编号 (port=BASE+i, name=clash-<port>-sub-<i>): 某个上游
+# 掉线/恢复会让其后所有 i 顺移, 于是「同一个名字」下一轮指向另一条上游 ——
+# 线上 16 条订阅一轮 456 个槽位的 region 静默翻转 (2026-12-10 02:10→03:22
+# yaml 实测), 绑在这些名字上的账号 (158 个) 被无审计地换到别的国家, 且不推进
+# epoch, 下游缓存永远不知道。槽位改按 vendor_name 粘性分配: 活着的上游保留
+# 上一轮端口, 新上游取最小空闲端口, 死掉的上游端口释放 —— 名字与上游一一
+# 绑定, 名字消失即真实退役 (既有 dangling 清理路径接管, 带 epoch/审计)。
+SLOTS_STATE = Path("/opt/ip-pool/data/sub_slots.json")
+SUB_NODE_RE = re.compile(r"^clash-\d+-sub-\d+$")
+
+
+def load_slot_state(path=None):
+    """读槽位台账 {"version":1,"next_seq":N,"slots":{vendor:{"port","seq"}}}。
+
+    损坏/缺失一律回退空台账 (调用方再从 nodes.yaml bootstrap), 绝不因台账
+    异常阻断刷新。只存 vendor_name/port/seq —— 不含任何凭据。
+    """
+    try:
+        raw = json.loads(Path(path or SLOTS_STATE).read_text())
+        if not isinstance(raw, dict) or int(raw.get("version", 0)) != 1:
+            return {"version": 1, "next_seq": 0, "slots": {}}
+        slots = {}
+        for key, val in (raw.get("slots") or {}).items():
+            try:
+                port, seq = int(val["port"]), int(val["seq"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if BASE_PORT <= port <= MAX_PORT and seq >= 0:
+                slots[str(key)] = {"port": port, "seq": seq}
+        return {"version": 1, "next_seq": max(int(raw.get("next_seq") or 0), 0), "slots": slots}
+    except (OSError, ValueError, TypeError):
+        return {"version": 1, "next_seq": 0, "slots": {}}
+
+
+def save_slot_state(state, path=None):
+    """原子写 0600 (tmp+replace)。"""
+    target = Path(path or SLOTS_STATE)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(target.name + ".tmp")
+    fd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as handle:
+        json.dump(state, handle, ensure_ascii=False, indent=1, sort_keys=True)
+    os.replace(tmp, target)
+    try:
+        os.chmod(target, 0o600)
+    except OSError:
+        pass
+
+
+def seed_slots_from_nodes(nodes):
+    """从现有 nodes.yaml 的 sub 条目 bootstrap 台账 (vendor_name -> 端口/序号)。
+
+    首次启用粘性槽位时用它继承当前映射, 避免全池改名 (改名会把所有存量
+    绑定打成悬空, 一次性清空 158 个账号的绑定)。
+    """
+    out = {}
+    for node in nodes or []:
+        name = str(node.get("name") or "")
+        vendor = node.get("vendor_name")
+        if not SUB_NODE_RE.match(name) or not vendor:
+            continue
+        try:
+            port = int(node.get("port"))
+        except (TypeError, ValueError):
+            continue
+        if not BASE_PORT <= port <= MAX_PORT:
+            continue
+        match = re.search(r"-sub-(\d+)$", name)
+        seq = int(match.group(1)) if match else port - BASE_PORT
+        out[str(vendor)] = {"port": port, "seq": seq}
+    return out
+
+
+def assign_slots(names, prev_slots, next_seq, base_port=None, max_port=None):
+    """按 vendor_name 粘性分配端口/序号, 返回 (assign, next_seq, stats)。
+
+    - 活着的上游沿用上一轮端口 (顺序/存活数变化不再影响别人的端口);
+    - 新上游取最小空闲端口 (端口可回收, 名字因序号单调递增而永不复用);
+    - 消失的上游其端口释放 (stats["released"] 仅审计用);
+    - 端口不够时多余名字进 stats["dropped"], 调用方按既有的截断告警处理。
+    """
+    base = BASE_PORT if base_port is None else int(base_port)
+    top = MAX_PORT if max_port is None else int(max_port)
+    prev = prev_slots if isinstance(prev_slots, dict) else {}
+    assign, used = {}, {}
+    for key in names:
+        entry = prev.get(key)
+        if not isinstance(entry, dict):
+            continue
+        try:
+            port, seq = int(entry.get("port")), int(entry.get("seq"))
+        except (TypeError, ValueError):
+            continue
+        # 端口越界 / 台账内自撞: 视为无记录, 交给新分配
+        if not base <= port <= top or seq < 0 or port in used:
+            continue
+        assign[key] = {"port": port, "seq": seq}
+        used[port] = key
+
+    stats = {
+        "reused": len(assign),
+        "new": 0,
+        "dropped": 0,
+        "released": len({str(k) for k in prev} - set(names)),
+    }
+    nxt = max(int(next_seq or 0), 0)
+    # 序号必须超过台账里已用过的最大值, 否则新名字会与仍在别处的旧名字撞车
+    for entry in prev.values():
+        if isinstance(entry, dict):
+            try:
+                nxt = max(nxt, int(entry.get("seq", -1)) + 1)
+            except (TypeError, ValueError):
+                continue
+    free = [p for p in range(base, top + 1) if p not in used]
+    for key in names:
+        if key in assign:
+            continue
+        if not free:
+            stats["dropped"] += 1
+            continue
+        port = free.pop(0)
+        assign[key] = {"port": port, "seq": nxt}
+        used[port] = key
+        nxt += 1
+        stats["new"] += 1
+    return assign, nxt, stats
+
 def backup_with_rotation():
     # 2026-11-23 优化 9: 抽 refresh_common.backup_with_rotation; suffix="" 时
     # glob 只收纯时间戳备份 —— 旧版 `huawei-bridge.yaml.*` 跨脚本匹配会误删
@@ -99,7 +227,7 @@ def _classify_http_error(e):
     """HTTPError -> (异常实例, 剩余重试次数)。分类是唯一的, fetch 只按它循环。"""
     detail = ""
     try:
-        detail = e.read()[:200].decode("utf-8", "replace").strip()
+        detail = redact_secrets(e.read()[:200].decode("utf-8", "replace").strip())
     except Exception:
         pass
     if e.code in PERMANENT_HTTP:
@@ -117,6 +245,32 @@ def _classify_http_error(e):
         # 无头或等待过长: 傻等不如低频再试, 给 1 次重试预算
         return RateLimitedSubError(e.code), 1
     return e, 2  # 瞬时错误: 保持原 3 次全量重试
+
+
+# URL 即凭据铁律 (2026-12-10 二轮复盘): 错误串可能内嵌订阅 URL (库异常 / 机场
+# 错误页回显 / 自定义异常 detail)。日志只保留 scheme+host 便于定位是哪个机场,
+# path 与 query (token 都在这里) 一律打码 —— 现网 0 泄漏, 但不要依赖运气。
+_URL_RE = re.compile(r"https?://[^\s'\"<>),]+", re.I)
+_SECRET_KV_RE = re.compile(
+    r"(?i)\b(token|access_token|api_key|apikey|key|auth|sign|uuid|password|secret)"
+    r"=([^&\s'\",;]+)")
+
+
+def _mask_url(m):
+    u = str(m.group(0))
+    try:
+        parts = urllib.parse.urlsplit(u)
+    except Exception:
+        return "https://***"
+    if not parts.netloc:
+        return "https://***"
+    return f"{parts.scheme}://{parts.netloc}/***" + ("?***" if parts.query else "")
+
+
+def redact_secrets(text):
+    """把错误/日志串里的订阅 URL 与凭据参数打码 (用于所有回显异常的 print)。"""
+    s = _SECRET_KV_RE.sub(r"\1=***", str(text))
+    return _URL_RE.sub(_mask_url, s)
 
 
 def _b64_decode_loose(s: str) -> bytes:
@@ -150,8 +304,12 @@ _B64_CHARS = set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789
 # 信息条目 (剩余流量/套餐到期/官网广告) 常伪装成 trojan 节点: 全部指向同一
 # server:port 且名字含信息词。按名字过滤, 与 normalize_source_proxies 的
 # 伪节点剔除互补。
+# 2026-12-10: 词表由裸词收紧为词组 —— 裸「订阅/重置/刷新」会误杀真实线路名
+# (如「HK-03 商宽 订阅专线」「原生IP 重置版」); 词组对 SUB35 现网 16 条订阅
+# 的剔除集合与裸词完全一致 (仍剔 4 条信息行), 只是不再有误杀面。
 _INFO_ENTRY_RE = re.compile(
-    r"剩余流量|套餐到期|官网|放丢失|建议|到期时间|重置|订阅|流量：|过期")
+    r"剩余流量|套餐到期|官网|放丢失|建议|到期|重置剩余|重置流量"
+    r"|订阅地址|订阅链接|流量：|过期|刷新订阅|每次连接")
 
 
 def _decode_ss_userinfo(userinfo: str):
@@ -372,7 +530,14 @@ def fetch_and_parse(url):
             if _looks_like_base64_uri_list(raw):
                 return _unbool_proxies(_decode_base64_uri_subscription(raw))
             d = yaml_safe_load(raw) or {}
-            return _unbool_proxies(d.get("proxies") or [])
+            # 2026-12-09 SUB35 实证: YAML 订阅同样会塞信息行 (剩余流量/套餐到期/
+            # 重置剩余/每次连接先刷新…), 且常伪装成真实 server:port 节点 —— 此前
+            # 只有 base64 URI 路径过滤 (_INFO_ENTRY_RE), YAML 路径漏网, 会入池成
+            # sN-剩余流量：… 这类垃圾节点。与 base64 路径对齐, 按名字剔除。
+            return _unbool_proxies([
+                p for p in (d.get("proxies") or [])
+                if isinstance(p, dict)
+                and not _INFO_ENTRY_RE.search(str(p.get("name") or ""))])
         except urllib.error.HTTPError as e:
             err, retries = _classify_http_error(e)
             if retries == 0:
@@ -490,6 +655,62 @@ def region_of(name):
         cc = _EN_REGION[m.group(0).rstrip("0123456789").lower()] if m else None
     return "us-west" if cc == "us" else (cc or "misc")
 
+
+# 源级地理纠偏 (2026-12-10 SUB35 实证): 该机场把 12 个入口标成 香港/韩国/
+# 新加坡, 实测出口统一 JP (探活 ip-api c=JP 12/12 + CF trace `loc=JP` 双源一致)。
+# 只按源重标, 不做全局「实测 cc 优先」——cc 有两类已实证的噪声:
+#   ① HTTP 型固定 IP 代理 (brd `-ip-<pin>` 凭据) 的明文 HTTP 探活走轮换池、
+#      HTTPS CONNECT 才走 pin 出口: s28 300 口 probe 观测 141.164.x/KR, CF trace
+#      实拨仍是 31.204.22.11/US —— 全局纠偏会把美国静态节点错标成 kr。
+#   ② 不同 geo 库对同一 IP 判国不一致: 203.25.108.72 ip-api=GB / CF=NL。
+# ⚠️ 槽位复用风险: 本表按订阅槽位 (s<N>) 键控。若某源死亡后槽位被新机场占用
+# (SUB30-34 三天即死有先例), 必须先更新/删除本条 —— 否则新源节点会被静默错标 jp。
+# main 内用实测 cc 打 [SUB_REGION_OVERRIDE_SUSPECT] 兜底告警 (只提醒, 不改 region)。
+SOURCE_REGION_OVERRIDE = {"s35": "jp"}
+OVERRIDE_CC_MIN_AGREE = 0.6
+
+
+def deploy_region(name):
+    """部署用 region: 源级实测纠偏优先 (SOURCE_REGION_OVERRIDE), 否则名字派生。"""
+    src = str(name).split("-", 1)[0]
+    override = SOURCE_REGION_OVERRIDE.get(src)
+    return override or region_of(name)
+
+
+def override_cc_disagrees(src, ccs, min_agree=OVERRIDE_CC_MIN_AGREE):
+    """源级重标的实测校验: 实测 cc 与白名单吻合率 < min_agree 时返回 True。
+
+    用途是槽位复用 / 上游整体迁移的早期告警 (2026-12-10 SUB35 复盘): 一旦重标
+    表与真实出口脱节, [SUB_GEO_FIX] 仍会静默生效, 只有实测 cc 能揭穿。cc 不可信
+    的两类情形 (见上方注释 ①②) 由调用方过滤 —— http 型 pin 代理不计入。
+    """
+    want = SOURCE_REGION_OVERRIDE.get(src)
+    vals = [str(c).lower() for c in (ccs or []) if c]
+    if not want or not vals:
+        return False
+    agree = sum(1 for c in vals if c == want)
+    return agree / len(vals) < min_agree
+
+
+def track_override(name, cc, ptype, geo_fixed, cc_by_src):
+    """记录单个节点的部署 region, 并按源采样实测出口 cc (SUSPECT 兜底素材)。
+
+    2026-12-10 二轮复盘补洞: 旧实现只在 `reg != region_of(name)` 时才收 cc ——
+    若槽位复用后新机场恰好也把节点标成「日本-*」(与 override 同值, 不会触发
+    重标), 采样集为空 → SUSPECT 护栏静默跳过, 正是它要防的静默错标。采样必须
+    覆盖该源全部节点, 与是否重标无关。
+
+    http 型 pin 代理的明文探活 cc 走轮换池不可信 (见上方 ①), 调用方传 ptype。
+    """
+    src = str(name).split("-", 1)[0]
+    reg = deploy_region(name)
+    if reg != region_of(name):
+        geo_fixed.append((name, reg))
+    if src in SOURCE_REGION_OVERRIDE and cc and str(ptype or "http").lower() != "http":
+        cc_by_src.setdefault(src, []).append(cc)
+    return reg
+
+
 def apply_source_failure(src_fails: dict, src_idx: int, error: Exception,
                          carried: list, death_after: int) -> tuple[list, str]:
     """失效计数与淘汰判定 (2026-11-19 review 根修, 纯函数便于测试)。
@@ -497,17 +718,19 @@ def apply_source_failure(src_fails: dict, src_idx: int, error: Exception,
     PermanentSubError (410/404/401 = 链接冻结/失效) 累计计数; 连续 death_after 轮
     → 判源死亡: 返回空节点集 (该源全部节点随重建链路逐级回收: listeners/
     nodes.yaml/悬空绑定清理/PRUNE_MISSING_NODES)。RateLimitedSubError (429
-    = 瞬时) 不计数, 沿用 carry-over。返回 (本轮节点集, 日志行)。"""
+    = 瞬时) 不计数, 沿用 carry-over。返回 (本轮节点集, 日志行)。
+    error 串统一 redact_secrets: 机场错误页/库异常可能回显带 token 的订阅 URL。"""
+    err_s = redact_secrets(error)
     if isinstance(error, PermanentSubError):
         n_fail = src_fails.get(str(src_idx), 0) + 1
         src_fails[str(src_idx)] = n_fail
         if n_fail >= death_after:
-            return [], (f"[SUB_SOURCE_DEAD] SUB{src_idx}: {error}; 连续 {n_fail} 轮永久失效 "
+            return [], (f"[SUB_SOURCE_DEAD] SUB{src_idx}: {err_s}; 连续 {n_fail} 轮永久失效 "
                         f"→ 淘汰该源全部节点 (本轮移除 carried {len(carried)} 条, "
                         f"listeners/nodes.yaml/绑定随重建链路逐级回收)")
-        return carried, (f"[SUB_SOURCE_FROZEN] SUB{src_idx}: {error}; 永久失效 {n_fail}/{death_after} 轮, "
+        return carried, (f"[SUB_SOURCE_FROZEN] SUB{src_idx}: {err_s}; 永久失效 {n_fail}/{death_after} 轮, "
                          f"暂 carry {len(carried)} previous nodes")
-    return carried, (f"[SUB_SOURCE_THROTTLED] SUB{src_idx}: {error}; carrying {len(carried)} previous nodes")
+    return carried, (f"[SUB_SOURCE_THROTTLED] SUB{src_idx}: {err_s}; carrying {len(carried)} previous nodes")
 
 
 def main():
@@ -572,8 +795,8 @@ def main():
             except Exception as e:
                 # 单源失败不中止: 沿用该源上一轮条目, 其余源照常刷新
                 got = [dict(p) for p in old_sub if str(p.get("name", "")).startswith(f"s{src_idx}-")]
-                print(f"[SUB_SOURCE_FAIL] SUB{src_idx}: {e}; carrying {len(got)} previous nodes",
-                      file=sys.stderr)
+                print(f"[SUB_SOURCE_FAIL] SUB{src_idx}: {redact_secrets(e)}; "
+                      f"carrying {len(got)} previous nodes", file=sys.stderr)
             for p in normalize_source_proxies(got, src_idx):
                 if src_idx in relay_for:
                     p["dialer-proxy"] = relay_for[src_idx]
@@ -595,7 +818,7 @@ def main():
             from atomic_yaml import atomic_write_text
             atomic_write_text(FAILS_STATE, json.dumps(src_fails, ensure_ascii=False, indent=1))
         except Exception as e:
-            print(f"[SUB_SOURCE_STATE] 失效计数落盘失败: {e}", file=sys.stderr)
+            print(f"[SUB_SOURCE_STATE] 失效计数落盘失败: {redact_secrets(e)}", file=sys.stderr)
 
         if not ok_any:
             print("[SUB_REFRESH_FAIL] all sources failed, keep current state", file=sys.stderr)
@@ -646,8 +869,7 @@ def main():
             print(f"[SUB_REFRESH_WARN] {len(alive)} alive > {slots} slots ({BASE_PORT}-{MAX_PORT}), "
                   f"truncating", file=sys.stderr)
             alive = alive[:slots]
-        import time as _t_lock
-        # 2026-12-05 临界区收缩: 抓取 + 探活(1300+ listener, 单轮 10~20min)已在
+        import time as _t_lock        # 2026-12-05 临界区收缩: 抓取 + 探活(1300+ listener, 单轮 10~20min)已在
         # 锁外完成; 这里才取 bridge-writer 写锁, 只覆盖「读 CFG -> 改 -> 写 ->
         # mihomo -t -> 重启校验」(~20s)。原实现抓取前取锁, 同窗口其它池刷新
         # busy>600s 被饿死(实测 pigeonw/skyward 被 SKIP)。
@@ -669,37 +891,68 @@ def main():
         is_sub = is_sub_proxy_name
         main["proxies"] = [p for p in main["proxies"] if not is_sub(p["name"])]
         main["listeners"] = [l for l in main["listeners"] if not str(l.get("name", "")).startswith("sub-bridge-")]
+        # nodes.yaml 先读: 槽位台账 bootstrap / 旧名集合 / 替换都要它
+        nodes_d = yaml_safe_load(NODES.read_text())
+        nl = nodes_d if isinstance(nodes_d, list) else nodes_d.get("nodes")
+        old_node_names = {n["name"] for n in nl if SUB_NODE_RE.match(str(n.get("name", "")))}
+
+        # 粘性槽位分配 (F9): 端口跟着 vendor_name 走, 不再跟着 alive 顺序走
+        slot_state = load_slot_state()
+        if not slot_state["slots"]:
+            seeded = seed_slots_from_nodes(nl)
+            slot_state["slots"] = seeded
+            slot_state["next_seq"] = max((v["seq"] for v in seeded.values()), default=-1) + 1
+            if seeded:
+                print("[SUB_SLOT] bootstrapped %d sticky slot(s) from nodes.yaml" % len(seeded))
+        assign, next_seq, slot_stats = assign_slots(
+            [item[1]["name"] for item in alive], slot_state["slots"], slot_state["next_seq"])
+        if slot_stats["dropped"]:
+            print("[SUB_SLOT] no free port for %d node(s), dropping them" % slot_stats["dropped"],
+                  file=sys.stderr)
+        deploy = sorted(((assign[item[1]["name"]], item) for item in alive
+                         if item[1]["name"] in assign), key=lambda x: x[0]["port"])
+        print("[SUB_SLOT] reused=%d new=%d released=%d deploying=%d"
+              % (slot_stats["reused"], slot_stats["new"], slot_stats["released"], len(deploy)))
+
         new_proxies, new_listeners, new_nodes = [], [], []
-        for i, (_, p, ip, _cc) in enumerate(alive):
+        geo_fixed = []          # (name, region) 实测出口 vs 名字标签不一致的节点 (审计用)
+        cc_by_src = {}          # src -> [cc, ...] 供源级重标与实测的一致性校验
+        for i, (slot, (_, p, ip, _cc)) in enumerate(deploy):
             p["udp"] = False
             new_proxies.append(p)
             new_listeners.append({"name": f"sub-bridge-{i:03d}", "type": "socks",
-                                  "port": BASE_PORT + i, "listen": "127.0.0.1", "proxy": p["name"], "udp": False})
-            reg = region_of(p["name"])
-            kind = "residential" if "商宽" in p["name"] else ("datacenter" if "机房" in p["name"] else "")
+                                  "port": slot["port"], "listen": "127.0.0.1", "proxy": p["name"], "udp": False})
             src_tag = p["name"].split("-", 1)[0]
+            reg = track_override(p["name"], _cc, p.get("type", "http"), geo_fixed, cc_by_src)
+            kind = "residential" if "商宽" in p["name"] else ("datacenter" if "机房" in p["name"] else "")
             tags = ["clash", "bridge", "sub", src_tag, str(p.get("type", "http"))]
             if kind: tags.append(kind)
             if reg == "us-west" and kind == "residential": tags.append("us-residential")
-            # 名字嵌端口 (端口唯一 -> 名字唯一): 旧方案两段都嵌 alive 顺序号 i,
-            # i 随每轮探活存活数变化, 同名不同实例在 DB/nodes.yaml 撞名
-            # (重名 534 条实证)。端口天然唯一且与 listener 一一对应。
-            new_nodes.append({"name": f"clash-{BASE_PORT + i}-sub-{i:03d}", "host": "127.0.0.1",
-                              "port": BASE_PORT + i, "protocol": "socks5h", "region": reg,
+            # 名字 = 槽位身份 (port 唯一 + 序号单调不复用): 同一 vendor 在存活期间
+            # 名字/端口不变, 绑定不会被"同名换上游"静默迁移; 名字消失即真退役。
+            new_nodes.append({"name": f"clash-{slot['port']}-sub-{slot['seq']:03d}", "host": "127.0.0.1",
+                              "port": slot["port"], "protocol": "socks5h", "region": reg,
                               "egress_type": "clash_proxy", "tags": tags, "tier": "standard",
                               "relay_mode": "direct_only", "fault_domain": "huawei-sub-bridge",
                               "exit_ip": ip, "vendor_name": p["name"]})
         main["proxies"] += new_proxies
         main["listeners"] += new_listeners
+        if geo_fixed:
+            sample = ", ".join(f"{n}->{r}" for n, r in geo_fixed[:5])
+            print("[SUB_GEO_FIX] %d node(s) region corrected by measured exit (%s%s)"
+                  % (len(geo_fixed), sample, ", ..." if len(geo_fixed) > 5 else ""))
+        for _src in sorted(cc_by_src):
+            if override_cc_disagrees(_src, cc_by_src[_src]):
+                _want = SOURCE_REGION_OVERRIDE[_src]
+                _agree = sum(1 for c in cc_by_src[_src] if str(c).lower() == _want)
+                print("[SUB_REGION_OVERRIDE_SUSPECT] %s override=%s but measured cc agrees %d/%d"
+                      " —— 复核是否槽位复用/上游迁移 (本轮不改 region)"
+                      % (_src, _want, _agree, len(cc_by_src[_src])))
 
         # nodes.yaml 替换 (-sub- 是本脚本独占命名空间, teleapisub/skyward/pigeonw
         # 后缀不同不会误伤)。正则必须匹配全代次: 节点名 clash-{500+i}-sub-{i}
         # 的 i 上不封顶 (曾用 ^clash-5 只够到 i<100, 6xx/7xx/8xx 历史代次永不
         # 清理, nodes.yaml 积到 1557 条陈旧条目 2026-11-22 实证)。
-        SUB_NODE_RE = re.compile(r"^clash-\d+-sub-\d+$")
-        nodes_d = yaml_safe_load(NODES.read_text())
-        nl = nodes_d if isinstance(nodes_d, list) else nodes_d.get("nodes")
-        old_node_names = {n["name"] for n in nl if SUB_NODE_RE.match(str(n["name"]))}
         nl[:] = [n for n in nl if n["name"] not in old_node_names]
         nl.extend(new_nodes)
         if isinstance(nodes_d, dict): nodes_d["nodes"] = nl
@@ -784,6 +1037,11 @@ def main():
                 listening2, len(new_listeners)), file=sys.stderr)
             return 1
 
+        # 槽位台账只在部署验证通过后落盘: 回滚轮保留旧映射, 下一轮自然延续
+        # (台账若在失败轮先写, 端口/序号会与现场 nodes.yaml 对不上)。
+        save_slot_state({"version": 1, "next_seq": next_seq,
+                         "slots": {k: dict(v) for k, v in assign.items()}})
+
         # 悬空绑定清理 (移到部署验证通过后: 旧桥核活着时先清理, 请求可能重新绑到已退役节点)
         dangling = old_node_names - new_names
         if dangling:
@@ -834,8 +1092,9 @@ def main():
         return 0
     except Exception as e:
         import traceback
-        print("[SUB_REFRESH_FAIL] unexpected:", e, file=sys.stderr)
-        traceback.print_exc()
+        # 二轮复盘: traceback 原文含异常串, 同样过 redact (URL 即凭据铁律)
+        print("[SUB_REFRESH_FAIL] unexpected:", redact_secrets(e), file=sys.stderr)
+        print(redact_secrets(traceback.format_exc()), file=sys.stderr)
         return 1
     finally:
         # 2026-11-28 review P1: 异常路径也清理失败转储 —— 旧版只在成功路径
