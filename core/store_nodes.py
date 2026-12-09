@@ -8,7 +8,7 @@ import os
 import logging
 import random
 import threading
-from typing import List, Optional, Dict, Tuple, Any
+from typing import List, Optional, Dict, Tuple, Any, Sequence
 from datetime import datetime, timedelta
 from contextlib import contextmanager
 from core.models import (
@@ -552,6 +552,23 @@ class NodeStore:
 
         with self._get_conn() as conn:
             rows = conn.execute(query, params).fetchall()
+            return [self._row_to_node(r) for r in rows]
+
+    def list_nodes_by_names(self, names: Sequence[str]) -> List[ProxyNode]:
+        """Fetch only the given node names (ORDER BY name for determinism).
+
+        2026-12-10 §108: /v1/export/clash serves a cached generation and only needs
+        to re-check that generation's ~30 members are still servable. This keeps
+        that check off the 1600-row full-table scan the route used to do per poll.
+        """
+        if not names:
+            return []
+        placeholders = ",".join("?" for _ in names)
+        with self._get_conn() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM nodes WHERE name IN ({placeholders}) ORDER BY name ASC",
+                tuple(names),
+            ).fetchall()
             return [self._row_to_node(r) for r in rows]
 
     def reset_node_circuit(self, node_name: str) -> bool:

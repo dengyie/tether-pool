@@ -207,6 +207,20 @@ async def scheduled_probe_sweep(state: Any) -> None:
                 if pruned_total:
                     detail = ", ".join(f"{k}={v}" for k, v in pruned_total.items())
                     print(f"[+] Pruned stale event rows (>{keep_days}d): {detail}")
+                # 导出代际刷新 (2026-12-10 §108): sweep 是唯一批量改写 latency/status
+                # 的路径, 代际边界必须落在这里 —— 否则 /v1/export/clash 的读取方会
+                # 在 sweep 中途看到半新半旧的排名 (逐节点 update_probe_result, 整轮
+                # 100s+), 消费方每次轮询都在重写配置。to_thread: 全表读+选择+指标写。
+                try:
+                    from api.clash_export_cache import refresh_generation
+                    snap = await asyncio.to_thread(refresh_generation, state, "sweep")
+                    if snap is not None:
+                        print(f"[+] Export generation {snap.generation}: {len(snap.nodes)} members "
+                              f"(new={snap.newcomers}, fd_max={snap.fd_max}, "
+                              f"ipv4={snap.composition.get('ipv4_capable', 0)}, "
+                              f"eligible={snap.eligible}, qualified={snap.qualified})")
+                except Exception as e:
+                    print(f"[-] Export generation refresh failed: {e}")
             finally:
                 await state.prober.close_clients()
     finally:

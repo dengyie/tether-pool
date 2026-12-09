@@ -394,6 +394,13 @@ def build_nodes_router(state: Any) -> APIRouter:
                         results = await state.prober.probe_all(concurrency=state.PROBE_CONCURRENCY, force=force)
                         healthy = sum(1 for r in results if r.success)
                         print(f"[probe] sweep finished: {healthy}/{len(results)} healthy (force={force})")
+                        # 手动 sweep 同样构成代际边界 (2026-12-10 §108): 否则强制探活后
+                        # 导出仍停在旧代, 运维会误以为探活没生效。
+                        try:
+                            from api.clash_export_cache import refresh_generation
+                            await asyncio.to_thread(refresh_generation, state, "manual")
+                        except Exception as e:
+                            print(f"[-] Export generation refresh failed (manual): {e}")
                     finally:
                         await state.prober.close_clients()
             finally:

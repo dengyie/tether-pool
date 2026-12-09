@@ -128,6 +128,23 @@ class MetricsCollector:
                 "# HELP ip_pool_region_drift_fixed_total gen node region corrections on probe (exit country vs label drift, us->us-west else ISO)",
                 "# TYPE ip_pool_region_drift_fixed_total counter",
             ),
+            # /v1/export/clash generation accounting (2026-12-10, §108). Before this,
+            # the export path had zero metrics: churn was only observable by diffing
+            # the consumer's config. generation_total counts rebuilds by trigger;
+            # newcomers_total is the sum of per-generation displacement (churn at
+            # the source), which should sit near 0 between real pool changes.
+            "ip_pool_export_generation_total": (
+                "# HELP ip_pool_export_generation_total /v1/export/clash generation rebuilds per trigger",
+                "# TYPE ip_pool_export_generation_total counter",
+            ),
+            "ip_pool_export_newcomers_total": (
+                "# HELP ip_pool_export_newcomers_total Total members newly entering /v1/export/clash generations (source-side churn)",
+                "# TYPE ip_pool_export_newcomers_total counter",
+            ),
+            "ip_pool_gateway_pinned_unavailable_total": (
+                "# HELP ip_pool_gateway_pinned_unavailable_total Fail-closed pinned (clash export) refusals per reason",
+                "# TYPE ip_pool_gateway_pinned_unavailable_total counter",
+            ),
         }
         for name, (help_line, type_line) in counters.items():
             emitted = False
@@ -142,6 +159,27 @@ class MetricsCollector:
                 lines.append(f"{name}{{{labels}}} {item['value']:.0f}")
             if emitted:
                 lines.append("")
+
+        # Export generation gauges (2026-12-10 §108), written by
+        # api.clash_export_cache on each rebuild. Fixed names, no per-node
+        # labels (bounded cardinality); the per-region / per-fault-domain
+        # breakdown rides in the export payload instead.
+        export_gauges = {
+            "ip_pool_export_members": "Members in the current /v1/export/clash generation",
+            "ip_pool_export_eligible": "Healthy nodes passing region/CN/min_score export filters",
+            "ip_pool_export_fault_domain_max": "Largest single fault-domain share in the export generation",
+            "ip_pool_export_ipv4_capable": "Export members with a verified IPv4 exit (dotted-quad exit_ip or native IPv4)",
+        }
+        for name, help_text in export_gauges.items():
+            items = [i for i in runtime if i["name"] == name]
+            if not items:
+                continue
+            lines.append(f"# HELP {name} {help_text}")
+            lines.append(f"# TYPE {name} gauge")
+            for item in items:
+                labels = ",".join(f'{k}="{_escape_label(v)}"' for k, v in sorted(item["labels"].items()))
+                lines.append(f"{name}{{{labels}}} {item['value']:.0f}")
+            lines.append("")
 
         # Histogram: exit nodes attempted per client request (gateway).
         histogram = "ip_pool_gateway_attempts_per_request"

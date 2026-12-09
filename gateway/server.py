@@ -568,6 +568,23 @@ class ForwardProxyGateway:
         self._ensure_metrics_collector().record_mesh_chain_unreachable(
             chain=f"{MESH_CHAIN_HOST}:{MESH_CHAIN_PORT}")
 
+    async def _record_pinned_refusal(self, reason: str) -> None:
+        """Count fail-closed pinned refusals (2026-12-10 §108).
+
+        Pinned requests never fail over, so a 503 is the only signal the consumer
+        gets — and until now it was invisible on /metrics (production logs showed
+        0 such refusals, but nobody could prove it was 0 rather than unmeasured).
+        Best-effort: a metric write failure must not turn a 503 into a 500.
+        """
+        try:
+            await asyncio.to_thread(
+                self.storage.incr_metric,
+                "ip_pool_gateway_pinned_unavailable_total",
+                {"reason": reason},
+            )
+        except Exception:
+            logger.warning("pinned refusal metric write failed", exc_info=True)
+
     async def _open_pinned_upstream(
         self,
         pinned_node: str,
@@ -587,6 +604,7 @@ class ForwardProxyGateway:
         # 把请求换到任意出口; 显式 503 让上游立即发现凭据问题。
         if not pinned_node:
             self._record_attempts(1)
+            await self._record_pinned_refusal("empty_token")
             raise UpstreamFailoverError(
                 ERR_POOL_EXHAUSTED,
                 "Empty pinned node token; refusing to route as normal "
@@ -595,6 +613,7 @@ class ForwardProxyGateway:
         node = await asyncio.to_thread(self.storage.get_node, pinned_node)
         if not node or node.status == HealthStatus.DISABLED.value:
             self._record_attempts(1)
+            await self._record_pinned_refusal("not_found")
             raise UpstreamFailoverError(
                 ERR_POOL_EXHAUSTED,
                 f"Pinned node {pinned_node} not found in pool",
@@ -602,6 +621,7 @@ class ForwardProxyGateway:
         if node.status not in (HealthStatus.HEALTHY.value, HealthStatus.DEGRADED.value,
                                HealthStatus.HALF_OPEN.value):
             self._record_attempts(1)
+            await self._record_pinned_refusal("unhealthy")
             raise UpstreamFailoverError(
                 ERR_NO_HEALTHY_TARGET,
                 f"Pinned node {pinned_node} is {node.status}; refusing to fail over "

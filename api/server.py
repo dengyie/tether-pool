@@ -12,8 +12,9 @@ this module's state dynamically so runtime config reloads and test monkeypatches
 import asyncio
 import os
 import sys
+import threading
 from contextlib import asynccontextmanager
-from typing import Dict, Optional
+from typing import Any, Dict, Optional
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -120,6 +121,21 @@ PROBE_TRIGGER_COALESCE_SECONDS = 15
 _EXPORT_CHANGES_CAP = 20000
 _EXPORT_RELAY_HOST = os.environ.get("IP_POOL_EXPORT_RELAY_HOST", "").strip()
 _EXPORT_RELAY_PORT = int(os.environ.get("IP_POOL_EXPORT_RELAY_PORT", "9101"))
+# /v1/export/clash composition policy (2026-12-10, §108) — see core/export_selector.py.
+# CN exclusion defaults ON: CN egress is a GFW/risk-control liability, not a quality
+# issue, and the old route happily exported the 3 CN home/native rows when they scored
+# well. FD cap keeps one dead box from taking a third of the subscription; MAX_NEW
+# bounds per-generation displacement so consumers stop rewriting configs every poll.
+_EXPORT_CLASH_EXCLUDE_CN = os.environ.get("IP_POOL_EXPORT_EXCLUDE_CN", "1").strip().lower() not in (
+    "0", "false", "no", "off",
+)
+_EXPORT_CLASH_FD_CAP = int(os.environ.get("IP_POOL_EXPORT_FD_CAP", "8"))
+_EXPORT_CLASH_MAX_NEW = int(os.environ.get("IP_POOL_EXPORT_MAX_NEW", "5"))
+# Generation cache for /v1/export/clash (single generation per probe sweep; refreshed
+# by lifecycle.scheduled_probe_sweep and lazily on cold start/TTL expiry).
+_clash_export_cache: Dict[Any, Any] = {}
+_clash_export_lock = threading.Lock()
+_clash_export_generation = 0
 BAN_RATE_LIMIT_PER_HOUR = int(os.environ.get("IP_POOL_BAN_RATE_LIMIT_PER_HOUR", "30"))
 QUARANTINE_FLOOD_RATIO = 0.30
 

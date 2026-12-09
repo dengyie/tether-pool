@@ -53,6 +53,11 @@ def isolate_api_storage(tmp_path, monkeypatch):
     monkeypatch.setattr(api.server, "prober", isolated_prober)
     monkeypatch.setattr(api.server, "allocator", isolated_allocator)
     monkeypatch.setattr(api.server, "metrics_collector", isolated_metrics)
+    # /v1/export/clash serves a per-sweep generation cache (2026-12-10 §108). The
+    # cache outlives a per-test storage swap, so reset it here or a later test
+    # would read members selected from an earlier test's (now deleted) DB.
+    monkeypatch.setattr(api.server, "_clash_export_cache", {})
+    monkeypatch.setattr(api.server, "_clash_export_generation", 0)
 
     # Prevent accidental subprocess calls from disturbing live daemons during tests
     try:

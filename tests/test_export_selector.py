@@ -1,0 +1,240 @@
+"""
+tests/test_export_selector.py - pure composition policy for /v1/export/clash.
+
+No DB, no FastAPI: `select_nodes` is a pure function of (nodes, config, prev
+membership), which is what makes the churn/diversity rules testable in isolation
+(see core/export_selector.py for the policy rationale, §108).
+"""
+
+import itertools
+
+from core.export_selector import SelectionConfig, select_nodes
+from core.models import HealthStatus, ProxyNode
+
+_HOST_SEQ = itertools.count(1)
+_AUTO = object()
+
+
+def _n(
+    name,
+    latency=500,
+    exit_ip=_AUTO,
+    region="us-west",
+    status=HealthStatus.HEALTHY.value,
+    fault_domain="",
+    egress_type="native_ipv4",
+    host=None,
+    port=None,
+    consecutive_failures=0,
+):
+    i = next(_HOST_SEQ)
+    if exit_ip is _AUTO:
+        exit_ip = f"198.51.100.{i % 250 + 1}"
+    return ProxyNode(
+        name=name,
+        host=host or f"10.20.0.{i}",
+        port=port or 10000 + i,
+        region=region,
+        egress_type=egress_type,
+        status=status,
+        latency_ms=latency,
+        exit_ip=exit_ip,
+        fault_domain=fault_domain,
+        consecutive_failures=consecutive_failures,
+    )
+
+
+def _names(selection):
+    return [n.name for n in selection.nodes]
+
+
+def test_quality_order_score_then_latency_then_name():
+    # 500/600 ms sit in the same 83 band: latency is the secondary key.
+    slow = _n("aaa", latency=600)
+    fast = _n("zzz", latency=500)
+    sel = select_nodes([slow, fast], SelectionConfig(limit=2))
+    assert _names(sel) == ["zzz", "aaa"]
+
+    # Same score and same latency: name is the deterministic tie-break.
+    b = _n("b", latency=500)
+    a = _n("a", latency=500)
+    sel = select_nodes([b, a], SelectionConfig(limit=2))
+    assert _names(sel) == ["a", "b"]
+
+
+def test_endpoint_dedupe_keeps_best_representative():
+    low = _n("dup-low", latency=500, host="10.30.0.1", port=1080, exit_ip="198.51.100.10")
+    high = _n("dup-high", latency=200, host="10.30.0.1", port=1080, exit_ip="198.51.100.11")
+    other = _n("other", latency=500, host="10.30.0.2", port=1080, exit_ip="198.51.100.12")
+    sel = select_nodes([low, high, other], SelectionConfig(limit=5))
+    assert _names(sel) == ["dup-high", "other"]
+    assert sel.qualified == 2
+
+
+def test_exit_ip_dedupe_keeps_best_and_ignores_empty():
+    best = _n("best", latency=200, exit_ip="203.0.113.9")
+    same_exit = _n("same-exit", latency=500, exit_ip="203.0.113.9")
+    sel = select_nodes([best, same_exit], SelectionConfig(limit=5))
+    assert _names(sel) == ["best"]
+    assert sel.qualified == 1
+
+    # Unknown exit IP (never probed) must not collide with other unknowns.
+    # (No exit_ip costs 10 points, so these need a faster latency to pass 70.)
+    u1 = _n("u1", latency=200, exit_ip="")
+    u2 = _n("u2", latency=200, exit_ip="")
+    sel = select_nodes([u1, u2], SelectionConfig(limit=5))
+    assert _names(sel) == ["u1", "u2"]
+
+
+def test_cn_region_excluded_by_default_but_configurable():
+    cn = _n("cn-fast", region="cn", latency=100)
+    jp = _n("jp", region="tokyo", latency=500)
+
+    default = select_nodes([cn, jp], SelectionConfig(limit=5))
+    assert _names(default) == ["jp"]
+    assert default.eligible == 1
+
+    allowed = select_nodes([cn, jp], SelectionConfig(limit=5, exclude_cn=False))
+    assert _names(allowed) == ["cn-fast", "jp"]
+
+
+def test_fault_domain_cap_limits_a_crowded_domain():
+    crowded = [_n(f"same{i:02d}", latency=500, fault_domain="cue-us") for i in range(12)]
+    spread = [_n(f"other{i:02d}", latency=500, fault_domain=f"fd{i}") for i in range(3)]
+
+    # Capacity under cap=2: 3 distinct domains + 2 from cue-us = 5, even though
+    # the limit (12) and the qualified set (15) are larger.
+    sel = select_nodes(crowded + spread, SelectionConfig(limit=12, fault_domain_cap=2))
+    assert len(sel.nodes) == 5
+    assert sum(1 for n in sel.nodes if n.fault_domain == "cue-us") == 2
+    assert sel.fd_max == 2
+    assert sel.truncated is True
+
+
+def test_newcomer_budget_bounds_displacement():
+    incumbents = [_n(f"old{i:02d}", latency=500) for i in range(30)]
+    cfg = SelectionConfig(limit=30, max_new=5)
+    first = select_nodes(incumbents, cfg)
+    assert len(first.nodes) == 30
+
+    challengers = [_n(f"new{i:02d}", latency=100) for i in range(10)]
+    second = select_nodes(incumbents + challengers, cfg, prev_names=first.names)
+    assert len(second.nodes) == 30
+    assert second.newcomers == 5
+    assert sum(1 for n in second.nodes if n.name.startswith("new")) == 5
+    assert _names(second)[:5] == [f"new{i:02d}" for i in range(5)]
+    assert sum(1 for n in second.nodes if n.name.startswith("old")) == 25
+
+
+def test_budget_is_a_cap_not_a_quota():
+    """Worse challengers must not displace incumbents just because budget exists.
+
+    Regression guard for the first draft: placing `newcomers[:max_new]` ahead of
+    incumbents unconditionally swapped 5 nodes every sweep even with no real
+    quality change (a quota). The budget must only gate *superior* challengers.
+    """
+    incumbents = [_n(f"a{i:02d}", latency=500) for i in range(30)]
+    cfg = SelectionConfig(limit=30, max_new=5)
+    first = select_nodes(incumbents, cfg)
+
+    # Same score band (83) but later names -> rank below every incumbent.
+    worse = [_n(f"z{i:02d}", latency=500) for i in range(10)]
+    second = select_nodes(incumbents + worse, cfg, prev_names=first.names)
+    assert second.newcomers == 0
+    assert all(n.name.startswith("a") for n in second.nodes)
+
+
+def test_budget_skipped_newcomers_fill_free_slots_without_displacing():
+    """A stricter displacement cap must not ship a half-empty subscription.
+
+    When incumbents go unhealthy the budget is exhausted by the best challengers;
+    the rest may still fill the leftover slots because that displaces nobody.
+    """
+    incumbents = [_n(f"old{i:02d}", latency=500) for i in range(30)]
+    cfg = SelectionConfig(limit=30, max_new=5)
+    first = select_nodes(incumbents, cfg)
+
+    survivors = incumbents[:20]  # 10 incumbents drop out of the eligible set
+    challengers = [_n(f"new{i:02d}", latency=100) for i in range(10)]
+    second = select_nodes(survivors + challengers, cfg, prev_names=first.names)
+
+    assert len(second.nodes) == 30
+    assert second.newcomers == 10          # 5 displaced + 5 filling free slots
+    assert sum(1 for n in second.nodes if n.name.startswith("old")) == 20
+    assert sum(1 for n in second.nodes if n.name.startswith("new")) == 10
+
+
+def test_zero_newcomer_budget_freezes_membership():
+    incumbents = [_n(f"old{i:02d}", latency=500) for i in range(30)]
+    cfg = SelectionConfig(limit=30, max_new=5)
+    first = select_nodes(incumbents, cfg)
+
+    challengers = [_n(f"new{i:02d}", latency=100) for i in range(10)]
+    frozen = select_nodes(
+        incumbents + challengers,
+        SelectionConfig(limit=30, max_new=0),
+        prev_names=first.names,
+    )
+    assert frozen.newcomers == 0
+    assert all(n.name.startswith("old") for n in frozen.nodes)
+
+
+def test_first_generation_has_no_newcomer_budget():
+    """Cold start has no incumbents: the budget must not cap the first fill."""
+    nodes = [_n(f"n{i:02d}", latency=500) for i in range(30)]
+    sel = select_nodes(nodes, SelectionConfig(limit=30, max_new=5))
+    assert len(sel.nodes) == 30
+    assert sel.newcomers == 0  # no previous membership -> nothing "changed"
+
+
+def test_min_score_region_and_eligible_stats():
+    ok = _n("ok", latency=200, region="us-west")
+    low = _n("low", latency=2000)          # 67 below default min_score 70
+    jp = _n("jp", region="tokyo", latency=200)
+
+    sel = select_nodes([ok, low, jp], SelectionConfig(limit=30, region="us-west"))
+    assert _names(sel) == ["ok"]
+    assert sel.eligible == 1
+    assert sel.qualified == 1
+
+
+def test_non_servable_statuses_never_selected():
+    dead = _n("dead", status=HealthStatus.DEAD.value)
+    disabled = _n("disabled", status=HealthStatus.DISABLED.value)
+    sel = select_nodes([dead, disabled], SelectionConfig(limit=5))
+    assert sel.nodes == []
+    assert sel.eligible == 0
+    assert sel.membership_hash == ""
+    assert sel.truncated is False
+
+
+def test_deterministic_membership_hash_and_composition():
+    nodes = [
+        _n("v4", egress_type="native_ipv4", latency=200, region="us-west"),
+        _n("w6", egress_type="warp_ipv6", latency=200, region="tokyo",
+           exit_ip="2001:db8::1"),
+    ]
+    cfg = SelectionConfig(limit=5)
+    a = select_nodes(nodes, cfg)
+    b = select_nodes(list(reversed(nodes)), cfg)
+    assert _names(a) == _names(b)
+    assert a.membership_hash == b.membership_hash
+    assert len(a.membership_hash) == 16
+    assert a.composition["ipv4_capable"] == 1
+    assert a.composition["egress_types"] == {"native_ipv4": 1, "warp_ipv6": 1}
+    assert a.composition["regions"] == {"us-west": 1, "tokyo": 1}
+
+
+def test_ipv4_capable_counts_verified_dotted_quad_exits():
+    """egress_type is not the IPv4 signal: 1109 healthy clash_proxy rows carry a
+    dotted-quad exit_ip in production. Counting only native_ipv4 under-reported
+    the generation's IPv4 coverage by an order of magnitude."""
+    clash_v4 = _n("clash-v4", egress_type="clash_proxy", latency=200,
+                  exit_ip="198.51.100.44")
+    clash_v6 = _n("clash-v6", egress_type="clash_proxy", latency=200,
+                  exit_ip="2001:db8::44")
+    warp = _n("warp", egress_type="warp_ipv6", latency=200, exit_ip="2001:db8::45")
+    native = _n("native", egress_type="native_ipv4", latency=200, exit_ip="")
+
+    sel = select_nodes([clash_v4, clash_v6, warp, native], SelectionConfig(limit=5))
+    assert sel.composition["ipv4_capable"] == 2

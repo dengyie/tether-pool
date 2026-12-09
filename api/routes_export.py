@@ -12,8 +12,9 @@ from typing import Any, Dict, Optional
 from fastapi import APIRouter, Query
 from fastapi.responses import PlainTextResponse
 
+from api import clash_export_cache
+from core.export_selector import export_score as _selector_export_score, fault_domain_of
 from core.models import ProxyNode
-from core.quality import IPQualityEvaluator
 
 # Clash 客户端订阅导出 (2026-12-03, mihomo-suite ip-pool-import.py 消费):
 # 每次拉取都应得到同一批"最优节点"的稳定视图, 因此排序必须确定性 ——
@@ -39,13 +40,8 @@ def _encode_pinned_node(name: str) -> str:
 
 
 def _clash_export_key(n: ProxyNode) -> int:
-    """消费侧评分: 无 provenance, 单源 IPQualityEvaluator.export_score。"""
-    return IPQualityEvaluator.export_score(
-        latency_ms=n.latency_ms,
-        status=n.status,
-        consecutive_failures=n.consecutive_failures,
-        exit_ip=n.exit_ip,
-    )
+    """消费侧评分: 无 provenance, 单源 core.export_selector.export_score。"""
+    return _selector_export_score(n)
 
 
 def _binding_reason_breakdown(changes) -> Dict[str, int]:
@@ -164,13 +160,19 @@ def build_export_router(state: Any) -> APIRouter:
                                description="Minimum export_score (provenance-free) to be exported"),
         region: Optional[str] = Query(None, description="Optional exact region filter"),
     ):
-        """Export the best healthy pool nodes as pinned relay Clash entries.
+        """Export one cached generation of pinned relay Clash entries.
 
-        Consumers (ip-pool-import.py) poll this to mirror a bounded, deduplicated
-        set of top-quality nodes into their Clash configs. Only `healthy` nodes
-        at or above `min_score` (provenance-free export_score: latency +
-        stability + exit_ip - fraud) are considered; ties break by name so the
-        output is stable across polls.
+        Consumers (ip-pool-import.py) poll this and mirror it into their Clash
+        configs. Membership is chosen by `core.export_selector` (quality order,
+        endpoint/exit-IP dedupe, CN exclusion, per-fault-domain cap, bounded
+        newcomer budget) and frozen once per probe sweep by
+        `api.clash_export_cache` — polls inside one generation return the same
+        members, so the consumer stops rewriting its config on every poll.
+
+        `limit`/`min_score`/`region` keep their old meaning; non-default values
+        build their own generation (lazily, at most 16 cached). `count` may be
+        lower than the generation size if a member stopped being servable
+        mid-generation; the next sweep decides replacements.
 
         2026-12-05 起 pinned 中继契约 (§83): 设 IP_POOL_EXPORT_RELAY_HOST 后,
         每条导出改写为 type=http / server=<relay host>:<relay port> 的网关入口,
@@ -179,29 +181,13 @@ def build_export_router(state: Any) -> APIRouter:
         pinned 请求在网关 fail-closed 503, 绝不替换出口 —— 消费方无需也不允许
         直连节点原 server (原 server 可能仅 mesh 内可达)。
         """
-        nodes = state.storage.list_nodes(status="healthy")
-        if region:
-            nodes = [n for n in nodes if n.region == region]
-        # 去重: 同一 (host, port) 端点只导出一次 (score 最高的那条代表它)。
-        # 池内存在多 listener 共享端点的登记形态, 直接展开会给 clash 站灌重复代理。
-        best_by_endpoint: Dict[tuple, ProxyNode] = {}
-        for n in nodes:
-            escore = _clash_export_key(n)
-            if escore < min_score:
-                continue
-            key = (n.host, n.port)
-            prev = best_by_endpoint.get(key)
-            if prev is None or (escore, n.name) > (_clash_export_key(prev), prev.name):
-                best_by_endpoint[key] = n
-        ranked = sorted(
-            best_by_endpoint.values(),
-            key=lambda n: (-_clash_export_key(n), n.name),
+        snapshot = clash_export_cache.get_export(
+            state, limit=limit, min_score=min_score, region=region,
         )
-        selected = ranked[:limit]
         relay_host = state._EXPORT_RELAY_HOST
         relay_port = state._EXPORT_RELAY_PORT
         proxies = []
-        for n in selected:
+        for n in snapshot.nodes:
             server_addr = n.host
             port_num = n.port
             proxy_type = "socks5"
@@ -230,16 +216,29 @@ def build_export_router(state: Any) -> APIRouter:
                 "score": _clash_export_key(n),
                 "region": n.region,
                 "tier": n.tier,
+                # 出口画像 (2026-12-10 §108): 消费方可据此本地复盘/分组, 不必再拉
+                # /v1/nodes 全表; 均为导出时快照, 不随请求实时刷新。
+                "egress_type": n.egress_type,
+                "exit_ip": n.exit_ip or "",
+                "fault_domain": fault_domain_of(n),
             }
             if username_val:
                 proxy_entry["username"] = username_val
             proxies.append(proxy_entry)
         return {
             "count": len(proxies),
-            "truncated": len(ranked) > len(selected),
-            "total_qualified": len(ranked),
+            "truncated": snapshot.truncated,
+            "total_qualified": snapshot.qualified,
             "min_score": min_score,
             "limit": limit,
+            # 代际元数据 (2026-12-10 §108): generation 单调递增, membership_hash
+            # 是成员名集的稳定指纹 —— 消费方比对 hash 即可跳过整轮写盘,
+            # 无需再靠 diff 推断"这轮有没有变"。
+            "generation": snapshot.generation,
+            "generated_at": clash_export_cache.generated_at(snapshot.created_at),
+            "membership_hash": snapshot.membership_hash,
+            "eligible": snapshot.eligible,
+            "composition": snapshot.composition,
             "proxies": proxies,
         }
 

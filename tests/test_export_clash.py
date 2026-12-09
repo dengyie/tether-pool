@@ -4,24 +4,37 @@ tests/test_export_clash.py - GET /v1/export/clash (best-node export for mihomo-s
 Contract under test (2026-12-03 ip-pool -> clash 站订阅接入):
 * only healthy nodes at/above min_score are exported
 * (host, port) endpoint dedup keeps the best-score representative
-* deterministic ranking: score desc, name asc tie-break
+* deterministic ranking: score desc, latency asc, name asc tie-break
 * limit caps the result and `truncated`/`total_qualified` report the cut
 * region filter is exact-match
 * auth: when API_TOKEN is set the endpoint requires Bearer like any /v1 route
 * 2026-12-04 口径裁定: 评分用 provenance-free export_score (延迟+稳定性+验真),
   池内 quality_score (含 provenance) 不参与导出排序/门槛
+* 2026-12-10 §108 代际契约: 成员按 sweep 冻结 (同代内轮询不重排/不补位),
+  CN 剔除, exit_ip 去重, fault-domain 上限, 每代新入 ≤5, 载荷带
+  generation/membership_hash/composition 与出口画像字段
 """
+
+import itertools
 
 import pytest
 from starlette.testclient import TestClient
 
 import api.server
+from api import clash_export_cache
 from core.models import ProxyNode, HealthStatus
+
+# Distinct egress per node: exit_ip dedupe is on by default, so tests that model
+# several *different* exits must not accidentally share one loopback-looking IP.
+_EXIT_IPS = itertools.count(1)
 
 
 def _node(name, host, port, score, region="us-west", status=HealthStatus.HEALTHY.value,
-          tier="standard", latency_ms=None, exit_ip="203.0.113.1",
+          tier="standard", latency_ms=None, exit_ip=None,
           consecutive_failures=0):
+    if exit_ip is None:
+        # 1..250 wrap is far above the ~60 nodes any single test creates.
+        exit_ip = f"203.0.113.{(next(_EXIT_IPS) - 1) % 250 + 1}"
     return ProxyNode(
         name=name, host=host, port=port, region=region,
         egress_type="native_ipv4", status=status,
@@ -225,3 +238,125 @@ def test_export_clash_no_relay_rewrite_by_default(client, monkeypatch):
     assert p["type"] == "socks5"
     assert "username" not in p
     assert "password" not in p
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-10 §108: generation cache, payload metadata, composition policy
+# ---------------------------------------------------------------------------
+
+
+def test_export_clash_payload_carries_generation_and_egress_fields(client):
+    _seed(_node("meta", "10.9.0.1", 1080, 80, latency_ms=200, exit_ip="198.51.100.7"))
+    data = client.get("/v1/export/clash").json()
+
+    assert data["generation"] >= 1
+    assert data["generated_at"]                      # ISO timestamp of the generation
+    assert len(data["membership_hash"]) == 16
+    assert data["eligible"] == 1
+    assert set(data["composition"]) == {
+        "regions", "egress_types", "fault_domains", "ipv4_capable",
+    }
+    assert data["composition"]["ipv4_capable"] == 1
+
+    p = data["proxies"][0]
+    assert p["egress_type"] == "native_ipv4"
+    assert p["exit_ip"] == "198.51.100.7"
+    assert p["fault_domain"] == "10.9.0.1"           # explicit fault_domain empty -> host
+
+
+def test_export_clash_generation_frozen_within_sweep(client):
+    """A probe write mid-generation must not reorder or re-score the payload."""
+    _seed(*[
+        _node(f"n{i:02d}", f"10.9.1.{i}", 1080 + i, 80, latency_ms=500)
+        for i in range(5)
+    ])
+    first = client.get("/v1/export/clash").json()
+    names = [p["name"] for p in first["proxies"]]
+    scores = [p["score"] for p in first["proxies"]]
+
+    # Sweep-style mid-generation write: n04 becomes the fastest node in the pool.
+    with api.server.storage._get_conn() as conn:
+        conn.execute("UPDATE nodes SET latency_ms = 120 WHERE name = 'n04'")
+
+    second = client.get("/v1/export/clash").json()
+    assert second["generation"] == first["generation"]
+    assert [p["name"] for p in second["proxies"]] == names
+    assert [p["score"] for p in second["proxies"]] == scores
+    assert second["membership_hash"] == first["membership_hash"]
+
+
+def test_export_clash_drops_unservable_member_until_next_generation(client):
+    _seed(
+        _node("keep", "10.9.2.1", 1080, 80, latency_ms=500),
+        _node("drop", "10.9.2.2", 1081, 80, latency_ms=500),
+    )
+    first = client.get("/v1/export/clash").json()
+    assert first["count"] == 2
+
+    with api.server.storage._get_conn() as conn:
+        conn.execute("UPDATE nodes SET status = 'dead' WHERE name = 'drop'")
+
+    mid = client.get("/v1/export/clash").json()
+    assert mid["generation"] == first["generation"]     # no mid-generation refill
+    assert [p["name"] for p in mid["proxies"]] == ["keep"]
+
+    # The next sweep-end generation re-selects from healthy rows only.
+    snap = clash_export_cache.refresh_generation(api.server, "test")
+    assert snap.generation > first["generation"]
+    assert [n.name for n in snap.nodes] == ["keep"]
+
+
+def test_export_clash_newcomer_budget_bounds_churn(client):
+    """10 better nodes appear: at most 5 displace incumbents in one generation."""
+    for i in range(30):
+        _seed(_node(f"old{i:02d}", f"10.10.0.{i}", 3000 + i, 80, latency_ms=500))
+    first = client.get("/v1/export/clash").json()
+    assert [p["name"] for p in first["proxies"]] == [f"old{i:02d}" for i in range(30)]
+
+    for i in range(10):
+        _seed(_node(f"new{i:02d}", f"10.11.0.{i}", 4000 + i, 80, latency_ms=100))
+
+    snap = clash_export_cache.refresh_generation(api.server, "test")
+    assert snap.generation > first["generation"]
+    assert len(snap.nodes) == 30
+    assert snap.newcomers == 5
+    names = [n.name for n in snap.nodes]
+    assert sum(1 for n in names if n.startswith("new")) == 5
+    assert sum(1 for n in names if n.startswith("old")) == 25
+    # The five challengers are the best-scoring ones, in quality order.
+    assert names[:5] == [f"new{i:02d}" for i in range(5)]
+
+
+def test_export_clash_excludes_cn_by_default(client, monkeypatch):
+    _seed(
+        _node("cn-fast", "10.12.0.1", 1080, 80, region="cn", latency_ms=100),
+        _node("us-slow", "10.12.0.2", 1081, 80, region="us-west", latency_ms=500),
+    )
+    names = [p["name"] for p in client.get("/v1/export/clash").json()["proxies"]]
+    assert names == ["us-slow"]
+
+    monkeypatch.setattr(api.server, "_EXPORT_CLASH_EXCLUDE_CN", False)
+    clash_export_cache.reset(api.server)
+    names = [p["name"] for p in client.get("/v1/export/clash").json()["proxies"]]
+    assert names == ["cn-fast", "us-slow"]
+
+
+def test_export_clash_generation_metrics_rendered(client):
+    _seed(_node("met", "10.13.0.1", 1080, 80, latency_ms=200))
+    client.get("/v1/export/clash")
+    text = client.get("/metrics").text
+
+    assert "ip_pool_export_members" in text
+    assert "ip_pool_export_eligible" in text
+    assert 'ip_pool_export_generation_total{trigger="cold"}' in text
+    assert "ip_pool_export_newcomers_total" in text
+
+
+def test_list_nodes_by_names_returns_only_requested(storage):
+    storage.upsert_node(_node("want-a", "10.14.0.1", 1080, 80, latency_ms=200))
+    storage.upsert_node(_node("want-b", "10.14.0.2", 1081, 80, latency_ms=200))
+    storage.upsert_node(_node("other", "10.14.0.3", 1082, 80, latency_ms=200))
+
+    got = storage.list_nodes_by_names(["want-b", "want-a", "missing"])
+    assert [n.name for n in got] == ["want-a", "want-b"]
+    assert storage.list_nodes_by_names([]) == []
