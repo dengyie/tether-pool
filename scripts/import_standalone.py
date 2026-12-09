@@ -31,7 +31,7 @@ import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Sequence
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import node_pipeline as np  # noqa: E402  (复用 load_manifest/save_manifest/端口规划/探活)
@@ -129,10 +129,17 @@ def harden_proxy(p: dict) -> dict:
     return q
 
 
+def resolve_fault_domain(raw_fault_domain: Optional[str], group: str) -> str:
+    """Resolve explicit fault domain or fall back to per-group tebi-<group>."""
+    clean_fd = (raw_fault_domain or "").strip()
+    return clean_fd or f"tebi-{group}"
+
+
 def cmd_import(args):
     if not re.fullmatch(r"[a-z][a-z0-9_]*", args.group):
         log("[-] --group 必须匹配 ^[a-z][a-z0-9_]*$")
         return 1
+    args.fault_domain = resolve_fault_domain(getattr(args, "fault_domain", None), args.group)
     manifest = np.load_manifest()
     if args.group in manifest["groups"] and not args.replace:
         log(f"[-] 组 {args.group} 已存在; 加 --replace 覆盖")
@@ -537,7 +544,7 @@ def cmd_relay(args):
         release_bridge_writer_lock(bridge_wlock)
 
 
-def main():
+def main(argv: Optional[Sequence[str]] = None):
     ap = argparse.ArgumentParser(description="standalone 桥核组导入器 (仅入 TetherPool)")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
@@ -568,10 +575,9 @@ def main():
     p_relay.add_argument("--mode", default="on", choices=["on", "off"])
     p_relay.add_argument("--relay-node", default="[自建] 🇯🇵VLESS-AWS-Tokyo-Reality")
 
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
     if args.cmd == "import":
-        if args.fault_domain is None:
-            args.fault_domain = f"tebi-{args.group}"
+        args.fault_domain = resolve_fault_domain(args.fault_domain, args.group)
         sys.exit(cmd_import(args))
     if args.cmd == "relay":
         sys.exit(cmd_relay(args))

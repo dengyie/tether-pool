@@ -30,6 +30,7 @@ import sqlite3
 import sys
 import time
 from pathlib import Path
+from typing import Optional, Sequence
 
 DEFAULT_KEEP = 7
 
@@ -45,11 +46,28 @@ def log(msg: str, log_path: Path) -> None:
         pass
 
 
-def main() -> int:
+def _truncate_wal(db_path: Path) -> None:
+    """Best-effort WAL truncate checkpoint; silently ignore busy/SQLite errors."""
+    conn = None
+    try:
+        conn = sqlite3.connect(str(db_path), timeout=30)
+        conn.execute("PRAGMA busy_timeout=30000")
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+    except sqlite3.Error:
+        pass
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--keep", type=int, default=int(os.environ.get("IP_POOL_BACKUP_KEEP", DEFAULT_KEEP)))
     ap.add_argument("--root", default="/opt/ip-pool")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     root = Path(args.root)
     db = root / "data" / "ip_pool.db"
@@ -109,13 +127,10 @@ def main() -> int:
 
     # WAL 收敛：daily 备份后 TRUNCATE checkpoint，把 -wal 压回主库；
     # busy 时静默放弃（下轮再试）
-    try:
-        conn = sqlite3.connect(str(db), timeout=30)
-        conn.execute("PRAGMA busy_timeout=30000")
-        conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
-        conn.close()
-    except sqlite3.Error:
-        pass
+    _truncate_wal(db)
+    tdb = root / "data" / "ip_pool.telemetry.db"
+    if tdb.is_file():
+        _truncate_wal(tdb)
 
     return 0
 

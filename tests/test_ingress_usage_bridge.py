@@ -196,15 +196,15 @@ def test_jsonl_parsing_filtering_and_malformed_lines(tmp_path, monkeypatch, caps
     assert [r.model_dump() for r in parsed_req.records] == [
         {
             "exit_node": "ingress:hk-azure-1",
-            "bytes_in": 0,
-            "bytes_out": 1024,
+            "bytes_in": 1024,
+            "bytes_out": 0,
             "connections": 1,
             "entry_id": "hk-azure-1",
         },
         {
             "exit_node": "ingress:huawei-sh-1",
-            "bytes_in": 500,
-            "bytes_out": 1000,
+            "bytes_in": 1000,
+            "bytes_out": 500,
             "connections": 2,
             "entry_id": "huawei-sh-1",
         },
@@ -284,8 +284,8 @@ def test_cursor_persistence_incremental_and_only_tebi_relay(tmp_path, monkeypatc
     assert posted[1]["records"] == [
         {
             "exit_node": "ingress:hk-azure-1",
-            "bytes_in": 77,
-            "bytes_out": 88,
+            "bytes_in": 88,
+            "bytes_out": 77,
             "connections": 1,
             "entry_id": "hk-azure-1",
         }
@@ -317,7 +317,8 @@ def test_partial_trailing_line_stops_at_last_newline(tmp_path, monkeypatch):
         "--state-file", str(state_file),
     ]) == 0
     assert len(posted) == 1
-    assert posted[0]["records"][0]["bytes_in"] == 100
+    assert posted[0]["records"][0]["bytes_in"] == 200
+    assert posted[0]["records"][0]["bytes_out"] == 100
     saved_offset = json.loads(state_file.read_text(encoding="utf-8"))["offset"]
     assert saved_offset == len(line1.encode("utf-8"))
 
@@ -340,8 +341,8 @@ def test_partial_trailing_line_stops_at_last_newline(tmp_path, monkeypatch):
         "--state-file", str(state_file),
     ]) == 0
     assert len(posted) == 2
-    assert posted[1]["records"][0]["bytes_in"] == 300
-    assert posted[1]["records"][0]["bytes_out"] == 400
+    assert posted[1]["records"][0]["bytes_in"] == 400
+    assert posted[1]["records"][0]["bytes_out"] == 300
     assert json.loads(state_file.read_text(encoding="utf-8"))["offset"] == log_file.stat().st_size
 
 
@@ -393,7 +394,8 @@ def test_inode_change_and_truncation_reset(tmp_path, monkeypatch):
         "--state-file", str(state_file),
     ]) == 0
     assert len(posted) == 2
-    assert posted[1]["records"][0]["bytes_in"] == 55
+    assert posted[1]["records"][0]["bytes_in"] == 66
+    assert posted[1]["records"][0]["bytes_out"] == 55
 
     # 2. Rotation (inode change) even when new file is LARGER than previous offset
     with open(log_file, "rb") as held_old_fd:
@@ -414,7 +416,8 @@ def test_inode_change_and_truncation_reset(tmp_path, monkeypatch):
     ]) == 0
     assert len(posted) == 3
     assert posted[2]["records"][0]["entry_id"] == "hk-azure-1"
-    assert posted[2]["records"][0]["bytes_in"] == 50
+    assert posted[2]["records"][0]["bytes_in"] == 100
+    assert posted[2]["records"][0]["bytes_out"] == 50
     assert posted[2]["records"][0]["connections"] == 5
     new_state = json.loads(state_file.read_text(encoding="utf-8"))
     assert new_state["inode"] == log_file.stat().st_ino
@@ -474,8 +477,8 @@ def test_deterministic_batch_id_and_storage_idempotency(tmp_path, monkeypatch, s
     assert seen_responses[1] == {"batch_id": expected_batch_id, "accepted": 0, "duplicate": True}
 
     summary = storage.get_exit_usage_summary(date_utc="2026-12-08")
-    assert summary.total_bytes_in == 123
-    assert summary.total_bytes_out == 456
+    assert summary.total_bytes_in == 456
+    assert summary.total_bytes_out == 123
     assert summary.total_connections == 1
 
 
@@ -512,8 +515,8 @@ def test_multiday_grouping_and_max_500_chunking(tmp_path, monkeypatch):
     assert posted[0]["records"] == [
         {
             "exit_node": "ingress:huawei-sh-1",
-            "bytes_in": 25,
-            "bytes_out": 45,
+            "bytes_in": 45,
+            "bytes_out": 25,
             "connections": 2,
             "entry_id": "huawei-sh-1",
         }
@@ -522,15 +525,15 @@ def test_multiday_grouping_and_max_500_chunking(tmp_path, monkeypatch):
     assert posted[1]["records"] == [
         {
             "exit_node": "ingress:hk-azure-1",
-            "bytes_in": 100,
-            "bytes_out": 200,
+            "bytes_in": 200,
+            "bytes_out": 100,
             "connections": 1,
             "entry_id": "hk-azure-1",
         },
         {
             "exit_node": "ingress:huawei-sh-1",
-            "bytes_in": 50,
-            "bytes_out": 60,
+            "bytes_in": 60,
+            "bytes_out": 50,
             "connections": 1,
             "entry_id": "huawei-sh-1",
         },
@@ -686,13 +689,13 @@ def test_multiday_partial_failure_retry_with_appended_next_day_no_double_count(
     assert retry_day8_resp["duplicate"] is False
 
     summary_day7 = storage.get_exit_usage_summary(date_utc="2026-12-07")
-    assert summary_day7.total_bytes_in == 150
-    assert summary_day7.total_bytes_out == 275
+    assert summary_day7.total_bytes_in == 275
+    assert summary_day7.total_bytes_out == 150
     assert summary_day7.total_connections == 2
 
     summary_day8 = storage.get_exit_usage_summary(date_utc="2026-12-08")
-    assert summary_day8.total_bytes_in == 490
-    assert summary_day8.total_bytes_out == 710
+    assert summary_day8.total_bytes_in == 710
+    assert summary_day8.total_bytes_out == 490
     assert summary_day8.total_connections == 3
 
 
@@ -850,3 +853,73 @@ def test_usr_bin_python3_help_and_live_http_smoke(tmp_path):
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_ingress_and_gateway_reconcile_directional_bytes_match(
+    tmp_path, monkeypatch, storage
+):
+    monkeypatch.setenv("IP_POOL_API_TOKEN", "api-tok")
+    monkeypatch.setattr(api.server, "API_TOKEN", "api-tok")
+    monkeypatch.setattr(api.server, "ADMIN_TOKEN", "")
+    monkeypatch.setattr(api.server, "SERVICE_TOKENS", {})
+
+    log_file = tmp_path / "traffic.log"
+    state_file = tmp_path / "state.json"
+    log_file.write_text(
+        json.dumps(
+            {
+                "user": "mango",
+                "node": "huawei-sh-1",
+                "up": 8751,
+                "down": 23944,
+                "at": 1796716883,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    client = TestClient(api.server.app)
+
+    def live_client_request(url, token, timeout, payload=None):
+        assert payload is not None
+        res = client.post(
+            "/v1/backbone/usage/ingest",
+            json=payload,
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert res.status_code == 200
+        return res.json()
+
+    monkeypatch.setattr(bridge, "_request", live_client_request)
+
+    assert (
+        bridge.main(
+            [
+                "--entries",
+                "huawei-sh-1",
+                "--log-path",
+                str(log_file),
+                "--state-file",
+                str(state_file),
+            ]
+        )
+        == 0
+    )
+
+    storage.record_gateway_exit_usage(
+        [("aws-tokyo-warp-01", 23944, 8751, 1, "gateway:huawei-sh-1")],
+        date_utc="2026-12-08",
+    )
+
+    res = client.get(
+        "/v1/backbone/reconcile?date_utc=2026-12-08",
+        headers={"Authorization": "Bearer api-tok"},
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["ingress_bytes_in"] == body["exit_bytes_in"] == 23944
+    assert body["ingress_bytes_out"] == body["exit_bytes_out"] == 8751
+    assert body["drift_bytes"] == 0
+    assert body["drift_ratio"] == 0.0
+    assert body["alert"] is False

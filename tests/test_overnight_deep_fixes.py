@@ -524,7 +524,9 @@ def test_target_health_backoff_jitter_bounds_and_floor():
     assert not t_exact.is_bad("exact-1", "google", now=base_now + 900.1)
 
 
-def _run_one_probe_round(tmp_path, monkeypatch, caplog, total_nodes, fail_count, err_text):
+def _run_probe_rounds(
+    tmp_path, monkeypatch, caplog, total_nodes, fail_count, err_text, *, rounds=1
+):
     monkeypatch.setenv("IP_POOL_TARGET_HEALTH_STATE", str(tmp_path / "th.json"))
     db_path = str(tmp_path / "probe_warn.db")
     st = Storage(db_path=db_path)
@@ -548,6 +550,17 @@ def _run_one_probe_round(tmp_path, monkeypatch, caplog, total_nodes, fail_count,
 
         fail_names = {f"n-{i:04d}" for i in range(fail_count)}
         done = asyncio.Event()
+        completed_rounds = 0
+        round_splits = [0]
+
+        orig_list_nodes = st.list_nodes
+
+        def _tracked_list_nodes():
+            if completed_rounds > 0 and len(round_splits) <= completed_rounds:
+                round_splits.append(len(caplog.records))
+            return orig_list_nodes()
+
+        monkeypatch.setattr(st, "list_nodes", _tracked_list_nodes)
 
         class _StubProber:
             def __init__(self, *a, **kw):
@@ -567,9 +580,12 @@ def _run_one_probe_round(tmp_path, monkeypatch, caplog, total_nodes, fail_count,
         orig_refresh = gw.target_health.refresh_bad_cache
 
         def _after_refresh(persist=True):
+            nonlocal completed_rounds
             orig_refresh(persist=persist)
-            gw.target_probe_interval = 60.0
-            done.set()
+            completed_rounds += 1
+            if completed_rounds >= rounds:
+                gw.target_probe_interval = 60.0
+                done.set()
 
         monkeypatch.setattr(gw.target_health, "refresh_bad_cache", _after_refresh)
 
@@ -577,7 +593,7 @@ def _run_one_probe_round(tmp_path, monkeypatch, caplog, total_nodes, fail_count,
             runner = TargetHealthProbeLoop(gw)
             task = asyncio.create_task(runner.run())
             try:
-                await asyncio.wait_for(done.wait(), timeout=5.0)
+                await asyncio.wait_for(done.wait(), timeout=10.0)
                 await asyncio.sleep(0.02)
             finally:
                 task.cancel()
@@ -589,7 +605,16 @@ def _run_one_probe_round(tmp_path, monkeypatch, caplog, total_nodes, fail_count,
         caplog.clear()
         with caplog.at_level(logging.INFO, logger="tetherpool.gateway"):
             asyncio.run(_drive())
-        return [rec for rec in caplog.records if rec.name == "tetherpool.gateway"]
+
+        round_splits.append(len(caplog.records))
+        per_round = []
+        for idx in range(rounds):
+            start = round_splits[idx]
+            end = round_splits[idx + 1]
+            per_round.append(
+                [rec for rec in caplog.records[start:end] if rec.name == "tetherpool.gateway"]
+            )
+        return per_round
     finally:
         st.close()
         cleanup_sqlite_artifacts(db_path)
@@ -600,25 +625,48 @@ def test_target_health_probe_warning_calibration(tmp_path, monkeypatch, caplog):
     assert _is_timeout_signature("Timeout (>8.0s)") is True
     assert _is_timeout_signature("AttributeError: foo") is False
 
-    # 300 nodes * 3 classes = 900 probes; 50 Timeout failures (5.56% < 15%) -> NO warning
-    recs_low_to = _run_one_probe_round(
-        tmp_path / "c1", monkeypatch, caplog, total_nodes=300, fail_count=50, err_text="Timeout (>8.0s)"
+    # 300 nodes * 3 classes = 900 probes; 50 Timeout failures (5.56% < 15%) -> NO warning in round 1 or 2
+    recs_low_r1, recs_low_r2 = _run_probe_rounds(
+        tmp_path / "c1",
+        monkeypatch,
+        caplog,
+        total_nodes=300,
+        fail_count=50,
+        err_text="Timeout (>8.0s)",
+        rounds=2,
     )
-    assert not any("systematic failure suspected" in r.message for r in recs_low_to)
-    assert not any(r.levelno >= logging.WARNING for r in recs_low_to)
+    for recs in (recs_low_r1, recs_low_r2):
+        assert not any("systematic failure suspected" in r.message for r in recs)
+        assert not any(r.levelno >= logging.WARNING for r in recs)
 
-    # 300 nodes * 3 classes = 900 probes; 140 Timeout failures (15.56% >= 15%) -> WARNING
-    recs_high_to = _run_one_probe_round(
-        tmp_path / "c2", monkeypatch, caplog, total_nodes=300, fail_count=140, err_text="Timeout (>8.0s)"
+    # 300 nodes * 3 classes = 900 probes; 140 Timeout failures (15.56% >= 15%):
+    # - Round 1 cold-start timeout burst is suppressed (no WARNING)
+    # - Round 2+ steady-state timeout failure still emits WARNING
+    recs_high_r1, recs_high_r2 = _run_probe_rounds(
+        tmp_path / "c2",
+        monkeypatch,
+        caplog,
+        total_nodes=300,
+        fail_count=140,
+        err_text="Timeout (>8.0s)",
+        rounds=2,
     )
+    assert not any("systematic failure suspected" in r.message for r in recs_high_r1)
+    assert not any(r.levelno >= logging.WARNING for r in recs_high_r1)
     assert any(
         r.levelno == logging.WARNING and "systematic failure suspected" in r.message
-        for r in recs_high_to
+        for r in recs_high_r2
     )
 
-    # 300 nodes * 3 classes = 900 probes; 25 non-timeout code errors (2.78%) -> WARNING immediately
-    recs_code = _run_one_probe_round(
-        tmp_path / "c3", monkeypatch, caplog, total_nodes=300, fail_count=25, err_text="AttributeError: missing attr"
+    # 300 nodes * 3 classes = 900 probes; 25 non-timeout code/TLS errors (2.78%) -> WARNING immediately in round 1
+    (recs_code,) = _run_probe_rounds(
+        tmp_path / "c3",
+        monkeypatch,
+        caplog,
+        total_nodes=300,
+        fail_count=25,
+        err_text="AttributeError: missing attr",
+        rounds=1,
     )
     assert any(
         r.levelno == logging.WARNING and "systematic failure suspected" in r.message
@@ -765,3 +813,145 @@ def test_telemetry_db_drops_redundant_idx_history_time_and_keeps_covering_index(
     finally:
         st.close()
         cleanup_sqlite_artifacts(db_path)
+
+
+# ---------------------------------------------------------------------------
+# Fix 6 (polish wave): backup_db telemetry WAL truncate & import_standalone fault_domain
+# ---------------------------------------------------------------------------
+
+
+def _seed_wal_db(db_path: Path, table: str) -> sqlite3.Connection:
+    conn = sqlite3.connect(str(db_path))
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA wal_autocheckpoint=0;")
+    conn.execute(f"CREATE TABLE {table} (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)")
+    conn.executemany(
+        f"INSERT INTO {table} (payload) VALUES (?)",
+        [(f"row-{i}-" + ("x" * 128),) for i in range(40)],
+    )
+    conn.commit()
+    # Keep connection idle-open so SQLite does not auto-checkpoint/unlink -wal on close.
+    return conn
+
+
+def test_backup_db_truncates_main_and_telemetry_wal(tmp_path, monkeypatch):
+    import backup_db
+
+    root = tmp_path / "pool"
+    data_dir = root / "data"
+    data_dir.mkdir(parents=True)
+    main_db = data_dir / "ip_pool.db"
+    tel_db = data_dir / "ip_pool.telemetry.db"
+    main_wal = data_dir / "ip_pool.db-wal"
+    tel_wal = data_dir / "ip_pool.telemetry.db-wal"
+
+    c_main = _seed_wal_db(main_db, "nodes")
+    c_tel = _seed_wal_db(tel_db, "probe_history")
+    try:
+        assert main_wal.is_file() and main_wal.stat().st_size > 0
+        assert tel_wal.is_file() and tel_wal.stat().st_size > 0
+
+        rc = backup_db.main(["--root", str(root)])
+        assert rc == 0
+
+        snaps = list((data_dir / "snapshots" / "daily").glob("ip_pool-*.db"))
+        assert len(snaps) == 1
+        snap_conn = sqlite3.connect(str(snaps[0]))
+        try:
+            assert snap_conn.execute("PRAGMA quick_check;").fetchone()[0] == "ok"
+        finally:
+            snap_conn.close()
+        assert (not main_wal.exists()) or main_wal.stat().st_size == 0
+        assert (not tel_wal.exists()) or tel_wal.stat().st_size == 0
+
+        # Busy telemetry DB on checkpoint must still exit 0 cleanly (distinct snapshot timestamp)
+        c_tel.executemany(
+            "INSERT INTO probe_history (payload) VALUES (?)",
+            [(f"busy-{i}-" + ("y" * 64),) for i in range(10)],
+        )
+        c_tel.commit()
+        orig_connect = backup_db.sqlite3.connect
+
+        def _busy_tel_connect(path, *args, **kwargs):
+            if Path(path) == tel_db:
+                raise sqlite3.OperationalError("database is locked")
+            return orig_connect(path, *args, **kwargs)
+
+        monkeypatch.setattr(backup_db.sqlite3, "connect", _busy_tel_connect)
+        monkeypatch.setattr(backup_db.time, "strftime", lambda fmt: "20990101-000001" if fmt == "%Y%m%d-%H%M%S" else "2099-01-01 00:00:01")
+        assert backup_db.main(["--root", str(root)]) == 0
+    finally:
+        c_main.close()
+        c_tel.close()
+        cleanup_sqlite_artifacts(str(main_db))
+        cleanup_sqlite_artifacts(str(tel_db))
+
+
+def test_import_standalone_per_group_fault_domain_default_and_override(tmp_path, monkeypatch):
+    import yaml
+    import import_standalone as isa
+
+    seen_domains = []
+
+    def _capture_cmd_import(args):
+        seen_domains.append((args.group, args.fault_domain))
+        return 0
+
+    monkeypatch.setattr(isa, "cmd_import", _capture_cmd_import)
+
+    # 1. Default omitted -> tebi-<group>
+    with pytest.raises(SystemExit) as exc1:
+        isa.main(["import", "sub.yaml", "--group", "alpha"])
+    assert exc1.value.code == 0
+
+    # 2. Empty / whitespace override -> falls back to tebi-<group>
+    with pytest.raises(SystemExit) as exc2:
+        isa.main(["import", "sub.yaml", "--group", "beta", "--fault-domain", "   "])
+    assert exc2.value.code == 0
+
+    # 3. Explicit --fault-domain override is preserved
+    with pytest.raises(SystemExit) as exc3:
+        isa.main(["import", "sub.yaml", "--group", "gamma", "--fault-domain", "custom-dom"])
+    assert exc3.value.code == 0
+
+    assert seen_domains == [
+        ("alpha", "tebi-alpha"),
+        ("beta", "tebi-beta"),
+        ("gamma", "custom-dom"),
+    ]
+
+    # 4. End-to-end non-dry-run persistence writes per-group fault_domain to manifest & nodes.yaml
+    monkeypatch.undo()
+    (tmp_path / "config").mkdir()
+    nodes_yaml = tmp_path / "config" / "nodes.yaml"
+    nodes_yaml.write_text(yaml.dump({"nodes": []}), encoding="utf-8")
+    saved_manifest = {}
+
+    monkeypatch.setattr(isa, "REPO", tmp_path)
+    monkeypatch.setattr(isa.np, "load_manifest", lambda: {"groups": {}, "updated": ""})
+    monkeypatch.setattr(isa.np, "save_manifest", lambda m: saved_manifest.update(m))
+    monkeypatch.setattr(isa.np, "next_free_ports", lambda *a, **k: [11501])
+    monkeypatch.setattr(isa.np, "next_free_seq", lambda *a, **k: 410)
+    monkeypatch.setattr(isa.np, "NODES_YAML", nodes_yaml)
+    monkeypatch.setattr(
+        isa,
+        "load_source",
+        lambda s: {
+            "proxies": [
+                {"name": "US-Node-1", "type": "http", "server": "brd.superproxy.io", "port": 44445}
+            ]
+        },
+    )
+    monkeypatch.setattr(
+        isa.subprocess,
+        "run",
+        lambda *a, **k: subprocess.CompletedProcess([], 0, "", ""),
+    )
+
+    with pytest.raises(SystemExit) as exc_e2e:
+        isa.main(["import", "x", "--group", "delta", "--region", "us-west"])
+    assert exc_e2e.value.code == 0
+    assert saved_manifest["groups"]["delta"]["bridge_core"]["fault_domain"] == "tebi-delta"
+    written_nodes = yaml.safe_load(nodes_yaml.read_text(encoding="utf-8"))["nodes"]
+    assert len(written_nodes) == 1
+    assert written_nodes[0]["fault_domain"] == "tebi-delta"

@@ -160,7 +160,8 @@ class TargetHealthProbeLoop:
                 # ② 失败占比 >=50% (疑系统性故障, 整轮 verdict 不可信)。
                 # 注意不能用"单一签名占 80%"判据: 本池慢性坏节点本来就全是
                 # Timeout 签名 (约 240/957), 该判据会让每轮都不可信 -> 持久化失效。
-                _round_untrusted = self._target_first_probe or (_tp >= 20 and _tf / _tp >= 0.5)
+                is_first_round = self._target_first_probe
+                _round_untrusted = is_first_round or (_tp >= 20 and _tf / _tp >= 0.5)
                 gw.target_health.refresh_bad_cache(persist=not _round_untrusted)
                 self._target_first_probe = False
                 # 2026-12-05 ②: 每轮打印已验集规模 (steering 收紧的可用候选);
@@ -213,6 +214,7 @@ class TargetHealthProbeLoop:
                         not _is_timeout_signature(top_err)
                         or (total_probes > 0 and total_fails / total_probes >= SYSTEMATIC_TIMEOUT_FAIL_RATIO)
                     )
+                    and not (is_first_round and _is_timeout_signature(top_err))
                 ):
                     # 同一签名 1h 内只报一次 (见 __init__ 的 _target_last_sig);
                     # 签名变化说明故障模式换了, 立即再报。

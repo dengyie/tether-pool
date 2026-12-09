@@ -355,8 +355,9 @@ def _aggregate_slice(
         rec = day_bucket.setdefault(
             entry_id, {"bytes_in": 0, "bytes_out": 0, "connections": 0}
         )
-        rec["bytes_in"] += up
-        rec["bytes_out"] += down
+        # Match gateway/relay.py direction semantics: bytes_in=downlink, bytes_out=uplink.
+        rec["bytes_in"] += down
+        rec["bytes_out"] += up
         rec["connections"] += 1
         day_hashers.setdefault(date_utc, hashlib.sha256()).update(
             f"{line_offset}:".encode("ascii") + raw_line
