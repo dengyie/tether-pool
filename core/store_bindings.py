@@ -16,7 +16,7 @@ from core.models import (
     Tier, BindingChangeRecord, BanRecord
 )
 from core.circuit import CircuitBreaker
-from core.storage_base import region_from_country
+from core.storage_base import region_from_country, canonical_region
 from core.quality import IPQualityEvaluator
 
 
@@ -376,6 +376,63 @@ class BindingStore:
                 (node_name,)
             ).fetchall()
             return [dict(r) for r in rows]
+
+    def release_stale_region_promises(self) -> List[Dict[str, Any]]:
+        """释放「已不成立」的非 strict region 承诺 (2026-12-10 bound_region 对账).
+
+        背景: bound_region 只记录凭证**当时真正兑现**的区域 —— 绑定落库时
+        `_honoured_constraints` 已把节点兑现不了的区域丢掉, 所以"有 bound_region"
+        等价于"那一刻节点 region 对得上"。之后 `store_nodes` 会把探活真值修正进
+        `nodes.region` (ip_pool_region_drift_fixed_total), 于是账号还坐在一个已不
+        属于承诺区的节点上: 承诺既没兑现, 又按 `_find_rehome_candidates` 的
+        「region 是硬约束」规则把该账号的 rehome 永久钉在一个它不在的区域
+        (rehome_blocked 常驻, 2026-12-10 实测 22 行)。
+
+        non-strict 承诺本来就是 best-effort(调用方明确允许跨区), 既然已不成立,
+        继续保留就是把偏好写成谎话; 清空后 rehome 回到正常阶梯, 下一次带 region
+        的 acquire 会重新建立真承诺。**strict 承诺不动**: 它必须在 rehome 时硬性
+        兑现, 释放等于擅自撕掉调用方的硬约束。
+
+        之所以不反过来把这些账号搬回承诺区: 它们当前健康、正在服务, 为一个已被
+        声明为 best-effort 的偏好制造 IP 位移, 正是 §109/§110 明确要止住的换手。
+        """
+        with self._get_conn() as conn:
+            with self._immediate_txn(conn):
+                rows = conn.execute("""
+                    SELECT a.service, a.account_id, a.node_name,
+                           a.bound_region AS bound_region, n.region AS node_region
+                    FROM account_allocations a
+                    JOIN nodes n ON n.name = a.node_name
+                    WHERE a.bound_region <> ''
+                      AND COALESCE(a.bound_region_strict, 0) = 0
+                """).fetchall()
+                # 词表归一后再比: 池内长名(hongkong/tokyo/singapore…)与 ISO(hk/jp/sg…)
+                # 并存, 同一国家两种写法不算漂移 (否则会误释放仍然成立的承诺)。
+                stale = [r for r in rows
+                         if canonical_region(r["bound_region"]) != canonical_region(r["node_region"])]
+                if not stale:
+                    return []
+                conn.executemany("""
+                    UPDATE account_allocations
+                       SET bound_region = '', bound_region_strict = 0
+                     WHERE service = ? AND account_id = ?
+                """, [(r["service"], r["account_id"]) for r in stale])
+        released = [dict(r) for r in stale]
+        by_service: Dict[str, int] = {}
+        for row in released:
+            svc = row["service"]
+            by_service[svc] = by_service.get(svc, 0) + 1
+        for svc, count in by_service.items():
+            try:
+                self.incr_metric(
+                    "ip_pool_bound_region_promise_released_total",
+                    {"service": svc},
+                    float(count),
+                )
+            except Exception as e:  # 计量失败不得回滚已经落库的释放
+                logging.getLogger("tetherpool.storage").warning(
+                    "bound_region release metric failed: %s", e)
+        return released
 
     def _advance_binding_epochs(self, conn, services: set, now_str: str) -> Dict[str, int]:
         """

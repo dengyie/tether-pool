@@ -451,6 +451,18 @@ def node_lifecycle_janitor_sweep(state: Any) -> dict:
                     chronic_frozen.append(name)
             except Exception as e:
                 print(f"[-] Janitor chronic-freeze {name} failed: {e}")
+    # ---- bound_region 漂移对账层 (2026-12-10) ----
+    # 节点的 region 会被探活真值修正 (store_nodes region_drift_fixed), 而账号绑定上
+    # 的 bound_region 是绑定时「当时兑现」的区域快照。修正后两者可能对不上:
+    # 非 strict 承诺(调用方明确允许跨区)已不成立却仍被 _find_rehome_candidates 当硬
+    # 约束 → 该账号的 rehome 被永久钉在一个它不在的区域 (rehome_blocked 常驻)。
+    # 只释放 non-strict 陈旧承诺, 不搬动健康账号(§109/§110 反换手); strict 承诺保留,
+    # 由 rehome 路径硬性兑现。
+    released_promises: list[dict[str, Any]] = []
+    try:
+        released_promises = storage.release_stale_region_promises()
+    except Exception as e:
+        print(f"[-] Janitor bound_region reconcile failed: {e}")
     if evicted:
         print(f"[JANITOR] evicted {len(evicted)} node(s) dead >= {evict_days}d "
               f"(DB + tombstone + yaml): {', '.join(evicted[:20])}")
@@ -464,7 +476,17 @@ def node_lifecycle_janitor_sweep(state: Any) -> dict:
         print(f"[JANITOR] frozen {len(chronic_frozen)} chronic node(s) "
               f"(7d ok < {ratio_max_ok:.0%}, >= {ratio_min_probes} probes): "
               f"{', '.join(chronic_frozen[:20])}")
-    return {"evicted": evicted, "frozen": frozen + chronic_frozen, "thawed": thawed}
+    if released_promises:
+        by_svc: dict = {}
+        for row in released_promises:
+            by_svc[row["service"]] = by_svc.get(row["service"], 0) + 1
+        print(f"[JANITOR] released {len(released_promises)} stale non-strict region "
+              f"promise(s) (node region drifted after bind, rehome unblocked): "
+              + ", ".join(f"{s}={c}" for s, c in sorted(by_svc.items()))
+              + (f"; sample {released_promises[0]['bound_region']}->{released_promises[0]['node_region']}"
+                 f" @{released_promises[0]['node_name']}"))
+    return {"evicted": evicted, "frozen": frozen + chronic_frozen, "thawed": thawed,
+            "region_promises_released": len(released_promises)}
 
 
 async def background_node_janitor_loop(state: Any) -> None:

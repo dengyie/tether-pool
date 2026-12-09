@@ -46,6 +46,37 @@ def region_from_country(cc: Optional[str]) -> Optional[str]:
         return None
     return "us-west" if c == "us" else c
 
+
+# 池内并存两套 region 词表 (2026-12-10 取证): `core/clash_importer.py` 按机场
+# 标签写长名 (hongkong/tokyo/singapore/...), 探活真值纠偏与 sub 解析写 ISO
+# (hk/jp/sg/...)。同一个国家因此有两个合法写法 —— 任何「字符串相等即同一区域」
+# 的判断都要先归一, 否则会把 `singapore` 承诺在 `sg` 节点上误判成漂移, 或按
+# region 过滤时把同一国家的两半池子劈开 (rehome_blocked 的隐藏来源之一)。
+REGION_ALIASES = {
+    "hongkong": "hk", "hong-kong": "hk",
+    "tokyo": "jp", "osaka": "jp", "japan": "jp",
+    "singapore": "sg",
+    "germany": "de",
+    "netherlands": "nl", "amsterdam": "nl",
+    "india": "in",
+    "france": "fr",
+    "italy": "it",
+    "taiwan": "tw",
+    "china": "cn",
+    "russia": "ru",
+    "australia": "au",
+    "united-kingdom": "gb", "uk": "gb", "britain": "gb",
+    "korea": "kr", "south-korea": "kr",
+    "vietnam": "vn",
+    "switzerland": "ch",
+}
+
+
+def canonical_region(value: Optional[str]) -> str:
+    """region 词表归一 (长名 -> ISO; 已是 ISO 的原样小写返回)。"""
+    v = (value or "").strip().lower()
+    return REGION_ALIASES.get(v, v)
+
 class StorageBase:
     """存储基座: 连接管理 / IMMEDIATE 事务 / 建表迁移 / 行映射。"""
 

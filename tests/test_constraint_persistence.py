@@ -752,3 +752,122 @@ def test_lease_orphan_adopted_into_allocations(temp_pool):
 
     alloc = storage.find_allocation_by_account("orphan_acc", service="default")
     assert alloc is not None and alloc["node_name"] == "gcp-uswest-native-v4"
+
+
+# ------------------------------------------- R-D: non-strict bound_region 漂移对账 (2026-12-10)
+
+def _drift_node_region(storage, node_name: str, new_region: str):
+    """模拟探活真值修正: store_nodes 在 exit country 与标签不符时会改写 nodes.region。"""
+    node = storage.get_node(node_name)
+    node.region = new_region
+    storage.upsert_node(node)
+
+
+def test_release_stale_region_promise_for_non_strict(temp_pool):
+    """非 strict 承诺在节点 region 漂移后释放: 不再把 rehome 钉在错误区域。"""
+    router, storage = temp_pool
+    lease, alloc = _bind_pinned(router, storage, "drift_acc")
+    assert alloc["bound_region"] == "us-west" and alloc["bound_region_strict"] in (0, False)
+
+    _drift_node_region(storage, lease.node_name, "ro")
+
+    released = storage.release_stale_region_promises()
+    assert len(released) == 1
+    assert released[0]["service"] == "default"
+    assert released[0]["account_id"] == "drift_acc"
+    assert released[0]["bound_region"] == "us-west"
+    assert released[0]["node_region"] == "ro"
+
+    after = storage.find_allocation_by_account("drift_acc")
+    assert after["bound_region"] == ""
+    assert after["node_name"] == lease.node_name, "释放承诺不得搬动账号(反换手)"
+    # 承诺释放后 rehome 回到普通阶梯(不再 rehome_blocked)
+    assert storage.release_stale_region_promises() == []  # 幂等
+
+    metrics = {m["name"]: m for m in storage.get_runtime_metrics()}
+    counter = metrics.get("ip_pool_bound_region_promise_released_total")
+    assert counter is not None and counter["value"] == 1
+    assert counter["labels"].get("service") == "default"
+
+
+def test_release_keeps_matching_and_strict_promises(temp_pool):
+    """对得上的承诺、以及 strict 承诺都不能被动。"""
+    router, storage = temp_pool
+    _bind_pinned(router, storage, "still_ok")            # us-west 节点未漂移
+    lease, _ = _bind_pinned(router, storage, "strict_acc")
+    storage.batch_save_allocations(
+        [("default", "strict_acc", lease.node_name, "2026-11-12T00:00:00")],
+        reason="bind",
+        constraints_by_account={("default", "strict_acc"): {"region": "us-west", "region_strict": True}},
+    )
+    _drift_node_region(storage, lease.node_name, "ro")
+    # still_ok 放到另一台未漂移的 us-west 节点, 制造"对得上"的对照
+    other_uswest = ("pigeonw-20" if lease.node_name != "pigeonw-20"
+                    else "gcp-uswest-native-v4")
+    storage.batch_save_allocations(
+        [("default", "still_ok", other_uswest, "2026-11-12T00:00:00")],
+        reason="bind",
+        constraints_by_account={("default", "still_ok"): {"region": "us-west"}},
+    )
+
+    released = storage.release_stale_region_promises()
+    accounts = {r["account_id"] for r in released}
+    assert accounts == set(), f"nothing should be released, got {accounts}"
+
+    assert storage.find_allocation_by_account("still_ok")["bound_region"] == "us-west"
+    strict_alloc = storage.find_allocation_by_account("strict_acc")
+    assert strict_alloc["bound_region"] == "us-west", "strict 承诺必须保留(rehome 时硬兑现)"
+    assert bool(strict_alloc["bound_region_strict"]) is True
+
+
+def test_release_noop_when_no_drift(temp_pool):
+    router, storage = temp_pool
+    _bind_pinned(router, storage, "clean_acc")
+    assert storage.release_stale_region_promises() == []
+    assert storage.find_allocation_by_account("clean_acc")["bound_region"] == "us-west"
+
+
+def test_janitor_sweep_releases_and_reports_region_drift(temp_pool, monkeypatch):
+    """janitor 每小时 tick 负责对账, 返回值里带计数(运维可观测)。"""
+    router, storage = temp_pool
+    lease, _ = _bind_pinned(router, storage, "jan_acc")
+    _drift_node_region(storage, lease.node_name, "ro")
+
+    class _State:
+        storage = None
+        JANITOR_EVICT_DAYS = 7
+        JANITOR_RATIO_FREEZE = False
+        JANITOR_FREEZE_HOURS = 24
+        JANITOR_RATIO_MIN_AGE_MIN = 30
+        JANITOR_RATIO_WINDOW_DAYS = 7
+        JANITOR_RATIO_MIN_PROBES = 0
+        JANITOR_RATIO_MAX_OK = 0.0
+        JANITOR_THAW_HOURS = 24
+
+    state = _State()
+    state.storage = storage
+    from api.lifecycle import node_lifecycle_janitor_sweep
+    summary = node_lifecycle_janitor_sweep(state)
+
+    assert summary["region_promises_released"] == 1
+    assert storage.find_allocation_by_account("jan_acc")["bound_region"] == ""
+
+
+def test_release_is_alias_aware_long_name_vs_iso(temp_pool):
+    """同一国家两套词表 (singapore vs sg) 不算漂移: 否则会误释放仍成立的承诺。"""
+    router, storage = temp_pool
+    storage.batch_save_allocations(
+        [("default", "alias_acc", "gcp-uswest-native-v4", "2026-11-12T00:00:00")],
+        reason="bind",
+        constraints_by_account={("default", "alias_acc"): {"region": "singapore"}},
+    )
+    # 节点探活真值纠偏把 region 写成 ISO 写法 (store_nodes: us->us-west else ISO)
+    _drift_node_region(storage, "gcp-uswest-native-v4", "sg")
+
+    assert storage.release_stale_region_promises() == []
+    assert storage.find_allocation_by_account("alias_acc")["bound_region"] == "singapore"
+
+    # 真跨国家 (sg -> de) 才释放
+    _drift_node_region(storage, "gcp-uswest-native-v4", "de")
+    released = storage.release_stale_region_promises()
+    assert [r["account_id"] for r in released] == ["alias_acc"]

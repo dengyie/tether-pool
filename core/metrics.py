@@ -128,6 +128,10 @@ class MetricsCollector:
                 "# HELP ip_pool_region_drift_fixed_total gen node region corrections on probe (exit country vs label drift, us->us-west else ISO)",
                 "# TYPE ip_pool_region_drift_fixed_total counter",
             ),
+            "ip_pool_bound_region_promise_released_total": (
+                "# HELP ip_pool_bound_region_promise_released_total Stale NON-strict bound_region promises released because the bound node's region drifted after bind (2026-12-10 reconcile)",
+                "# TYPE ip_pool_bound_region_promise_released_total counter",
+            ),
             # /v1/export/clash generation accounting (2026-12-10, §108). Before this,
             # the export path had zero metrics: churn was only observable by diffing
             # the consumer's config. generation_total counts rebuilds by trigger;
