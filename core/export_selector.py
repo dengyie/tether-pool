@@ -23,9 +23,19 @@ Contract (in order):
   4. diversity   cap members per fault domain (default 8) so one box dying
                  cannot take out a third of the subscription
   5. hysteresis  at most `max_new` newcomers displace incumbents per generation
-                 (a cap on displacement, not a quota): incumbents keep their slot
-                 while still eligible, so a stable pool exports a stable list.
-                 Bounded displacement instead of sticky-forever.
+                 (a cap on displacement, not a quota), and only when their score
+                 is *strictly* better than the member they push out. Incumbents
+                 keep their slot while still eligible, so a stable pool exports a
+                 stable list. Bounded displacement instead of sticky-forever.
+
+Why "strictly better score" and not "better rank": production holds ~190
+eligible nodes of which ~187 sit in the same 83 band, and the live slot-30/31
+boundary was 445.1 ms vs 446.0 ms (a wall of nodes 0.5-3 ms apart). Ranking
+uses latency as its secondary key, so sub-millisecond probe jitter reshuffles
+that boundary every sweep and a rank-based swap rule rotates exactly `max_new`
+members forever without any real quality change. Gating displacement on the
+score band makes the wall inert: only a genuine tier jump (e.g. 83 -> 92) buys
+a slot.
 """
 
 import hashlib
@@ -152,58 +162,86 @@ def _apply_caps(
     """Fill slots from quality order under the identity/geography/hysteresis caps.
 
     `max_new` is a cap on *displacement*, not a quota of newcomers: a challenger
-    only takes a slot when its quality rank puts it ahead of incumbents that are
-    still eligible. That is what stops 5 nodes from swapping every sweep even
-    though nothing changed. The budget itself is consumed only when a newcomer
-    is actually admitted, so a challenger blocked by the fault-domain cap cannot
-    burn the budget of a genuinely improved one behind it.
+    only takes a slot when its score is strictly better than the weakest member
+    it would push out. Same-band rank swaps (latency jitter inside one score
+    band) never move membership, so the pool converges instead of rotating.
 
-    Challengers skipped by the exhausted budget are retried afterwards only to
-    fill slots that are still *free* (e.g. incumbents went unhealthy). That never
-    displaces anybody, so it does not count against the budget and it avoids
-    shipping a half-empty subscription.
+    Three passes, in order:
+      1. incumbents keep their slots (free: they are already serving traffic)
+      2. slots vacated by now-ineligible incumbents are filled for free
+      3. material upgrades only, at most `max_new`, displacing the weakest member
+
+    The budget is consumed only when a newcomer is actually admitted, so a
+    challenger blocked by the fault-domain cap cannot burn the budget of a
+    genuinely improved one behind it.
     """
     limit = max(0, int(cfg.limit))
     cap = int(cfg.fault_domain_cap)
     budget = int(cfg.max_new) if prev_names and int(cfg.max_new) >= 0 else -1
     chosen: List[ProxyNode] = []
-    skipped_new: List[ProxyNode] = []
+    chosen_names: set = set()
     fd_counts: Counter = Counter()
     seen_exit_ip = set()
 
-    def _take(node: ProxyNode) -> bool:
-        if len(chosen) >= limit:
-            return False
+    def _fits(node: ProxyNode) -> bool:
         exit_ip = (node.exit_ip or "").strip()
         if cfg.dedupe_exit_ip and exit_ip and exit_ip in seen_exit_ip:
             return False
-        fd = fault_domain_of(node)
-        if cap > 0 and fd_counts[fd] >= cap:
-            return False
+        return not (cap > 0 and fd_counts[fault_domain_of(node)] >= cap)
+
+    def _add(node: ProxyNode) -> None:
         chosen.append(node)
-        fd_counts[fd] += 1
+        chosen_names.add(node.name)
+        fd_counts[fault_domain_of(node)] += 1
+        exit_ip = (node.exit_ip or "").strip()
         if exit_ip:
             seen_exit_ip.add(exit_ip)
-        return True
 
+    def _drop(node: ProxyNode) -> None:
+        chosen.remove(node)
+        chosen_names.discard(node.name)
+        fd_counts[fault_domain_of(node)] -= 1
+        exit_ip = (node.exit_ip or "").strip()
+        if exit_ip:
+            seen_exit_ip.discard(exit_ip)
+
+    # 1) Incumbents keep their slot while still eligible. Costs no budget.
     for node in qualified:
         if len(chosen) >= limit:
             break
-        if node.name in prev_names:
-            _take(node)
-            continue
-        if budget == 0:
-            skipped_new.append(node)
-            continue
-        if _take(node) and budget > 0:
-            budget -= 1
+        if node.name in prev_names and _fits(node):
+            _add(node)
 
-    # Free slots only: nothing here can displace an incumbent.
-    for node in skipped_new:
+    # 2) Free slots (an incumbent went unhealthy) are filled without displacing
+    #    anybody, so they must not consume the budget either.
+    for node in qualified:
         if len(chosen) >= limit:
             break
-        _take(node)
+        if node.name not in prev_names and _fits(node):
+            _add(node)
 
+    # 3) Material upgrades: a challenger must beat the weakest member's score
+    #    outright. Equal band means only jitter separated them -> keep the
+    #    incumbent. Quality order is monotonic, so the first blocked challenger
+    #    ends the scan.
+    if budget != 0 and len(chosen) >= limit and chosen:
+        for node in qualified:
+            if budget == 0:
+                break
+            if node.name in prev_names or node.name in chosen_names:
+                continue
+            weakest = max(chosen, key=quality_key)
+            if export_score(node) <= export_score(weakest):
+                break
+            _drop(weakest)
+            if _fits(node):
+                _add(node)
+                if budget > 0:
+                    budget -= 1
+            else:
+                _add(weakest)  # spread/dedupe blocked the swap, not quality
+
+    chosen.sort(key=quality_key)
     fd_max = max(fd_counts.values()) if fd_counts else 0
     return chosen, fd_max
 

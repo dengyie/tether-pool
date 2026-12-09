@@ -164,6 +164,35 @@ def test_budget_skipped_newcomers_fill_free_slots_without_displacing():
     assert sum(1 for n in second.nodes if n.name.startswith("new")) == 10
 
 
+def test_equal_score_band_jitter_must_not_rotate_the_pool():
+    """Production is a wall of same-score nodes a few ms apart.
+
+    Measured 2026-12-10: 192 eligible nodes, 187 of them in the 83 band, and the
+    live slot-30/31 boundary was 445.1 ms vs 446.0 ms. Ranking breaks ties on
+    latency, so probe jitter reshuffles that boundary every sweep; a rank-based
+    swap rule then rotates `max_new` members per generation forever. Displacement
+    must require a strictly better score band instead.
+    """
+    incumbents = [_n(f"cur{i:02d}", latency=440 + i) for i in range(30)]
+    cfg = SelectionConfig(limit=30, max_new=5)
+    first = select_nodes(incumbents, cfg)
+
+    # Same 83 band, marginally faster probes: they outrank incumbents on latency
+    # but that is noise, so membership must not move.
+    jitter = [_n(f"jit{i:02d}", latency=430 + i) for i in range(10)]
+    second = select_nodes(jitter + incumbents, cfg, prev_names=first.names)
+    assert second.newcomers == 0
+    assert all(n.name.startswith("cur") for n in second.nodes)
+    assert second.membership_hash == first.membership_hash
+
+    # A genuine tier jump (83 -> 92) still buys a slot, still capped by max_new.
+    better = [_n(f"up{i:02d}", latency=100) for i in range(10)]
+    third = select_nodes(better + incumbents, cfg, prev_names=first.names)
+    assert third.newcomers == 5
+    assert sum(1 for n in third.nodes if n.name.startswith("up")) == 5
+    assert sum(1 for n in third.nodes if n.name.startswith("cur")) == 25
+
+
 def test_zero_newcomer_budget_freezes_membership():
     incumbents = [_n(f"old{i:02d}", latency=500) for i in range(30)]
     cfg = SelectionConfig(limit=30, max_new=5)
