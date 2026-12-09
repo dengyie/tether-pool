@@ -26,6 +26,13 @@ from core.target_health import TARGET_CLASS_CANARIES
 
 logger = logging.getLogger("tetherpool.gateway")
 
+SYSTEMATIC_TIMEOUT_FAIL_RATIO = 0.15
+
+
+def _is_timeout_signature(sig: str) -> bool:
+    return "timeout" in (sig or "").lower()
+
+
 
 class TargetHealthProbeLoop:
     """目标类健康探活循环 (行为与原 ForwardProxyGateway._target_probe_loop 逐字一致)。"""
@@ -199,7 +206,14 @@ class TargetHealthProbeLoop:
                         100.0 * total_fails / total_probes, round_elapsed, top3,
                     )
                     self._target_last_beat = time.time()
-                elif total_fails >= 20 and top_n >= 0.8 * total_fails:
+                elif (
+                    total_fails >= 20
+                    and top_n >= 0.8 * total_fails
+                    and (
+                        not _is_timeout_signature(top_err)
+                        or (total_probes > 0 and total_fails / total_probes >= SYSTEMATIC_TIMEOUT_FAIL_RATIO)
+                    )
+                ):
                     # 同一签名 1h 内只报一次 (见 __init__ 的 _target_last_sig);
                     # 签名变化说明故障模式换了, 立即再报。
                     if top_err != self._target_last_sig or \

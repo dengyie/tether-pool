@@ -198,12 +198,15 @@ class ReconcileExitSummary(BackboneP2Model):
 
 class ReconcileResponse(BackboneP2Model):
     date_utc: str
+    reconcile_scope: str = "backbone"
     ingress_bytes_in: int
     ingress_bytes_out: int
     ingress_total_bytes: int
     exit_bytes_in: int
     exit_bytes_out: int
     exit_total_bytes: int
+    non_backbone_gateway_bytes: int = 0
+    direct_exit_ingress_bytes: int = 0
     drift_bytes: int
     drift_ratio: float
     drift_threshold: float

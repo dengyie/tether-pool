@@ -50,6 +50,7 @@ from gateway.metrics_collector import (  # noqa: F401
     _DB_LOCK_RETRY_ATTEMPTS,
     _DB_LOCK_RETRY_BASE_DELAY,
     _is_db_lock_error,
+    resolve_gateway_entry_id,
 )
 from gateway.target_health_probe import TargetHealthProbeLoop  # noqa: F401
 from gateway.errors import (  # noqa: F401
@@ -273,6 +274,7 @@ class ForwardProxyGateway:
         # 崩溃最多丢 5s 的 ops 计数 (非计费数据, 可接受)。
         self._metrics_buffer: list = []
         self._exit_usage_buffer: Dict[str, List[int]] = {}
+        self._attributed_exit_usage_buffer: Dict[Tuple[str, str], List[int]] = {}
         self._metrics_flush_interval = max(
             1.0, float(os.environ.get("GATEWAY_METRICS_FLUSH_SEC", "5"))
         )
@@ -966,8 +968,16 @@ class ForwardProxyGateway:
             f"No healthy target available after {attempts} attempt(s): {reason_detail}",
         )
 
-    async def _relay_and_monitor(self, client_reader, client_writer, upstream_node,
-                                 remote_reader, remote_writer) -> None:
+    async def _relay_and_monitor(
+        self,
+        client_reader,
+        client_writer,
+        upstream_node,
+        remote_reader,
+        remote_writer,
+        *,
+        entry_id: Optional[str] = None,
+    ) -> None:
         """双分支共用的转发尾段: 泵流 (CONNECT 已写 200 / HTTP 已写请求行) +
         流中断反馈 + 出口流量计量 + 确保上游 socket 关闭。upstream_reset 是唯一计入
         节点反馈的 outcome (P0 语义: 客户端先断/正常 EOF 不算上游之过)。
@@ -983,8 +993,9 @@ class ForwardProxyGateway:
         finally:
             node_name = getattr(upstream_node, "name", "") if upstream_node is not None else ""
             if node_name:
+                resolved_entry = (entry_id or "").strip() or "gateway"
                 self._ensure_metrics_collector().record_exit_usage(
-                    node_name, counters[1], counters[0], 1
+                    node_name, counters[1], counters[0], 1, entry_id=resolved_entry
                 )
             remote_writer.close()
 
@@ -1239,7 +1250,15 @@ class ForwardProxyGateway:
                     client_writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                     await client_writer.drain()
                     await self._relay_and_monitor(
-                        client_reader, client_writer, upstream_node, remote_reader, remote_writer)
+                        client_reader,
+                        client_writer,
+                        upstream_node,
+                        remote_reader,
+                        remote_writer,
+                        entry_id=resolve_gateway_entry_id(
+                            route_ctx.account_id, route_ctx.service or ""
+                        ),
+                    )
                 finally:
                     try:
                         if not remote_writer.is_closing():
@@ -1314,7 +1333,15 @@ class ForwardProxyGateway:
                     remote_writer.write(new_req_payload.encode("iso-8859-1"))
                     await remote_writer.drain()
                     await self._relay_and_monitor(
-                        client_reader, client_writer, upstream_node, remote_reader, remote_writer)
+                        client_reader,
+                        client_writer,
+                        upstream_node,
+                        remote_reader,
+                        remote_writer,
+                        entry_id=resolve_gateway_entry_id(
+                            route_ctx.account_id, route_ctx.service or ""
+                        ),
+                    )
                 finally:
                     try:
                         if not remote_writer.is_closing():

@@ -353,15 +353,15 @@ def main():
             return 1
 
         # 2026-11-28 P0: systemctl/ss 硬编码在 tebi 容器必炸, 走 refresh_common
-        from refresh_common import restart_services, wait_for_listeners
-        restart_services()
+        from refresh_common import apply_dynamic_refresh, wait_for_listeners
+        apply_dynamic_refresh()
         ports = [l["port"] for l in new_listeners]
         listening = wait_for_listeners(ports, len(new_listeners) - 5, timeout_s=30.0)
         if listening < len(new_listeners) - 5:
             print("[TELEAPISUB_REFRESH_FAIL] listeners missing: %d/%d up -> rolling back" % (
                 listening, len(new_listeners)), file=sys.stderr)
             restore_config_pair(cfg_before, nodes_before)
-            restart_services()
+            apply_dynamic_refresh()
             wait_for_listeners(ports, len(new_listeners) - 5, timeout_s=30.0)
             print("[TELEAPISUB_REFRESH_ROLLBACK] restored pre-refresh state", file=sys.stderr)
             return 1

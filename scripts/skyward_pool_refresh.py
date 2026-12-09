@@ -360,8 +360,8 @@ def main():
         atomic_write_text(NODES, yaml_safe_dump(nodes_d, allow_unicode=True, sort_keys=False))
 
         # 2026-11-28 P0: systemctl/ss 硬编码在 tebi 容器必炸, 走 refresh_common
-        from refresh_common import restart_services, wait_for_listeners
-        restart_services()
+        from refresh_common import apply_dynamic_refresh, wait_for_listeners
+        apply_dynamic_refresh()
         ports = [slot_key(idx)["port"] for idx in assign]
         listening = wait_for_listeners(ports, len(assign) - 2, timeout_s=30.0)
         if listening < len(assign) - 2:
@@ -377,7 +377,7 @@ def main():
                 subprocess.run(["cp", nodes_bak, str(NODES)], check=False, timeout=30)
             else:
                 atomic_write_text(NODES, nodes_before.decode("utf-8"))
-            restart_services()
+            apply_dynamic_refresh()
             wait_for_listeners(ports, len(assign) - 2, timeout_s=30.0)
             print("[SKYWARD_REFRESH_ROLLBACK] restored pre-refresh state", file=sys.stderr)
             return 1

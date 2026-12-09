@@ -167,7 +167,7 @@ class BackboneP2Store:
 
     def record_gateway_exit_usage(
         self,
-        rows: List[Tuple[str, int, int, int]],
+        rows: List[Tuple[Any, ...]],
         date_utc: Optional[str] = None,
     ) -> int:
         if not rows:
@@ -175,7 +175,17 @@ class BackboneP2Store:
         resolved_date = _resolve_date_utc(date_utc)
         now_iso = _utc_now().isoformat()
         params: List[Tuple[str, str, str, int, int, int, str]] = []
-        for exit_node, bytes_in, bytes_out, connections in rows:
+        for row in rows:
+            if len(row) == 4:
+                exit_node, bytes_in, bytes_out, connections = row
+                entry_id = "gateway"
+            elif len(row) == 5:
+                exit_node, bytes_in, bytes_out, connections, raw_entry_id = row
+                entry_id = str(raw_entry_id or "").strip()
+                if not entry_id:
+                    raise ValueError("entry_id must be non-empty")
+            else:
+                raise ValueError("gateway exit usage row must have 4 or 5 elements")
             clean_exit = str(exit_node or "").strip()
             if not clean_exit:
                 raise ValueError("exit_node must be non-empty")
@@ -184,7 +194,7 @@ class BackboneP2Store:
             conns = int(connections)
             if b_in < 0 or b_out < 0 or conns < 0:
                 raise ValueError("usage counters must be non-negative")
-            params.append((resolved_date, clean_exit, "gateway", b_in, b_out, conns, now_iso))
+            params.append((resolved_date, clean_exit, entry_id, b_in, b_out, conns, now_iso))
 
         with self._get_telemetry_conn() as tconn:
             with self._immediate_txn(tconn):
@@ -245,7 +255,10 @@ class BackboneP2Store:
         self,
         date_utc: Optional[str] = None,
         drift_threshold: float = 0.05,
+        scope: str = "backbone",
     ) -> ReconcileResponse:
+        if scope not in ("backbone", "all"):
+            raise ValueError("scope must be 'backbone' or 'all'")
         resolved_date = _resolve_date_utc(date_utc)
         threshold = float(drift_threshold)
         with self._get_telemetry_conn() as tconn:
@@ -258,20 +271,12 @@ class BackboneP2Store:
                 (resolved_date,),
             ).fetchall()
 
-        ingress_in = 0
-        ingress_out = 0
-        exit_in = 0
-        exit_out = 0
         entry_agg: Dict[str, Dict[str, int]] = {}
-        exit_agg: Dict[str, Dict[str, int]] = {}
-
         for row in rows:
             eid = row["entry_id"]
-            enode = row["exit_node"]
             b_in = int(row["bytes_in"])
             b_out = int(row["bytes_out"])
             conns = int(row["connections"])
-
             e_bucket = entry_agg.setdefault(
                 eid, {"bytes_in": 0, "bytes_out": 0, "connections": 0}
             )
@@ -279,7 +284,39 @@ class BackboneP2Store:
             e_bucket["bytes_out"] += b_out
             e_bucket["connections"] += conns
 
-            x_bucket = exit_agg.setdefault(
+        has_attributed_gateway = any(eid.startswith("gateway:") for eid in entry_agg)
+        reconcile_scope = "all" if scope == "all" else "backbone"
+
+        if has_attributed_gateway:
+            gateway_matched_entries = {
+                eid[len("gateway:"):]
+                for eid in entry_agg
+                if eid.startswith("gateway:") and eid != "gateway:api"
+            }
+            non_backbone_gateway_bytes = sum(
+                vals["bytes_in"] + vals["bytes_out"]
+                for eid, vals in entry_agg.items()
+                if eid in ("gateway:api", "gateway")
+            )
+            direct_exit_ingress_bytes = sum(
+                vals["bytes_in"] + vals["bytes_out"]
+                for eid, vals in entry_agg.items()
+                if not (eid == "gateway" or eid.startswith("gateway:"))
+                and eid not in gateway_matched_entries
+            )
+        else:
+            gateway_matched_entries = set()
+            non_backbone_gateway_bytes = 0
+            direct_exit_ingress_bytes = 0
+
+        ingress_in = 0
+        ingress_out = 0
+        exit_in = 0
+        exit_out = 0
+        exit_agg: Dict[str, Dict[str, int]] = {}
+
+        def _exit_bucket(enode: str) -> Dict[str, int]:
+            return exit_agg.setdefault(
                 enode,
                 {
                     "ingress_bytes_in": 0,
@@ -288,16 +325,39 @@ class BackboneP2Store:
                     "exit_bytes_out": 0,
                 },
             )
-            if eid == "gateway":
-                exit_in += b_in
-                exit_out += b_out
-                x_bucket["exit_bytes_in"] += b_in
-                x_bucket["exit_bytes_out"] += b_out
+
+        paired_only = (scope == "backbone") and has_attributed_gateway
+        for row in rows:
+            eid = row["entry_id"]
+            enode = row["exit_node"]
+            b_in = int(row["bytes_in"])
+            b_out = int(row["bytes_out"])
+
+            if not paired_only:
+                x_bucket = _exit_bucket(enode)
+                if eid == "gateway" or eid.startswith("gateway:"):
+                    exit_in += b_in
+                    exit_out += b_out
+                    x_bucket["exit_bytes_in"] += b_in
+                    x_bucket["exit_bytes_out"] += b_out
+                else:
+                    ingress_in += b_in
+                    ingress_out += b_out
+                    x_bucket["ingress_bytes_in"] += b_in
+                    x_bucket["ingress_bytes_out"] += b_out
             else:
-                ingress_in += b_in
-                ingress_out += b_out
-                x_bucket["ingress_bytes_in"] += b_in
-                x_bucket["ingress_bytes_out"] += b_out
+                if eid.startswith("gateway:") and eid != "gateway:api":
+                    exit_in += b_in
+                    exit_out += b_out
+                    x_bucket = _exit_bucket(enode)
+                    x_bucket["exit_bytes_in"] += b_in
+                    x_bucket["exit_bytes_out"] += b_out
+                elif eid in gateway_matched_entries:
+                    ingress_in += b_in
+                    ingress_out += b_out
+                    x_bucket = _exit_bucket(enode)
+                    x_bucket["ingress_bytes_in"] += b_in
+                    x_bucket["ingress_bytes_out"] += b_out
 
         ingress_total = ingress_in + ingress_out
         exit_total = exit_in + exit_out
@@ -342,12 +402,15 @@ class BackboneP2Store:
 
         return ReconcileResponse(
             date_utc=resolved_date,
+            reconcile_scope=reconcile_scope,
             ingress_bytes_in=ingress_in,
             ingress_bytes_out=ingress_out,
             ingress_total_bytes=ingress_total,
             exit_bytes_in=exit_in,
             exit_bytes_out=exit_out,
             exit_total_bytes=exit_total,
+            non_backbone_gateway_bytes=non_backbone_gateway_bytes,
+            direct_exit_ingress_bytes=direct_exit_ingress_bytes,
             drift_bytes=drift_bytes,
             drift_ratio=drift_ratio,
             drift_threshold=threshold,

@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Sequential overnight dynamic-pool refresh orchestrator.
+# Avoids concurrent bridge-writer lock contention & mihomo restart races
+# across sub, pigeonw, skyward, and teleapisub refresh jobs.
+set -u
+
+SECRETS_FILE="${IP_POOL_SECRETS_FILE:-/etc/ip-pool-secrets.env}"
+REPO_DIR="${IP_POOL_DIR:-/opt/ip-pool}"
+PYTHON_BIN="${IP_POOL_PYTHON:-/usr/bin/python3}"
+LOG_DIR="${IP_POOL_REFRESH_LOG_DIR:-/var/log}"
+
+if [ -r "$SECRETS_FILE" ]; then
+  set -a
+  # shellcheck disable=SC1090
+  . "$SECRETS_FILE"
+  set +a
+fi
+
+cd "$REPO_DIR" || exit 1
+
+run_step() {
+  local name="$1"
+  local script="$2"
+  local logfile="$3"
+  local rc=0
+  printf '[%s] [overnight] starting %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$name" >> "$logfile"
+  (
+    cd "$REPO_DIR" && "$PYTHON_BIN" "$REPO_DIR/scripts/$script"
+  ) >> "$logfile" 2>&1
+  rc=$?
+  printf '[%s] [overnight] finished %s rc=%d\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$name" "$rc" >> "$logfile"
+  return "$rc"
+}
+
+rc_sub=0
+rc_pigeonw=0
+rc_skyward=0
+rc_teleapi=0
+
+run_step "sub" "sub_pool_refresh.py" "$LOG_DIR/sub_pool_refresh.log" || rc_sub=$?
+run_step "pigeonw" "pigeonw_pool_refresh.py" "$LOG_DIR/pigeonw_pool_refresh.log" || rc_pigeonw=$?
+run_step "skyward" "skyward_pool_refresh.py" "$LOG_DIR/skyward_pool_refresh.log" || rc_skyward=$?
+run_step "teleapi" "teleapi_pool_refresh.py" "$LOG_DIR/teleapisub_pool_refresh.log" || rc_teleapi=$?
+
+echo "[overnight] summary: sub=$rc_sub pigeonw=$rc_pigeonw skyward=$rc_skyward teleapi=$rc_teleapi"
+
+if [ "$rc_sub" -eq 0 ] && [ "$rc_pigeonw" -eq 0 ] && [ "$rc_skyward" -eq 0 ] && [ "$rc_teleapi" -eq 0 ]; then
+  exit 0
+fi
+exit 1

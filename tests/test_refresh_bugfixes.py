@@ -263,6 +263,7 @@ def _setup_rollback_env(tmp_path, mod, prefix, listener_prefix, base_port, monke
     monkeypatch.setattr(mod.subprocess, "run",
                         lambda *a, **k: subprocess.CompletedProcess([], 0, "successful", ""))
     monkeypatch.setattr(rc, "restart_services", lambda: None)
+    monkeypatch.setattr(rc, "apply_dynamic_refresh", lambda: "core_restarted")
     monkeypatch.setattr(rc, "wait_for_listeners", lambda *a, **k: 0)
     return cfg, nodes, orig_cfg, orig_nodes
 

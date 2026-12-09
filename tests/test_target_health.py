@@ -50,8 +50,8 @@ def test_tracker_bad_entry_expires():
     # 也继续排除 —— TTL 过但 hold 未过仍判坏 (防"暂停探活 = 放行坏节点")
     mid = __import__("time").time() + 400
     assert t.is_bad("n1", "google", now=mid)
-    # hold 也过后 (探活循环若崩溃) 排除不得永久化
-    later = __import__("time").time() + 901
+    # hold 也过后 (含 ±20% 抖动上限, 探活循环若崩溃) 排除不得永久化
+    later = __import__("time").time() + int(t.RECHECK_BASE_SECONDS * (1.0 + t.RECHECK_JITTER_RATIO)) + 1
     assert not t.is_bad("n1", "google", now=later)
     assert t.bad_nodes("google", now=later) == set()
 

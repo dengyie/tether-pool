@@ -22,7 +22,7 @@ SQLite 锁抖动窄域重试的判定与预算常量原定义于 server.py, 随 
 import asyncio
 import logging
 import sqlite3
-from typing import Dict, List
+from typing import Any, Dict, List, Tuple
 
 logger = logging.getLogger("tetherpool.gateway")
 
@@ -34,6 +34,19 @@ logger = logging.getLogger("tetherpool.gateway")
 _DB_LOCK_RETRY_ATTEMPTS = 3
 _DB_LOCK_RETRY_BASE_DELAY = 0.25
 _EXIT_USAGE_BUFFER_CAP = 4096
+
+
+def resolve_gateway_entry_id(account_id: str = "", service: str = "") -> str:
+    """Resolve gateway proxy credentials to a backbone reconcile entry_id."""
+    clean_acct = str(account_id or "").strip()
+    clean_svc = str(service or "").strip()
+    if clean_acct.startswith("backbone-"):
+        suffix = clean_acct[len("backbone-"):].strip()
+        if suffix:
+            return f"gateway:{suffix}"
+    if clean_svc == "backbone" and clean_acct:
+        return f"gateway:{clean_acct}"
+    return "gateway:api"
 
 
 def _is_db_lock_error(exc: BaseException) -> bool:
@@ -96,7 +109,12 @@ class GatewayMetricsCollector:
         buffer.extend(entries)
 
     def record_exit_usage(
-        self, node_name: str, bytes_in: int, bytes_out: int, connections: int = 1
+        self,
+        node_name: str,
+        bytes_in: int,
+        bytes_out: int,
+        connections: int = 1,
+        entry_id: str = "gateway",
     ) -> None:
         """Aggregates per-exit bytes/connections in memory until periodic flush."""
         if not node_name:
@@ -104,17 +122,32 @@ class GatewayMetricsCollector:
         b_in = max(0, int(bytes_in))
         b_out = max(0, int(bytes_out))
         conns = max(0, int(connections))
-        buf = getattr(self._gw, "_exit_usage_buffer", None)
-        if buf is None:
-            buf = {}
-            self._gw._exit_usage_buffer = buf
-        entry = buf.get(node_name)
+        clean_entry = str(entry_id or "").strip() or "gateway"
+        if clean_entry == "gateway":
+            buf = getattr(self._gw, "_exit_usage_buffer", None)
+            if buf is None:
+                buf = {}
+                self._gw._exit_usage_buffer = buf
+            entry = buf.get(node_name)
+            if entry is not None:
+                entry[0] += b_in
+                entry[1] += b_out
+                entry[2] += conns
+            elif len(buf) < _EXIT_USAGE_BUFFER_CAP:
+                buf[node_name] = [b_in, b_out, conns]
+            return
+        attr_buf = getattr(self._gw, "_attributed_exit_usage_buffer", None)
+        if attr_buf is None:
+            attr_buf = {}
+            self._gw._attributed_exit_usage_buffer = attr_buf
+        key = (node_name, clean_entry)
+        entry = attr_buf.get(key)
         if entry is not None:
             entry[0] += b_in
             entry[1] += b_out
             entry[2] += conns
-        elif len(buf) < _EXIT_USAGE_BUFFER_CAP:
-            buf[node_name] = [b_in, b_out, conns]
+        elif len(attr_buf) < _EXIT_USAGE_BUFFER_CAP:
+            attr_buf[key] = [b_in, b_out, conns]
 
     def _requeue_exit_usage(self, snapshot: Dict[str, List[int]]) -> None:
         current = getattr(self._gw, "_exit_usage_buffer", None)
@@ -129,6 +162,22 @@ class GatewayMetricsCollector:
                 existing[2] += vals[2]
             elif len(current) < _EXIT_USAGE_BUFFER_CAP:
                 current[node] = [vals[0], vals[1], vals[2]]
+
+    def _requeue_attributed_exit_usage(
+        self, snapshot: Dict[Tuple[str, str], List[int]]
+    ) -> None:
+        current = getattr(self._gw, "_attributed_exit_usage_buffer", None)
+        if current is None:
+            current = {}
+            self._gw._attributed_exit_usage_buffer = current
+        for key, vals in snapshot.items():
+            existing = current.get(key)
+            if existing is not None:
+                existing[0] += vals[0]
+                existing[1] += vals[1]
+                existing[2] += vals[2]
+            elif len(current) < _EXIT_USAGE_BUFFER_CAP:
+                current[key] = [vals[0], vals[1], vals[2]]
 
     async def flush_loop(self) -> None:
         """把内存里的直方图缓冲与出口用量缓冲批量落库 (5s 一批); 失败时回灌并封顶防膨胀。"""
@@ -169,14 +218,26 @@ class GatewayMetricsCollector:
 
     async def _flush_exit_usage_buffer(self) -> None:
         buf = getattr(self._gw, "_exit_usage_buffer", None)
-        if not buf:
+        attr_buf = getattr(self._gw, "_attributed_exit_usage_buffer", None)
+        if not buf and not attr_buf:
             return
-        snapshot = buf
-        self._gw._exit_usage_buffer = {}
+        snapshot = buf if buf else {}
+        attr_snapshot = attr_buf if attr_buf else {}
+        if buf:
+            self._gw._exit_usage_buffer = {}
+        if attr_buf:
+            self._gw._attributed_exit_usage_buffer = {}
         fn = getattr(self._gw.storage, "record_gateway_exit_usage", None)
         if fn is None:
             return
-        rows = [(node, vals[0], vals[1], vals[2]) for node, vals in snapshot.items()]
+        rows: List[Tuple[Any, ...]] = [
+            (node, vals[0], vals[1], vals[2]) for node, vals in snapshot.items()
+        ]
+        if attr_snapshot:
+            rows.extend(
+                (node, vals[0], vals[1], vals[2], entry_id)
+                for (node, entry_id), vals in attr_snapshot.items()
+            )
         delay = _DB_LOCK_RETRY_BASE_DELAY
         for attempt in range(_DB_LOCK_RETRY_ATTEMPTS):
             try:
@@ -188,11 +249,14 @@ class GatewayMetricsCollector:
                     delay *= 2
                     continue
                 logger.error(
-                    "Failed to flush gateway exit usage (%d nodes, attempt %d): %s",
+                    "Failed to flush gateway exit usage (%d rows, attempt %d): %s",
                     len(rows), attempt + 1, exc,
                 )
                 break
-        self._requeue_exit_usage(snapshot)
+        if snapshot:
+            self._requeue_exit_usage(snapshot)
+        if attr_snapshot:
+            self._requeue_attributed_exit_usage(attr_snapshot)
 
     async def flush(self) -> None:
         await self._flush_metrics_buffer()

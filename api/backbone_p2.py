@@ -160,6 +160,7 @@ def build_p2_router(
     def reconcile_usage(
         date_utc: Optional[str] = Query(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$"),
         drift_threshold: float = Query(default=0.05, ge=0.0, le=1.0),
+        scope: Literal["backbone", "all"] = Query(default="backbone"),
     ):
         try:
             validated_date = validate_date_utc(date_utc)
@@ -169,6 +170,7 @@ def build_p2_router(
         return storage.get_backbone_reconcile(
             date_utc=validated_date,
             drift_threshold=drift_threshold,
+            scope=scope,
         )
 
     return router

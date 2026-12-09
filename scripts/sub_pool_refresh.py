@@ -81,9 +81,9 @@ def backup_with_rotation():
     _bwr(BACKUP_DIR, (CFG, NODES), KEEP_BACKUPS)
 
 def _restart_services():
-    # 2026-11-28 P0: 统一走 refresh_common (容器 supervisorctl / 主机 systemctl)
-    from refresh_common import restart_services
-    restart_services()
+    # 2026-12-09: 仅重启 dynamic-sub-bridge + 热重载 core 配置, 避免断开 :9101 活跃连接
+    from refresh_common import apply_dynamic_refresh
+    return apply_dynamic_refresh()
 
 def _count_listeners(ports):
     # 2026-11-28 P0: /proc 直读代替 ss 命令 (容器无 iproute2), 统一实现

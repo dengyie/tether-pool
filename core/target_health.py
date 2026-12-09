@@ -11,6 +11,7 @@ core/target_health.py - Destination-class health tracking for gateway steering
 """
 
 import ipaddress
+import random
 import time
 import urllib.parse
 from typing import Dict, Optional, Set, Tuple
@@ -94,10 +95,13 @@ class TargetHealthTracker:
     # 类 ~= 25-30s/轮), 而判决本身在连败后已高度稳定。
     RECHECK_BASE_SECONDS = 900.0
     RECHECK_MAX_SECONDS = 1800.0
+    RECHECK_JITTER_RATIO = 0.20
 
     def __init__(self, bad_streak: int = 2, bad_ttl_seconds: float = 300.0,
-                 state_path: Optional[str] = None):
+                 state_path: Optional[str] = None, recheck_jitter: Optional[float] = None):
         self.bad_streak = max(1, bad_streak)
+        jitter = self.RECHECK_JITTER_RATIO if recheck_jitter is None else float(recheck_jitter)
+        self.recheck_jitter = max(0.0, min(0.5, jitter))
         # TTL 自适应基线 (2026-11-18): 棘轮只放宽会把一次偶发慢轮 (456 节点 ×
         # 3 类, 轮长 500s+) 的 TTL 永久钉在 ~750s, 节点恢复后坏记录多滞留一轮
         # 才过期 -> 恢复慢。允许回落到初始基线之下限: 至少覆盖配置值。
@@ -188,6 +192,11 @@ class TargetHealthTracker:
                     self.RECHECK_BASE_SECONDS * (2 ** (streak - self.bad_streak)),
                     self.RECHECK_MAX_SECONDS,
                 )
+                if self.recheck_jitter > 0.0:
+                    backoff = max(
+                        60.0,
+                        backoff * random.uniform(1.0 - self.recheck_jitter, 1.0 + self.recheck_jitter),
+                    )
                 entry["next_probe_at"] = now + backoff
                 # 判决 hold 到重检时刻: 不探测也继续排除, 防"暂停探活 = 放行坏节点"
                 entry["hold_until"] = entry["next_probe_at"]

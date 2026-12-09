@@ -21,7 +21,7 @@ import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, Optional
 
 _REPO_ROOT = str(Path(__file__).resolve().parent.parent)
 if _REPO_ROOT not in sys.path:
@@ -124,6 +124,84 @@ def restart_services():
         subprocess.run(["supervisorctl", "restart",
                         DYNAMIC_BRIDGE_UNIT, CORE_UNIT],
                        check=False, timeout=120)
+
+
+def restart_bridge_only():
+    """Restart only the dynamic-sub mihomo bridge (keeps ip-pool-core running)."""
+    import subprocess
+    if os.path.isdir("/run/systemd/system"):
+        subprocess.run(["systemctl", "restart", f"{DYNAMIC_BRIDGE_UNIT}.service"],
+                       check=False, timeout=120)
+    else:
+        subprocess.run(["supervisorctl", "restart", DYNAMIC_BRIDGE_UNIT],
+                       check=False, timeout=120)
+
+
+def _restart_core_only():
+    import subprocess
+    if os.path.isdir("/run/systemd/system"):
+        subprocess.run(["systemctl", "restart", f"{CORE_UNIT}.service"],
+                       check=False, timeout=120)
+    else:
+        subprocess.run(["supervisorctl", "restart", CORE_UNIT],
+                       check=False, timeout=120)
+
+
+def reload_core_config(
+    api_base: Optional[str] = None,
+    token: Optional[str] = None,
+    timeout: float = 15.0,
+) -> bool:
+    """Hot-reload nodes.yaml on ip-pool-core via POST /v1/config/reload (pure stdlib)."""
+    import urllib.error
+    import urllib.request
+
+    base = (
+        api_base
+        if api_base is not None
+        else (os.environ.get("IP_POOL_API_BASE") or "http://127.0.0.1:9100")
+    ).strip().rstrip("/")
+    tok = (
+        token
+        if token is not None
+        else (
+            (os.environ.get("IP_POOL_API_TOKEN") or "").strip()
+            or (os.environ.get("IP_POOL_ADMIN_TOKEN") or "").strip()
+        )
+    ).strip()
+    if not tok:
+        print("[reload] skipped: IP_POOL_API_TOKEN/IP_POOL_ADMIN_TOKEN not set", file=sys.stderr)
+        return False
+    req = urllib.request.Request(
+        f"{base}/v1/config/reload",
+        data=b"",
+        headers={"Authorization": f"Bearer {tok}", "Accept": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            status = getattr(resp, "status", 200)
+            raw = resp.read()
+        data = json.loads(raw.decode("utf-8")) if raw else {}
+        if status == 200 and isinstance(data, dict) and data.get("reloaded") is True:
+            print(f"[reload] ip-pool-core config hot-reloaded (nodes_loaded={data.get('nodes_loaded')})")
+            return True
+        print(f"[reload] warning: /v1/config/reload unexpected response status={status} body={data!r}",
+              file=sys.stderr)
+        return False
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        print(f"[reload] warning: POST {base}/v1/config/reload failed ({exc}); falling back to core restart",
+              file=sys.stderr)
+        return False
+
+
+def apply_dynamic_refresh() -> str:
+    """Restart dynamic bridge and hot-reload core config; fall back to core restart on failure."""
+    restart_bridge_only()
+    if reload_core_config():
+        return "hot_reload"
+    _restart_core_only()
+    return "core_restarted"
 
 
 def count_listeners(ports) -> int:
