@@ -179,6 +179,28 @@ def test_node_pipeline_monkeypatches_propagate_to_split_ports(tmp_path, monkeypa
     assert ports == [11056, 11057]
 
 
+def test_pipeline_ports_tolerates_non_dict_groups(monkeypatch):
+    """manifest.groups 允许出现列表型元数据 (extra_listeners) 与 None 占位
+    (2026-12-10 socksshare 现场): 旧实现 g.get() 直接 AttributeError, 整条
+    import/check 链崩。列表型还须把其中 listener 端口并入 blocked, 否则端口
+    重复分配。"""
+    import scripts.node_pipeline as np_pkg
+
+    monkeypatch.setattr(np_pkg, "RESERVED_INFRA_PORTS", frozenset())
+    monkeypatch.setattr(np_pkg, "EASYTIER_CONFIG_PATH", None)
+    monkeypatch.setattr(np_pkg, "_is_localhost_port_busy", lambda p: False)
+
+    manifest = {"groups": {
+        "g1": {"bridge_ports": {"realized": "11001-11002"}, "tether_seq_start": 7},
+        "extra_listeners": [{"port": 11003}, {"port": "11004"}, {"nope": 1}],
+        "empty": None,
+    }}
+    blocked = np_pkg.collect_blocked_ports(manifest)
+    assert {11001, 11002, 11003, 11004} <= blocked
+    # seq 计算不得因非 dict 组崩溃
+    assert np_pkg.next_free_seq({"nodes": []}, manifest) == 8
+
+
 # ---------------------------------------------------------------- dual-mode subprocess import
 
 def test_subprocess_dual_import_modes():

@@ -476,7 +476,7 @@ def cmd_check(args):
 
     # Verge 侧依赖惰性拉取: 全 standalone/mesh 环境无 Verge 也必须能跑 check;
     # 有受管组但 Verge 不可达时降级为 L2/L4 DRIFT(语义正确), 不再直接崩溃。
-    has_verge_groups = any(group_kind(g) == "verge" for g in manifest["groups"].values())
+    has_verge_groups = any(group_kind(g) == "verge" for g in manifest["groups"].values() if isinstance(g, dict))
     script = None
     if has_verge_groups:
         try:
@@ -493,6 +493,8 @@ def cmd_check(args):
     live_names = set(px.keys())
 
     for gname, group in manifest["groups"].items():
+        if not isinstance(group, dict):
+            continue
         log(f"\n== 组 {gname} ==")
         kind = group_kind(group)
         standalone = kind == "standalone"

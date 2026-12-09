@@ -195,7 +195,7 @@ def gen_main_call_js(manifest: dict, *, _group_kind_fn=None) -> str:
     kind_fn = group_kind if _group_kind_fn is None else _group_kind_fn
     calls = "\n".join(
         f"  ensureNPGroup_{gname}(config);" for gname, g in manifest["groups"].items()
-        if kind_fn(g) == "verge")
+        if isinstance(g, dict) and kind_fn(g) == "verge")
     return f"""{MAIN_BEGIN.format()}
   // 节点流水线: 所有受管组(节点注入/中转/url-test)统一入口。
 {calls}

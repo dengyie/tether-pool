@@ -101,6 +101,17 @@ def collect_blocked_ports(
     for gname, g in (manifest.get("groups") or {}).items():
         if exclude_group and gname == exclude_group:
             continue
+        if isinstance(g, list):
+            # extra_listeners 等非组元数据列表: 其 listener 端口同样不可分配
+            for item in g:
+                if isinstance(item, dict) and item.get("port"):
+                    try:
+                        blocked.add(int(item["port"]))
+                    except (TypeError, ValueError):
+                        pass
+            continue
+        if not isinstance(g, dict):
+            continue
         bp = g.get("bridge_ports") or {}
         for key in ("declared", "realized"):
             val = str(bp.get(key) or "").strip()
@@ -192,5 +203,6 @@ def next_free_seq(nodes_yaml: dict, manifest: dict) -> int:
     seqs = [int(m.group(1)) for n in nodes_yaml.get("nodes", [])
             if (m := re.match(r"clash-(\d+)-", str(n.get("name", ""))))]
     for g in manifest["groups"].values():
-        seqs.append(int(g.get("tether_seq_start", 0)))
+        if isinstance(g, dict):
+            seqs.append(int(g.get("tether_seq_start", 0)))
     return (max(seqs) + 1) if seqs else 52
