@@ -13,7 +13,11 @@ from fastapi import APIRouter, Query
 from fastapi.responses import PlainTextResponse
 
 from api import clash_export_cache
-from core.export_selector import export_score as _selector_export_score, fault_domain_of
+from core.export_selector import (
+    SelectionConfig,
+    export_score as _selector_export_score,
+    fault_domain_of,
+)
 from core.models import ProxyNode
 
 # Clash 客户端订阅导出 (2026-12-03, mihomo-suite ip-pool-import.py 消费):
@@ -25,9 +29,17 @@ from core.models import ProxyNode
 # 自行维护, clash 订阅只看 延迟+稳定性+出口验真-欺诈 (归一化 0-100, 见
 # IPQualityEvaluator.export_score)。池内 quality_score (含 provenance) 仅供
 # 分池/绑定消费, 两套分数严禁混用。
-_EXPORT_CLASH_DEFAULT_LIMIT = 30
+_EXPORT_CLASH_DEFAULT_LIMIT = SelectionConfig.limit
 _EXPORT_CLASH_MAX_LIMIT = 100
-_EXPORT_CLASH_DEFAULT_MIN_SCORE = 70
+# 2026-12-10 §114 (用户口径): 70 -> 65。export_score 把延迟量化成档 —— <=700ms 得
+# 83, 700ms~5s 一律 67; 70 这个门槛正好卡在 83/67 档之间, 于是所有海外节点 (到
+# tebi 的 RTT 就 >700ms) 永远不可导出, 按 region 拉取 (region=us-east 等) 恒为
+# 0 成员。65 只放开 67 档: 83 档的排序与成员完全不变, 全局 limit=30 名单仍按
+# score 排序, 不会膨胀; 实际变化只落在按 region 过滤的消费方。
+# 单源约定: 该值与 SelectionConfig.min_score 必须一致 (clash_export_cache.DEFAULT_KEY
+# 也由它派生), 因此这里直接取 dataclass 默认值, 不再重复字面量 —— 重复字面量
+# 正是缓存键与路由默认值分裂的原因。
+_EXPORT_CLASH_DEFAULT_MIN_SCORE = SelectionConfig.min_score
 
 
 def _encode_pinned_node(name: str) -> str:

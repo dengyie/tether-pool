@@ -40,7 +40,15 @@ _MAX_CACHED_KEYS = 16
 # matters if the sweep loop stalls, and then the DB is still the best truth.
 _FALLBACK_TTL_SECONDS = 600.0
 
-DEFAULT_KEY: Tuple[int, int, Optional[str]] = (30, 70, None)
+# Default generation key. Derived from the policy dataclass on purpose: this used
+# to be a hardcoded `(30, 70, None)` while the route default moved to 65 (§114),
+# which silently split the cache into two keys — the sweep built (30, 70, None)
+# and every request built (30, 65, None), so the served generation had no
+# previous membership (hysteresis off, newcomers always 0) and the sweep-end
+# refresh was thrown away.
+DEFAULT_KEY: Tuple[int, int, Optional[str]] = (
+    int(SelectionConfig.limit), int(SelectionConfig.min_score), None,
+)
 
 
 @dataclass
@@ -113,7 +121,12 @@ def _prev_names(state: Any, key: Tuple[int, int, Optional[str]]) -> Tuple[str, .
     return entry.selection.names if entry else ()
 
 
-def _record_metrics(state: Any, selection: Selection, trigger: str) -> None:
+def _record_metrics(
+    state: Any,
+    selection: Selection,
+    trigger: str,
+    key: Tuple[int, int, Optional[str]],
+) -> None:
     """Emit generation counters/gauges. Best-effort: metrics must never break export."""
     storage = getattr(state, "storage", None)
     if storage is None:
@@ -123,6 +136,13 @@ def _record_metrics(state: Any, selection: Selection, trigger: str) -> None:
             ("ip_pool_export_generation_total", {"trigger": trigger}, 1.0),
             ("ip_pool_export_newcomers_total", {}, float(selection.newcomers)),
         ])
+        # The unlabelled gauges describe the *default* export — the generation the
+        # probe sweep refreshes. A caller-driven filtered generation (region= /
+        # min_score= / limit=) would overwrite them with a much smaller set and
+        # leave the value unreadable, so only the default key may write them
+        # (§114 review P2-2). Filtered rebuilds still bump the counters above.
+        if key != DEFAULT_KEY:
+            return
         gauges = {
             "ip_pool_export_members": len(selection.nodes),
             "ip_pool_export_eligible": selection.eligible,
@@ -171,7 +191,7 @@ def _rebuild(
         selection.newcomers, selection.fd_max,
         selection.composition.get("ipv4_capable", 0), selection.membership_hash,
     )
-    _record_metrics(state, selection, trigger)
+    _record_metrics(state, selection, trigger, key)
     return entry
 
 

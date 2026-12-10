@@ -75,24 +75,46 @@ def test_export_clash_ignores_provenance_quality_score(client):
     # 2026-12-04 口径: quality_score (含 provenance) 不参与门槛与排序。
     # 自建高分 (quality_score=95) 但延迟烂 vs 第三方低分 (55) 但 RTT 快:
     # 导出只看 export_score -> 快的进, quality_score 95 的出局。
+    # min_score 显式钉 70: 默认已按 §114 降到 65, 而 67 档（这里慢节点的分数）
+    # 在新默认下本就可导出; 本测考的是 provenance 是否参与, 不是默认门槛。
     _seed(
         _node("selfhosted-slow", "10.0.0.1", 1000, 95, latency_ms=2000),   # (10+20+10)/60=67
         _node("thirdparty-fast", "10.0.0.2", 1001, 55, latency_ms=100),    # (30+20+10)/60=100
     )
-    data = client.get("/v1/export/clash").json()
+    data = client.get("/v1/export/clash", params={"min_score": 70}).json()
     assert [p["name"] for p in data["proxies"]] == ["thirdparty-fast"]
     assert data["proxies"][0]["score"] == 100
 
 
 def test_export_clash_only_healthy_and_min_score(client):
     _seed(
-        _node("low", "10.0.0.1", 1000, 69, latency_ms=2000),               # 67 below default 70
+        _node("low", "10.0.0.1", 1000, 69, latency_ms=2000),               # 67
         _node("unhealthy", "10.0.0.2", 1000, 95, status=HealthStatus.DEAD.value),
         _node("ok", "10.0.0.3", 1000, 70, latency_ms=200),                 # 92
     )
-    data = client.get("/v1/export/clash").json()
+    data = client.get("/v1/export/clash", params={"min_score": 70}).json()
     names = [p["name"] for p in data["proxies"]]
     assert names == ["ok"]
+
+
+def test_export_clash_default_min_score_admits_overseas_band(client):
+    """§114: 默认 65 —— 67 档 (海外节点) 可导出, 但 50 档仍被挡。
+
+    70 曾卡在 83/67 两档之间, 导致所有海外节点 (到 tebi 的 RTT 必 >700ms)
+    无法导出, `region=us-east` 在生产上恒为空。
+    """
+    _seed(
+        _node("home", "10.0.0.1", 1000, 80, latency_ms=200),               # 92
+        _node("overseas", "10.0.0.2", 1001, 80, region="us-east", latency_ms=2000),  # 67
+        _node("hopeless", "10.0.0.3", 1002, 80, latency_ms=6000),          # 50
+    )
+    data = client.get("/v1/export/clash").json()
+    assert [p["name"] for p in data["proxies"]] == ["home", "overseas"]
+    assert data["total_qualified"] == 2
+
+    # The §114 motivation: region-scoped pulls are no longer empty.
+    east = client.get("/v1/export/clash", params={"region": "us-east"}).json()
+    assert [p["name"] for p in east["proxies"]] == ["overseas"]
 
 
 def test_export_clash_min_score_query_override(client):
@@ -350,6 +372,39 @@ def test_export_clash_generation_metrics_rendered(client):
     assert "ip_pool_export_eligible" in text
     assert 'ip_pool_export_generation_total{trigger="cold"}' in text
     assert "ip_pool_export_newcomers_total" in text
+
+
+def test_export_clash_filtered_generation_does_not_overwrite_default_gauges(client):
+    """§114 P2-2: 无 label 的 gauge 描述的是 sweep 刷新的默认代际。
+
+    带 region/min_score/limit 的过滤请求会自建代际、成员少得多；若它也写这些
+    gauge，`ip_pool_export_members` 就会在默认值与被过滤的小集合之间跳动，
+    值班时无从判断当前值对应哪组参数。过滤代际仍递增带 trigger 的 counter，
+    但不得覆盖默认代际的无 label gauge。
+    """
+    _seed(
+        _node("home", "10.15.0.1", 1080, 80, latency_ms=200),                     # 92
+        _node("east1", "10.15.0.2", 1081, 80, region="us-east", latency_ms=2000),  # 67
+        _node("east2", "10.15.0.3", 1082, 80, region="us-east", latency_ms=2000),  # 67
+    )
+
+    def _gauge(name):
+        for m in api.server.storage.get_runtime_metrics():
+            if m["name"] == name and m["labels"] == {}:
+                return m["value"]
+        return None
+
+    default = client.get("/v1/export/clash").json()
+    assert default["count"] == 3
+    assert _gauge("ip_pool_export_members") == 3
+    assert _gauge("ip_pool_export_eligible") == 3
+
+    # A region-scoped pull builds its own generation (2 members); it must not
+    # clobber the default generation's gauge with the smaller value.
+    east = client.get("/v1/export/clash", params={"region": "us-east"}).json()
+    assert east["count"] == 2
+    assert _gauge("ip_pool_export_members") == 3
+    assert _gauge("ip_pool_export_eligible") == 3
 
 
 def test_list_nodes_by_names_returns_only_requested(storage):

@@ -204,13 +204,17 @@ def test_smoothed_latency_disqualifies_a_one_lucky_probe():
     """§110: 生产实测 sub-892 末次 362ms / 中位 1198ms 仍然在导出名单里。
 
     A single fast sample must not buy an export slot for a node that is normally
-    over a second: it scores 67 on the smoothed value (< min_score 70) and drops
-    out, which is both the quality fix and the churn fix (it used to enter on the
-    lucky probe and leave on the next slow one).
+    over a second: it scores 67 on the smoothed value and drops out under the
+    §110-era threshold of 70, which is both the quality fix and the churn fix
+    (it used to enter on the lucky probe and leave on the next slow one).
+
+    Threshold pinned explicitly at 70: the §114 default is now 65, so the 67
+    band is admissible again and the default would no longer express §110's
+    point — the smoothing must disqualify this node *at any* threshold above 67.
     """
     lucky = _n("lucky", latency=362, latency_ewma=1198)
     steady = _n("steady", latency=362)
-    sel = select_nodes([lucky, steady], SelectionConfig(limit=5))
+    sel = select_nodes([lucky, steady], SelectionConfig(limit=5, min_score=70))
 
     assert effective_latency(lucky) == 1198
     assert export_score(lucky) == 67
@@ -260,13 +264,40 @@ def test_first_generation_has_no_newcomer_budget():
 
 def test_min_score_region_and_eligible_stats():
     ok = _n("ok", latency=200, region="us-west")
-    low = _n("low", latency=2000)          # 67 below default min_score 70
+    low = _n("low", latency=2000)          # 67, below an explicit min_score 70
     jp = _n("jp", region="tokyo", latency=200)
 
-    sel = select_nodes([ok, low, jp], SelectionConfig(limit=30, region="us-west"))
+    # min_score pinned at 70 on purpose: this test is about the filter machinery
+    # and the region predicate, not about which number ships as the default
+    # (§114 moved the default to 65; see test_default_min_score_admits_67_band).
+    sel = select_nodes([ok, low, jp], SelectionConfig(limit=30, min_score=70,
+                                                      region="us-west"))
     assert _names(sel) == ["ok"]
     assert sel.eligible == 1
     assert sel.qualified == 1
+
+
+def test_default_min_score_admits_67_band():
+    """§114 (2026-12-10, 用户口径): 默认 min_score 65 —— 67 档 (海外节点) 可导出。
+
+    70 fell exactly between the two latency buckets (<=700ms -> 83, 700ms~5s ->
+    67), so every overseas node (RTT to tebi is necessarily >700ms) scored 67 and
+    was excluded; `region=us-east` returned 0 members on production. 65 admits
+    the 67 band only: the 83 band's membership and order are untouched.
+    """
+    ok = _n("ok", latency=500)              # <=700ms band -> 83
+    overseas = _n("overseas", latency=2000)  # 67 band
+    hopeless = _n("hopeless", latency=6000)  # 50, still below the default
+
+    sel = select_nodes([ok, overseas, hopeless], SelectionConfig(limit=30))
+    assert SelectionConfig.min_score == 65
+    assert export_score(ok) == 83
+    assert export_score(overseas) == 67
+    assert export_score(hopeless) == 50
+    # Quality order: 83 first, then 67; the 50 node stays out at the new default.
+    assert _names(sel) == ["ok", "overseas"]
+    assert sel.eligible == 2
+    assert sel.qualified == 2
 
 
 def test_non_servable_statuses_never_selected():

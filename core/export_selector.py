@@ -52,10 +52,13 @@ _SERVABLE_STATUSES = frozenset({"healthy"})
 
 @dataclass(frozen=True)
 class SelectionConfig:
-    """Policy knobs. Defaults are the production values from §108."""
+    """Policy knobs. Defaults are the production values from §108/§114."""
 
     limit: int = 30
-    min_score: int = 70
+    # §114 (2026-12-10, 用户口径): 70 -> 65。export_score 的延迟档位是
+    # <=700ms=83 / 700ms~5s=67, 70 卡在两档之间, 海外节点 (RTT 必 >700ms) 一律
+    # 不可导出, region 过滤恒空。65 仅放开 67 档, 83 档成员与排序不变。
+    min_score: int = 65
     region: Optional[str] = None
     exclude_cn: bool = True
     fault_domain_cap: int = 8
@@ -86,13 +89,20 @@ def effective_latency(node: ProxyNode) -> Optional[float]:
     """Latency the export should rank on: the prober's EWMA when there is one.
 
     §110 (2026-12-10): a single probe sample swings by hundreds of ms on this
-    pool's tail, and `export_score` quantises latency into buckets with
-    `min_score` falling exactly between the 700 ms bucket (20 pts -> 83) and the
-    next one (10 pts -> 67). Measured on production: 6 of 30 exported members
-    were there only because one probe came back fast (e.g. last 362 ms, median
-    1198 ms), and 55 of 1387 healthy nodes flipped eligibility purely by
+    pool's tail, and `export_score` quantises latency into buckets: the <=700 ms
+    bucket scores 83 and the 700 ms~5 s bucket scores 67. At §110 time `min_score`
+    was 70, i.e. exactly between those two buckets, so a node could win or lose
+    eligibility on one lucky/slow probe. Measured on production: 6 of 30 exported
+    members were there only because one probe came back fast (e.g. last 362 ms,
+    median 1198 ms), and 55 of 1387 healthy nodes flipped eligibility purely by
     estimator choice. They enter on a lucky sample and leave on the next slow
     one — both a quality defect and the remaining churn engine after §109.
+
+    §114 lowered `min_score` to 65, so both buckets are now admissible and the
+    smoothing no longer flips a node in/out of the export at the threshold. It
+    still matters: it decides the *rank* inside the payload (score band, then
+    latency) and keeps the reported score honest — a node that is normally over
+    a second must not be ranked as a sub-400 ms one.
 
     Falls back to the last sample when the node has no EWMA yet (rows written
     before this column existed, or a node whose first probe has not been
