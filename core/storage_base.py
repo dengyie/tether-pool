@@ -653,7 +653,8 @@ class StorageBase:
                     FROM leases l
                     JOIN nodes n ON l.node_name = n.name
                     WHERE NOT EXISTS (
-                        SELECT 1 FROM account_allocations a WHERE a.account_id = l.account_id
+                        SELECT 1 FROM account_allocations a
+                        WHERE a.service = 'default' AND a.account_id = l.account_id
                     )
                     ON CONFLICT(service, account_id) DO NOTHING
                 """)

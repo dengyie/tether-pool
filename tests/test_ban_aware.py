@@ -838,24 +838,33 @@ def test_cooldown_param_validated(storage):
 
 
 def test_settings_block_honored(monkeypatch, tmp_path):
-    """#6: nodes.yaml settings 块在 env 未设时生效; env 显式值优先。"""
+    """YAML settings are applied without polluting env; explicit env wins."""
     import api.server as api
     cfg = tmp_path / "nodes.yaml"
     cfg.write_text(
         "version: '1.0'\n"
         "settings:\n"
         "  probe_interval_seconds: 777\n"
+        "  probe_timeout_seconds: 0.25\n"
         "  probe_concurrency: 9\n"
         "nodes: []\n"
     )
     monkeypatch.setattr(api, "CONFIG_FILE", str(cfg))
-    monkeypatch.delenv("IP_POOL_PROBE_INTERVAL", raising=False)
-    monkeypatch.delenv("IP_POOL_PROBE_CONCURRENCY", raising=False)
-    api._apply_config_settings({"settings": {"probe_interval_seconds": 777, "probe_concurrency": 9}})
-    assert os.environ["IP_POOL_PROBE_INTERVAL"] == "777"
+    for key in ("IP_POOL_PROBE_INTERVAL", "IP_POOL_PROBE_TIMEOUT", "IP_POOL_PROBE_CONCURRENCY"):
+        monkeypatch.delenv(key, raising=False)
+
+    api._apply_config_settings({"settings": {
+        "probe_interval_seconds": 777,
+        "probe_timeout_seconds": 0.25,
+        "probe_concurrency": 9,
+    }})
+    assert "IP_POOL_PROBE_INTERVAL" not in os.environ
+    assert "IP_POOL_PROBE_TIMEOUT" not in os.environ
     assert api.PROBE_INTERVAL_SECONDS == 777
+    assert api.prober.timeout == 0.25
     assert api.PROBE_CONCURRENCY == 9
-    # env 显式覆盖优先
+
+    # Explicit env keeps precedence over YAML.
     monkeypatch.setenv("IP_POOL_PROBE_CONCURRENCY", "55")
     api._apply_config_settings({"settings": {"probe_concurrency": 9}})
     assert api.PROBE_CONCURRENCY == 55

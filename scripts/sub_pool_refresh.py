@@ -16,9 +16,9 @@ import base64, fcntl, json, re, socket, subprocess, sys, time, urllib.request, u
 from pathlib import Path
 
 try:
-    from refresh_common import yaml_safe_dump, yaml_safe_load
+    from refresh_common import clash_subscription_headers, yaml_safe_dump, yaml_safe_load
 except ImportError:  # pragma: no cover
-    from scripts.refresh_common import yaml_safe_dump, yaml_safe_load
+    from scripts.refresh_common import clash_subscription_headers, yaml_safe_dump, yaml_safe_load
 
 # 订阅侧拒绝的分层 (2026-11-19 review): 410/404 = 链接冻结/失效, 重试只会
 # 加重风控或纯浪费; 401/403 = 鉴权/风控拒绝, 重试有害; 429 = 限速, 语义是
@@ -273,6 +273,28 @@ def redact_secrets(text):
     return _URL_RE.sub(_mask_url, s)
 
 
+def _raise_on_subscription_error(raw):
+    """Reject provider error payloads before Base64/YAML parsing can hide them."""
+    text = str(raw or "")
+    compact = re.sub(r"\s+", " ", text).strip()
+    if not compact:
+        return
+    lower = compact.lower()
+    markers = ("token is error", "token error", "invalid token", "token expired")
+    if any(marker in lower for marker in markers):
+        raise PermanentSubError(redact_secrets(compact[:240]))
+    try:
+        payload = json.loads(compact)
+    except (TypeError, ValueError):
+        return
+    if not isinstance(payload, dict):
+        return
+    status = str(payload.get("status") or "").lower()
+    message = str(payload.get("message") or payload.get("error") or "")
+    if status in {"fail", "error", "failed"} and message:
+        raise PermanentSubError(redact_secrets(message[:240]))
+
+
 def _b64_decode_loose(s: str) -> bytes:
     """宽松 Base64 解码: 允许末尾无 padding / 夹带换行空白。生产订阅是纯
     b64 字符串, 但测试样本与部分机场会在 JSON 里插 \\n, 统一归一化。"""
@@ -521,9 +543,9 @@ def fetch_and_parse(url):
     remaining = 2  # 首次之外的重试预算
     while True:
         try:
-            req = urllib.request.Request(url, headers={
-                "User-Agent": "clash-verge/1.6.6", "Accept": "*/*"})
+            req = urllib.request.Request(url, headers=clash_subscription_headers())
             raw = urllib.request.urlopen(req, timeout=30).read().decode("utf-8", "replace")
+            _raise_on_subscription_error(raw)
             # 2026-11-23 SUB11/12: 机场按 UA 也可能返回 Base64 URI 列表 (实测
             # clash-verge UA 仍给 base64) —— yaml 解析前先嗅探, URI 格式走专用
             # 解析器 (trojan/hysteria2/vless -> Clash proxies)。
@@ -543,6 +565,8 @@ def fetch_and_parse(url):
             if retries == 0:
                 raise err from e
             remaining = min(remaining, retries)
+        except PermanentSubError:
+            raise
         except Exception as e:
             err = e
         if remaining <= 0:

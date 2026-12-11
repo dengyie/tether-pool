@@ -30,6 +30,11 @@ if _REPO_ROOT not in sys.path:
 from core.yaml_util import yaml_safe_dump, yaml_safe_load  # noqa: E402, F401
 
 
+def clash_subscription_headers():
+    """Return the stable request headers expected by Clash subscription endpoints."""
+    return {"User-Agent": "clash-verge/1.6.6", "Accept": "*/*"}
+
+
 def unbool_proxies(proxies):
     """YAML 1.1 陷阱: 凭据恰为 no/yes/on/off/y/n 时被 load 成 bool, dump 后变
     true/false 损坏凭据 (且匹配逻辑恒判"变更")。回退为字符串原值。"""
@@ -119,11 +124,11 @@ def restart_services():
     if os.path.isdir("/run/systemd/system"):
         subprocess.run(["systemctl", "restart",
                         f"{DYNAMIC_BRIDGE_UNIT}.service", f"{CORE_UNIT}.service"],
-                       check=False, timeout=120)
+                       check=True, timeout=120)
     else:
         subprocess.run(["supervisorctl", "restart",
                         DYNAMIC_BRIDGE_UNIT, CORE_UNIT],
-                       check=False, timeout=120)
+                       check=True, timeout=120)
 
 
 def restart_bridge_only():
@@ -131,20 +136,20 @@ def restart_bridge_only():
     import subprocess
     if os.path.isdir("/run/systemd/system"):
         subprocess.run(["systemctl", "restart", f"{DYNAMIC_BRIDGE_UNIT}.service"],
-                       check=False, timeout=120)
+                       check=True, timeout=120)
     else:
         subprocess.run(["supervisorctl", "restart", DYNAMIC_BRIDGE_UNIT],
-                       check=False, timeout=120)
+                       check=True, timeout=120)
 
 
 def _restart_core_only():
     import subprocess
     if os.path.isdir("/run/systemd/system"):
         subprocess.run(["systemctl", "restart", f"{CORE_UNIT}.service"],
-                       check=False, timeout=120)
+                       check=True, timeout=120)
     else:
         subprocess.run(["supervisorctl", "restart", CORE_UNIT],
-                       check=False, timeout=120)
+                       check=True, timeout=120)
 
 
 def reload_core_config(
