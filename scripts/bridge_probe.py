@@ -27,6 +27,9 @@ from pathlib import Path
 from typing import Dict, Optional, Set, Tuple
 
 MIHOMO_BIN = "/opt/ip-pool/bin/mihomo"
+SOCKS_CONNECT_TIMEOUT = 10.0
+SOCKS_READ_TIMEOUT = 10.0
+HTTP_READ_TIMEOUT = 6.0
 
 PROBE_POOL_SEGMENTS: Dict[str, Tuple[int, int]] = {
     "sub": (61001, 64999),
@@ -245,6 +248,33 @@ def _numeric_like_strings(obj):
     return obj
 
 
+def _probe_socket(s):
+    """Run the SOCKS + ip-api probe with bounded reads at every stage."""
+    # create_connection() only bounds connect(); without a read timeout, a
+    # half-open upstream can park this worker forever during SOCKS negotiation.
+    s.settimeout(SOCKS_READ_TIMEOUT)
+    s.sendall(b"\x05\x01\x00")
+    if s.recv(2) != b"\x05\x00":
+        return None
+    ipb = bytes(int(x) for x in "208.95.112.1".split("."))
+    s.sendall(b"\x05\x01\x00\x01" + ipb + b"\x00\x50")
+    if s.recv(10)[1] != 0:
+        return None
+    s.sendall(b"GET /json HTTP/1.0\r\nHost: ip-api.com\r\n\r\n")
+    s.settimeout(HTTP_READ_TIMEOUT)
+    data = b""
+    while True:
+        c = s.recv(4096)
+        if not c:
+            break
+        data += c
+        if len(data) > 8192:
+            break
+    body = data.split(b"\r\n\r\n", 1)[1] if b"\r\n\r\n" in data else b""
+    j = json.loads(body)
+    return (j["query"], j.get("countryCode") or None) if j.get("query") else None
+
+
 def probe_via_listeners(
     proxies,
     probe_pool: int,
@@ -340,28 +370,12 @@ def probe_via_listeners(
         i, p = i_p
         try:
             with _sems[_sem_key(p)]:
-                s = socket.create_connection(("127.0.0.1", probe_pool + i), timeout=10)
-                s.sendall(b"\x05\x01\x00")
-                if s.recv(2) != b"\x05\x00":
-                    return None
-                ipb = bytes(int(x) for x in "208.95.112.1".split("."))
-                s.sendall(b"\x05\x01\x00\x01" + ipb + b"\x00\x50")
-                if s.recv(10)[1] != 0:
-                    return None
-                s.sendall(b"GET /json HTTP/1.0\r\nHost: ip-api.com\r\n\r\n")
-                s.settimeout(6)
-                data = b""
-                while True:
-                    c = s.recv(4096)
-                    if not c:
-                        break
-                    data += c
-                    if len(data) > 8192:
-                        break
-                body = data.split(b"\r\n\r\n", 1)[1] if b"\r\n\r\n" in data else b""
-                j = json.loads(body)
-                if j.get("query"):
-                    return (i, p, j["query"], j.get("countryCode") or None)
+                s = socket.create_connection(
+                    ("127.0.0.1", probe_pool + i), timeout=SOCKS_CONNECT_TIMEOUT)
+                result = _probe_socket(s)
+                if result:
+                    ip, country_code = result
+                    return (i, p, ip, country_code)
         except Exception:
             return None
         return None

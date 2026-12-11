@@ -1,8 +1,10 @@
 """tests/test_bridge_probe_isolation.py - 探活段隔离与 /proc/net/tcp 回退探测单测。"""
 import inspect
 import os
+import socket
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
@@ -188,3 +190,22 @@ def test_probe_via_listeners_fails_fast_when_proc_reports_occupied_port(monkeypa
     assert got == []
     assert popen_called == []
     assert run_cmds == [["ss", "-tlnp"]]
+
+
+def test_probe_socket_has_timeout_during_socks_handshake(monkeypatch):
+    """A half-open SOCKS upstream must not park a refresh worker forever."""
+    client, server = socket.socketpair()
+    monkeypatch.setattr(bridge_probe, "SOCKS_READ_TIMEOUT", 0.05)
+
+    def run_probe():
+        try:
+            bridge_probe._probe_socket(client)
+        except socket.timeout:
+            pass
+
+    worker = threading.Thread(target=run_probe, daemon=True)
+    worker.start()
+    worker.join(timeout=0.5)
+    client.close()
+    server.close()
+    assert not worker.is_alive()
