@@ -10,6 +10,7 @@ this module's state dynamically so runtime config reloads and test monkeypatches
 """
 
 import asyncio
+import logging
 import os
 import sys
 import threading
@@ -21,6 +22,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
 from api import auth, lifecycle, routes_allocation, routes_export
+from api.access_log import RedactQueryTokenFilter
 from api.auth import ADMIN_PATH_PREFIXES, AUTH_COOKIE_NAME
 from api.backbone import build_router, make_auth_dependency
 from api.backbone_p2 import build_p2_router
@@ -209,9 +211,20 @@ def _resolve_ban_node(report: BanReportRequest) -> ProxyNode:
     return routes_allocation._resolve_ban_node(_STATE, report)
 
 
+def configure_access_log_redaction() -> None:
+    """Attach RedactQueryTokenFilter to uvicorn.access even without --log-config."""
+    access_logger = logging.getLogger("uvicorn.access")
+    if not any(isinstance(f, RedactQueryTokenFilter) for f in access_logger.filters):
+        access_logger.addFilter(RedactQueryTokenFilter())
+    for handler in access_logger.handlers:
+        if not any(isinstance(f, RedactQueryTokenFilter) for f in handler.filters):
+            handler.addFilter(RedactQueryTokenFilter())
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global embedded_gateway
+    configure_access_log_redaction()
     # 2026-11-28 review P1: load_initial_nodes 是 800+ 节点 × 逐条 sqlite 事务的
     # 同步操作, 直接在事件环上跑会阻塞所有启动期请求 —— 移到线程池。
     await asyncio.to_thread(load_initial_nodes)

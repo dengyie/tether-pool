@@ -172,7 +172,7 @@ class MetricsCollector:
                     lines.append(type_line)
                     emitted = True
                 labels = ",".join(f'{k}="{_escape_label(v)}"' for k, v in sorted(item["labels"].items()))
-                lines.append(f"{name}{{{labels}}} {item['value']:.0f}")
+                lines.append(f"{name}{{{labels}}} {item['value']:.0f}" if labels else f"{name} {item['value']:.0f}")
             if emitted:
                 lines.append("")
 
@@ -194,7 +194,7 @@ class MetricsCollector:
             lines.append(f"# TYPE {name} gauge")
             for item in items:
                 labels = ",".join(f'{k}="{_escape_label(v)}"' for k, v in sorted(item["labels"].items()))
-                lines.append(f"{name}{{{labels}}} {item['value']:.0f}")
+                lines.append(f"{name}{{{labels}}} {item['value']:.0f}" if labels else f"{name} {item['value']:.0f}")
             lines.append("")
 
         # Histogram: exit nodes attempted per client request (gateway).

@@ -7,6 +7,7 @@ singletons and runtime constants on `state` dynamically.
 
 import asyncio
 import gc
+import math
 import os
 import time
 from datetime import datetime, timedelta
@@ -34,38 +35,48 @@ def apply_config_settings(state: Any, data: dict) -> None:
 
     specs = {
         "probe_interval_seconds": (
-            "IP_POOL_PROBE_INTERVAL", "PROBE_INTERVAL_SECONDS", 300, int,
+            "IP_POOL_PROBE_INTERVAL", "PROBE_INTERVAL_SECONDS", 300, int, 1, 86400,
         ),
         "probe_timeout_seconds": (
             "IP_POOL_PROBE_TIMEOUT", None,
-            float(getattr(state, "DEFAULT_PROBE_TIMEOUT", 12.0)), float,
+            float(getattr(state, "DEFAULT_PROBE_TIMEOUT", 12.0)), float, 0.05, 300.0,
         ),
         "probe_concurrency": (
-            "IP_POOL_PROBE_CONCURRENCY", "PROBE_CONCURRENCY", 50, int,
+            "IP_POOL_PROBE_CONCURRENCY", "PROBE_CONCURRENCY", 50, int, 1, 1000,
         ),
         "probe_history_keep_days": (
-            "IP_POOL_PROBE_HISTORY_KEEP_DAYS", "PROBE_HISTORY_KEEP_DAYS", 7, int,
+            "IP_POOL_PROBE_HISTORY_KEEP_DAYS", "PROBE_HISTORY_KEEP_DAYS", 7, int, 1, 365,
         ),
     }
 
+    def _parse_bounded(raw_val: Any, parser: Any, lo: float, hi: float):
+        if isinstance(raw_val, bool):
+            raise ValueError("boolean not allowed for numeric setting")
+        parsed = parser(raw_val)
+        if parser is float and not math.isfinite(parsed):
+            raise ValueError("non-finite float")
+        if parsed < lo or parsed > hi:
+            raise ValueError(f"value {parsed} outside [{lo}, {hi}]")
+        return parsed
+
     values = {}
-    for key, (env_name, attr_name, default, parser) in specs.items():
+    for key, (env_name, attr_name, default, parser, lo, hi) in specs.items():
         raw_value = settings.get(key)
         value = default
         if raw_value is not None:
             try:
-                value = parser(raw_value)
+                value = _parse_bounded(raw_value, parser, lo, hi)
             except (TypeError, ValueError):
-                print(f"[-] settings.{key}={raw_value!r} is not a valid {parser.__name__}; using default")
+                print(f"[-] settings.{key}={raw_value!r} is not a valid {parser.__name__} in [{lo}, {hi}]; using default")
 
         # Presence, rather than truthiness, defines explicit environment
         # configuration.  An invalid explicit value falls back to the default
         # instead of allowing a previous YAML value to leak across reloads.
         if env_name in os.environ:
             try:
-                value = parser(os.environ[env_name])
+                value = _parse_bounded(os.environ[env_name], parser, lo, hi)
             except (TypeError, ValueError):
-                print(f"[-] {env_name}={os.environ[env_name]!r} is not a valid {parser.__name__}; using default")
+                print(f"[-] {env_name}={os.environ[env_name]!r} is not a valid {parser.__name__} in [{lo}, {hi}]; using default")
                 value = default
         values[key] = value
         if attr_name is not None:
@@ -111,6 +122,10 @@ def load_initial_nodes(state: Any) -> int:
         if db_vals and db_vals[0]:
             item["region"] = db_vals[0]
             item["provider_region"] = db_vals[1]
+            tags = list(item.get("tags") or [])
+            if "geo-fixed" not in tags:
+                tags.append("geo-fixed")
+            item["tags"] = tags
             overridden += 1
     if overridden:
         print(f"[+] geo-fixed guard: {overridden} node(s) region taken from DB (probe is source of truth)")
@@ -264,7 +279,7 @@ async def background_probe_loop(state: Any) -> None:
             await scheduled_probe_sweep(state)
         except Exception as e:
             print(f"[-] Scheduled probe error: {e}")
-        await asyncio.sleep(state.PROBE_INTERVAL_SECONDS)
+        await asyncio.sleep(max(1, int(getattr(state, "PROBE_INTERVAL_SECONDS", 300) or 1)))
 
 
 async def sick_probe_sweep(state: Any) -> None:
@@ -429,6 +444,26 @@ def node_lifecycle_janitor_sweep(state: Any) -> dict:
     now = datetime.now()
     CircuitBreaker.prune_stale()
     evicted, frozen, thawed, chronic_frozen = [], [], [], []
+    # ---- bound_region 漂移对账层 (前置在 7d 驱逐/冻结之前 + 持 BINDING_WRITE_LOCK) ----
+    released_promises: list[dict[str, Any]] = []
+    router = getattr(state, "router", None)
+    dead_or_disabled = {HealthStatus.DEAD.value, HealthStatus.DISABLED.value}
+    with BINDING_WRITE_LOCK:
+        try:
+            released_promises = storage.release_stale_region_promises()
+        except Exception as e:
+            print(f"[-] Janitor bound_region reconcile failed: {e}")
+        if released_promises and router is not None:
+            rehome_nodes = sorted({
+                row["node_name"]
+                for row in released_promises
+                if row.get("node_status") in dead_or_disabled
+            })
+            for node_name in rehome_nodes:
+                try:
+                    router.rehome_leases_for_node(node_name)
+                except Exception as e:
+                    print(f"[-] Janitor post-release rehome {node_name} failed: {e}")
     # ---- 驱逐层 (7d): 必须先于冻结层跑, 否则同批节点先被 freeze 改 tag ----
     evict_cutoff = (now - timedelta(days=evict_days)).isoformat()
     for node in storage.list_dead_since_before(evict_cutoff):
@@ -482,18 +517,6 @@ def node_lifecycle_janitor_sweep(state: Any) -> dict:
                     chronic_frozen.append(name)
             except Exception as e:
                 print(f"[-] Janitor chronic-freeze {name} failed: {e}")
-    # ---- bound_region 漂移对账层 (2026-12-10) ----
-    # 节点的 region 会被探活真值修正 (store_nodes region_drift_fixed), 而账号绑定上
-    # 的 bound_region 是绑定时「当时兑现」的区域快照。修正后两者可能对不上:
-    # 非 strict 承诺(调用方明确允许跨区)已不成立却仍被 _find_rehome_candidates 当硬
-    # 约束 → 该账号的 rehome 被永久钉在一个它不在的区域 (rehome_blocked 常驻)。
-    # 只释放 non-strict 陈旧承诺, 不搬动健康账号(§109/§110 反换手); strict 承诺保留,
-    # 由 rehome 路径硬性兑现。
-    released_promises: list[dict[str, Any]] = []
-    try:
-        released_promises = storage.release_stale_region_promises()
-    except Exception as e:
-        print(f"[-] Janitor bound_region reconcile failed: {e}")
     if evicted:
         print(f"[JANITOR] evicted {len(evicted)} node(s) dead >= {evict_days}d "
               f"(DB + tombstone + yaml): {', '.join(evicted[:20])}")

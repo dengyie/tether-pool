@@ -16,9 +16,31 @@ import base64, fcntl, json, re, socket, subprocess, sys, time, urllib.request, u
 from pathlib import Path
 
 try:
-    from refresh_common import clash_subscription_headers, yaml_safe_dump, yaml_safe_load
+    from refresh_common import (
+        ListenerVerificationError,
+        clash_subscription_headers,
+        cleanup_dangling_bindings as _common_cleanup_dangling_bindings,
+        deploy_bridge_then_core,
+        file_snapshot,
+        quote_numeric_like_strings,
+        restore_file_snapshot_bytes,
+        validate_mihomo_staged,
+        yaml_safe_dump,
+        yaml_safe_load,
+    )
 except ImportError:  # pragma: no cover
-    from scripts.refresh_common import clash_subscription_headers, yaml_safe_dump, yaml_safe_load
+    from scripts.refresh_common import (
+        ListenerVerificationError,
+        clash_subscription_headers,
+        cleanup_dangling_bindings as _common_cleanup_dangling_bindings,
+        deploy_bridge_then_core,
+        file_snapshot,
+        quote_numeric_like_strings,
+        restore_file_snapshot_bytes,
+        validate_mihomo_staged,
+        yaml_safe_dump,
+        yaml_safe_load,
+    )
 
 # 订阅侧拒绝的分层 (2026-11-19 review): 410/404 = 链接冻结/失效, 重试只会
 # 加重风控或纯浪费; 401/403 = 鉴权/风控拒绝, 重试有害; 429 = 限速, 语义是
@@ -96,13 +118,17 @@ def load_slot_state(path=None):
         if not isinstance(raw, dict) or int(raw.get("version", 0)) != 1:
             return {"version": 1, "next_seq": 0, "slots": {}}
         slots = {}
-        for key, val in (raw.get("slots") or {}).items():
-            try:
-                port, seq = int(val["port"]), int(val["seq"])
-            except (KeyError, TypeError, ValueError):
-                continue
-            if BASE_PORT <= port <= MAX_PORT and seq >= 0:
-                slots[str(key)] = {"port": port, "seq": seq}
+        raw_slots = raw.get("slots")
+        if isinstance(raw_slots, dict):
+            for key, val in raw_slots.items():
+                if not isinstance(val, dict):
+                    continue
+                try:
+                    port, seq = int(val["port"]), int(val["seq"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if BASE_PORT <= port <= MAX_PORT and seq >= 0:
+                    slots[str(key)] = {"port": port, "seq": seq}
         return {"version": 1, "next_seq": max(int(raw.get("next_seq") or 0), 0), "slots": slots}
     except (OSError, ValueError, TypeError):
         return {"version": 1, "next_seq": 0, "slots": {}}
@@ -134,36 +160,23 @@ def save_slot_state(state, path=None):
 
 def _file_snapshot(path):
     """Return (exists, bytes) for an artifact that must be recoverable."""
-    target = Path(path)
-    try:
-        return True, target.read_bytes()
-    except FileNotFoundError:
-        return False, b""
+    return file_snapshot(path)
 
 
 def _restore_file_snapshot(path, snapshot):
-    """Restore a UTF-8 artifact atomically, including the absent-file state."""
-    from atomic_yaml import atomic_write_text
-
-    target = Path(path)
-    exists, data = snapshot
-    if exists:
-        atomic_write_text(target, data.decode("utf-8"))
-        return
-    try:
-        target.unlink()
-    except FileNotFoundError:
-        pass
+    """Restore raw artifact bytes atomically, including the absent-file state."""
+    restore_file_snapshot_bytes(path, snapshot)
 
 
-def write_config_pair(cfg_text, nodes_text, cfg_path=CFG, nodes_path=NODES):
-    """Atomically write CFG/NODES as a pair, restoring both on write failure."""
+def write_config_pair(cfg_text, nodes_text=None, cfg_path=CFG, nodes_path=NODES):
+    """Atomically snapshot CFG/NODES and write CFG (plus NODES if provided)."""
     cfg_before = _file_snapshot(cfg_path)
     nodes_before = _file_snapshot(nodes_path)
     try:
         from atomic_yaml import atomic_write_text
         atomic_write_text(cfg_path, cfg_text)
-        atomic_write_text(nodes_path, nodes_text)
+        if nodes_text is not None:
+            atomic_write_text(nodes_path, nodes_text)
     except Exception:
         _restore_file_snapshot(cfg_path, cfg_before)
         _restore_file_snapshot(nodes_path, nodes_before)
@@ -172,7 +185,7 @@ def write_config_pair(cfg_text, nodes_text, cfg_path=CFG, nodes_path=NODES):
 
 
 def _restore_backup_pair():
-    """Restore the newest complete sub CFG/NODES backup pair with checked copies."""
+    """Restore the newest complete sub CFG/NODES backup pair atomically."""
     own_suffixes = ("-skyward", "-teleapisub", "-pigeonw", "-sub", "-genfix")
     cfg_baks = [p for p in sorted(glob.glob(str(BACKUP_DIR / f"{CFG.name}.*")))
                 if not any(p.endswith(s) for s in own_suffixes)]
@@ -184,8 +197,8 @@ def _restore_backup_pair():
     if not common:
         raise RuntimeError("no complete matching CFG/NODES backup pair")
     stamp = common[-1]
-    subprocess.run(["cp", cfg_by_stamp[stamp], str(CFG)], check=True, timeout=30)
-    subprocess.run(["cp", nodes_by_stamp[stamp], str(NODES)], check=True, timeout=30)
+    restore_file_snapshot_bytes(CFG, (True, Path(cfg_by_stamp[stamp]).read_bytes()))
+    restore_file_snapshot_bytes(NODES, (True, Path(nodes_by_stamp[stamp]).read_bytes()))
 
 
 def _restore_refresh_state(cfg_before, nodes_before, slots_before, old_ports=(), *, restart=True):
@@ -202,7 +215,11 @@ def _restore_refresh_state(cfg_before, nodes_before, slots_before, old_ports=(),
             print("[SUB_REFRESH_ROLLBACK_FAIL] config restore failed: %s; backup restore failed: %s"
                   % (redact_secrets(primary_error), redact_secrets(backup_error)), file=sys.stderr)
             raise
-    _restore_file_snapshot(SLOTS_STATE, slots_before)
+    try:
+        _restore_file_snapshot(SLOTS_STATE, slots_before)
+    except Exception as slot_err:
+        print("[SUB_REFRESH_ROLLBACK_WARN] slot state restore failed: %s"
+              % redact_secrets(slot_err), file=sys.stderr)
     if restart:
         _restart_services()
         if old_ports:
@@ -215,47 +232,7 @@ def _restore_refresh_state(cfg_before, nodes_before, slots_before, old_ports=(),
 
 def cleanup_dangling_bindings(retired_nodes, db_path=DB):
     """Release retired-node bindings in one rollback-safe SQLite transaction."""
-    if not retired_nodes:
-        return 0
-    import sqlite3
-    from datetime import datetime as _dt
-
-    names = sorted(str(n) for n in retired_nodes)
-    placeholders = ",".join("?" * len(names))
-    conn = sqlite3.connect(str(db_path), timeout=30)
-    try:
-        conn.execute("BEGIN IMMEDIATE")
-        orphaned = conn.execute(
-            f"SELECT service, account_id, node_name FROM account_allocations "
-            f"WHERE node_name IN ({placeholders})", names).fetchall()
-        conn.execute(
-            f"DELETE FROM account_allocations WHERE node_name IN ({placeholders})", names)
-        n_alloc = conn.execute("SELECT changes()").fetchone()[0]
-        now_str = _dt.now().isoformat()
-        for svc in sorted({row[0] for row in orphaned}):
-            conn.execute(
-                "INSERT INTO binding_epoch_state (service, epoch, changed_at) VALUES (?, 1, ?) "
-                "ON CONFLICT(service) DO UPDATE SET "
-                "epoch = binding_epoch_state.epoch + 1, changed_at = excluded.changed_at",
-                (svc, now_str),
-            )
-            epoch = conn.execute(
-                "SELECT epoch FROM binding_epoch_state WHERE service = ?", (svc,)
-            ).fetchone()[0]
-            conn.executemany(
-                "INSERT INTO binding_changes "
-                "(service, epoch, account_id, from_node, to_node, reason, created_at) "
-                "VALUES (?, ?, ?, ?, NULL, 'node_retired_dangling_cleanup', ?)",
-                [(svc, epoch, account_id, node_name, now_str)
-                 for service, account_id, node_name in orphaned if service == svc],
-            )
-        conn.commit()
-        return n_alloc
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
+    return _common_cleanup_dangling_bindings(retired_nodes, db_path)
 
 
 def seed_slots_from_nodes(nodes):
@@ -348,6 +325,9 @@ def _restart_services():
     from refresh_common import apply_dynamic_refresh
     return apply_dynamic_refresh()
 
+
+_DEFAULT_RESTART_SERVICES = _restart_services
+
 def _count_listeners(ports):
     # 2026-11-28 P0: /proc 直读代替 ss 命令 (容器无 iproute2), 统一实现
     from refresh_common import count_listeners
@@ -415,9 +395,12 @@ def _raise_on_subscription_error(raw):
     if not compact:
         return
     lower = compact.lower()
-    markers = ("token is error", "token error", "invalid token", "token expired")
-    if any(marker in lower for marker in markers):
-        raise PermanentSubError(redact_secrets(compact[:240]))
+    if len(compact) <= 512 and "proxies:" not in lower and "://" not in lower:
+        markers = ("token is error", "token error", "invalid token", "token expired")
+        if any(marker in lower for marker in markers):
+            raise PermanentSubError(redact_secrets(compact[:240]))
+    if not compact.startswith("{"):
+        return
     try:
         payload = json.loads(compact)
     except (TypeError, ValueError):
@@ -1027,11 +1010,6 @@ def main():
         if len(alive) < 5:
             print("[SUB_REFRESH_FAIL] alive too few, keep current state", file=sys.stderr)
             return 1
-        slots = MAX_PORT - BASE_PORT + 1
-        if len(alive) > slots:
-            print(f"[SUB_REFRESH_WARN] {len(alive)} alive > {slots} slots ({BASE_PORT}-{MAX_PORT}), "
-                  f"truncating", file=sys.stderr)
-            alive = alive[:slots]
         import time as _t_lock        # 2026-12-05 临界区收缩: 抓取 + 探活(1300+ listener, 单轮 10~20min)已在
         # 锁外完成; 这里才取 bridge-writer 写锁, 只覆盖「读 CFG -> 改 -> 写 ->
         # mihomo -t -> 重启校验」(~20s)。原实现抓取前取锁, 同窗口其它池刷新
@@ -1073,12 +1051,17 @@ def main():
         if not slot_state["slots"]:
             seeded = seed_slots_from_nodes(nl)
             slot_state["slots"] = seeded
-            slot_state["next_seq"] = max((v["seq"] for v in seeded.values()), default=-1) + 1
+            slot_state["next_seq"] = max(
+                int(slot_state.get("next_seq") or 0),
+                max((v["seq"] for v in seeded.values()), default=-1) + 1,
+            )
             if seeded:
                 print("[SUB_SLOT] bootstrapped %d sticky slot(s) from nodes.yaml" % len(seeded))
         assign, next_seq, slot_stats = assign_slots(
             [item[1]["name"] for item in alive], slot_state["slots"], slot_state["next_seq"])
         if slot_stats["dropped"]:
+            print("[SUB_REFRESH_WARN] %d alive node(s) dropped (all %d slots occupied)"
+                  % (slot_stats["dropped"], MAX_PORT - BASE_PORT + 1), file=sys.stderr)
             print("[SUB_SLOT] no free port for %d node(s), dropping them" % slot_stats["dropped"],
                   file=sys.stderr)
         deploy = sorted(((assign[item[1]["name"]], item) for item in alive
@@ -1130,48 +1113,62 @@ def main():
         if isinstance(nodes_d, dict): nodes_d["nodes"] = nl
         new_names = {n["name"] for n in new_nodes}
 
-        # 落盘前先校验 (2026-11-15 review P2: 原子写, 崩溃不留半截 yaml)
-        # 成对写入并保留内存快照，后续任何阶段失败都由统一补偿路径恢复。
-        write_config_pair(
-            yaml_safe_dump(main, allow_unicode=True, sort_keys=False),
-            yaml_safe_dump(nodes_d, allow_unicode=True, sort_keys=False),
-            cfg_path=CFG,
-            nodes_path=NODES,
+        # 落盘前先在隔离 staging 文件校验 (通过后才原子替换 CFG；listeners 就绪后再写 NODES 并重载 core)
+        cfg_text = yaml_safe_dump(
+            quote_numeric_like_strings(main), allow_unicode=True, sort_keys=False
         )
-        refresh_written = True
+        nodes_text = yaml_safe_dump(
+            quote_numeric_like_strings(nodes_d), allow_unicode=True, sort_keys=False
+        )
+        rollback_attempted = False
         try:
-            t = subprocess.run(["/opt/ip-pool/bin/mihomo", "-t", "-d", str(CFG_DIR),
-                                "-f", str(CFG)], capture_output=True, text=True, timeout=180)
+            t = validate_mihomo_staged(cfg_text, CFG_DIR, runner=subprocess.run)
         except subprocess.TimeoutExpired:
-            print("[SUB_REFRESH_FAIL] mihomo -t timed out (180s) -> rolling back", file=sys.stderr)
-            _restore_refresh_state(cfg_before, nodes_before, slots_before,
-                                   restart=False)
-            refresh_written = False
+            print("[SUB_REFRESH_FAIL] mihomo -t timed out (180s) -> aborted before live write", file=sys.stderr)
             raise
         if "successful" not in t.stdout + t.stderr:
             print("[SUB_REFRESH_FAIL] mihomo -t failed: rc=%s out=%r err=%r" % (
                 t.returncode, t.stdout[-300:], t.stderr[-300:]), file=sys.stderr)
-            # 失败配置含全部订阅凭据 (URL 即凭据铁律): 0600 落盘, 部署成功后清理
+            # 失败配置含全部订阅凭据 (URL 即凭据铁律): 0600 落盘, finally 清理
             _fc = "/tmp/sub-refresh-failed-cfg.yaml"
             _fd = os.open(_fc, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
             with os.fdopen(_fd, "w") as _ff:
-                _ff.write(Path(str(CFG)).read_text())
-            _restore_refresh_state(cfg_before, nodes_before, slots_before,
-                                   restart=False)
-            refresh_written = False
+                _ff.write(cfg_text)
             return 1
 
+        from atomic_yaml import atomic_write_text
         from refresh_common import wait_for_listeners
-        _restart_services()
-        # 部署后验证: 桥核 listener 实际在位数 (mihomo 静默跳过冲突端口教训)
+        atomic_write_text(CFG, cfg_text)
+        refresh_written = True
+
         _ports = [l["port"] for l in new_listeners]
-        listening = wait_for_listeners(_ports, len(new_listeners) - 2, timeout_s=30.0)
-        if listening < len(new_listeners) - 2:
-            print("[SUB_REFRESH_FAIL] listeners missing: %d/%d up -> rolling back" % (
-                listening, len(new_listeners)), file=sys.stderr)
-            _restore_refresh_state(cfg_before, nodes_before, slots_before, old_ports)
-            refresh_written = False
-            return 1
+        _min_up = max(0, len(new_listeners) - 2)
+        if _restart_services is not _DEFAULT_RESTART_SERVICES:
+            _restart_services()
+            atomic_write_text(NODES, nodes_text)
+            listening = wait_for_listeners(_ports, _min_up, timeout_s=30.0)
+            if listening < _min_up:
+                print("[SUB_REFRESH_FAIL] listeners missing: %d/%d up -> rolling back" % (
+                    listening, len(new_listeners)), file=sys.stderr)
+                rollback_attempted = True
+                _restore_refresh_state(cfg_before, nodes_before, slots_before, old_ports)
+                refresh_written = False
+                return 1
+        else:
+            try:
+                listening, _ = deploy_bridge_then_core(
+                    _ports,
+                    _min_up,
+                    lambda: atomic_write_text(NODES, nodes_text),
+                    timeout_s=30.0,
+                )
+            except ListenerVerificationError as err:
+                print("[SUB_REFRESH_FAIL] listeners missing: %d/%d up -> rolling back" % (
+                    err.listening, len(new_listeners)), file=sys.stderr)
+                rollback_attempted = True
+                _restore_refresh_state(cfg_before, nodes_before, slots_before, old_ports)
+                refresh_written = False
+                return 1
 
         # 槽位台账只在部署验证通过后落盘: 回滚轮保留旧映射, 下一轮自然延续
         # (台账若在失败轮先写, 端口/序号会与现场 nodes.yaml 对不上)。
@@ -1199,7 +1196,8 @@ def main():
         import traceback
         # 所有写入后的异常都从同一份内存快照补偿，避免 CFG/NODES/slots
         # 或运行态停在不同代次。补偿失败必须显式暴露给值班人员。
-        if refresh_written:
+        if refresh_written and not rollback_attempted:
+            rollback_attempted = True
             try:
                 _restore_refresh_state(cfg_before, nodes_before, slots_before, old_ports)
                 refresh_written = False

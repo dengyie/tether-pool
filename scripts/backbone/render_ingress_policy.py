@@ -211,7 +211,7 @@ def render_policy_yaml(
                 "type": group_type,
                 "url": DEFAULT_TEST_URL,
                 "interval": DEFAULT_INTERVAL,
-                "proxies": proxy_names,
+                "proxies": proxy_names if proxy_names else ["REJECT"],
             }
         ]
     }
@@ -242,7 +242,7 @@ def validate_with_mihomo(
                 "type": group_type,
                 "url": DEFAULT_TEST_URL,
                 "interval": DEFAULT_INTERVAL,
-                "proxies": proxy_names if proxy_names else ["DIRECT"],
+                "proxies": proxy_names if proxy_names else ["REJECT"],
             }
         ],
         "rules": ["MATCH,DIRECT"],
@@ -374,6 +374,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 2
 
     candidates = _extract_candidates(payload)
+    if not candidates:
+        print(
+            f"Error: no candidates available for entry_id={args.entry_id.strip()} "
+            f"user_tier={args.user_tier}; refusing to write empty/fail-open policy",
+            file=sys.stderr,
+        )
+        return 1
     rendered = render_policy_yaml(
         entry_id=args.entry_id.strip(),
         user_tier=args.user_tier,

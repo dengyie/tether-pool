@@ -72,79 +72,39 @@ CN_REGION = {
 
 def cleanup_retired_bindings(db_path, retired_nodes):
     """释放退役节点绑定，并在同一 SQLite 事务内更新镜像与增量账本。"""
-    if not retired_nodes:
-        return 0
-    import sqlite3
-    from datetime import datetime as _dt
-
-    names = sorted(retired_nodes)
-    placeholders = ",".join("?" * len(names))
-    conn = sqlite3.connect(str(db_path), timeout=30)
-    try:
-        conn.execute("BEGIN IMMEDIATE")
-        orphaned = conn.execute(
-            f"SELECT service, account_id, node_name FROM account_allocations "
-            f"WHERE node_name IN ({placeholders})",
-            names,
-        ).fetchall()
-        if not orphaned:
-            conn.commit()
-            return 0
-        conn.execute(
-            f"DELETE FROM account_allocations WHERE node_name IN ({placeholders})", names)
-        now_str = _dt.now().isoformat()
-        services = sorted({row[0] for row in orphaned})
-        for service in services:
-            conn.execute(
-                "INSERT INTO binding_epoch_state (service, epoch, changed_at) VALUES (?, 1, ?) "
-                "ON CONFLICT(service) DO UPDATE SET "
-                "epoch = binding_epoch_state.epoch + 1, changed_at = excluded.changed_at",
-                (service, now_str),
-            )
-            epoch = conn.execute(
-                "SELECT epoch FROM binding_epoch_state WHERE service = ?", (service,)
-            ).fetchone()[0]
-            conn.executemany(
-                "INSERT INTO binding_changes "
-                "(service, epoch, account_id, from_node, to_node, reason, created_at) "
-                "VALUES (?, ?, ?, ?, NULL, 'node_retired_dangling_cleanup', ?)",
-                [(svc, epoch, account_id, node_name, now_str)
-                 for svc, account_id, node_name in orphaned if svc == service],
-            )
-        conn.commit()
-        return len(orphaned)
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
+    from refresh_common import cleanup_dangling_bindings
+    return cleanup_dangling_bindings(retired_nodes, db_path)
 
 
-def write_config_pair(cfg_text, nodes_text, cfg_path=CFG, nodes_path=NODES):
-    """Atomically replace both YAML files, restoring the pair if either write fails."""
+def write_config_pair(cfg_text, nodes_text=None, cfg_path=CFG, nodes_path=NODES):
+    """Atomically snapshot CFG/NODES and replace CFG (plus NODES if provided)."""
     from atomic_yaml import atomic_write_text
+    from refresh_common import file_snapshot, restore_file_snapshot_bytes
 
     cfg_path, nodes_path = Path(cfg_path), Path(nodes_path)
-    cfg_before = cfg_path.read_bytes()
-    nodes_before = nodes_path.read_bytes()
+    cfg_before = file_snapshot(cfg_path)
+    nodes_before = file_snapshot(nodes_path)
     try:
         atomic_write_text(cfg_path, cfg_text)
-        atomic_write_text(nodes_path, nodes_text)
+        if nodes_text is not None:
+            atomic_write_text(nodes_path, nodes_text)
     except Exception:
-        atomic_write_text(cfg_path, cfg_before.decode("utf-8"))
-        atomic_write_text(nodes_path, nodes_before.decode("utf-8"))
+        restore_file_snapshot_bytes(cfg_path, cfg_before)
+        restore_file_snapshot_bytes(nodes_path, nodes_before)
         raise
     return cfg_before, nodes_before
 
 
 def restore_config_pair(cfg_before, nodes_before, cfg_path=CFG, nodes_path=NODES):
-    """2026-11-23 review P3: 回滚自身失败不得吞掉 —— 旧版静默 except 会让
-    调用方以为已恢复旧状态, 实际配置仍是未验证新态。失败必须上抛落日志。"""
-    from atomic_yaml import atomic_write_text
+    """2026-11-23 review P3: 回滚自身失败不得吞掉 —— 失败必须上抛落日志。"""
+    from refresh_common import restore_file_snapshot_bytes
+
+    def _to_snap(val):
+        return val if isinstance(val, tuple) else (True, bytes(val))
 
     try:
-        atomic_write_text(cfg_path, cfg_before.decode("utf-8"))
-        atomic_write_text(nodes_path, nodes_before.decode("utf-8"))
+        restore_file_snapshot_bytes(cfg_path, _to_snap(cfg_before))
+        restore_file_snapshot_bytes(nodes_path, _to_snap(nodes_before))
     except Exception as e:
         print("[TELEAPISUB_ROLLBACK_FAIL] restore_config_pair failed: %r — config may be "
               "left in unverified new state, inspect %s" % (e, cfg_path), file=sys.stderr)
@@ -294,6 +254,12 @@ def main():
         # 锁内读 CFG: 探活期间其它池可能已写入 huawei-bridge.yaml/nodes.yaml,
         # 用最新快照改本命名空间, 避免整份覆盖别人的部署 (丢更新)。
         main_cfg = yaml_safe_load(CFG.read_text())
+        old_ports = [
+            int(l["port"])
+            for l in main_cfg.get("listeners", [])
+            if str(l.get("name", "")).startswith(LISTENER_PREFIX)
+            and str(l.get("port", "")).isdigit()
+        ]
         is_teleapisub = lambda name: str(name or "").startswith(PROXY_PREFIX)
         main_cfg["proxies"] = [p for p in main_cfg["proxies"] if not is_teleapisub(p["name"])]
         main_cfg["listeners"] = [l for l in main_cfg["listeners"] if not str(l.get("name", "")).startswith(LISTENER_PREFIX)]
@@ -333,38 +299,67 @@ def main():
             nodes_d["nodes"] = nl
         new_names = {n["name"] for n in new_nodes}
 
-        # ---- 落盘前校验 ----
-        cfg_before, nodes_before = write_config_pair(
-            yaml_safe_dump(main_cfg, allow_unicode=True, sort_keys=False),
-            yaml_safe_dump(nodes_d, allow_unicode=True, sort_keys=False),
+        # ---- 隔离 staging mihomo -t 校验 → 写入 CFG → 桥核就绪 → 再写 NODES + core 重载 ----
+        from atomic_yaml import atomic_write_text
+        from refresh_common import (
+            ListenerVerificationError,
+            apply_dynamic_refresh,
+            deploy_bridge_then_core,
+            quote_numeric_like_strings,
+            validate_mihomo_staged,
+            wait_for_listeners,
+        )
+
+        cfg_text = yaml_safe_dump(
+            quote_numeric_like_strings(main_cfg), allow_unicode=True, sort_keys=False
+        )
+        nodes_text = yaml_safe_dump(
+            quote_numeric_like_strings(nodes_d), allow_unicode=True, sort_keys=False
         )
         try:
-            t = subprocess.run(["/opt/ip-pool/bin/mihomo", "-t", "-d", str(CFG_DIR),
-                                "-f", str(CFG)], capture_output=True, text=True, timeout=180)
+            t = validate_mihomo_staged(cfg_text, CFG_DIR, runner=subprocess.run)
         except subprocess.TimeoutExpired:
-            # 校验挂死: 新 CFG 已落盘但未验证, 必须回滚 (teleapi 是 config_pair 原子换)
-            print("[TELEAPISUB_REFRESH_FAIL] mihomo -t timed out (180s) -> rolling back", file=sys.stderr)
-            restore_config_pair(cfg_before, nodes_before)
+            print("[TELEAPISUB_REFRESH_FAIL] mihomo -t timed out (180s) -> aborted before live write", file=sys.stderr)
             raise
         if "successful" not in t.stdout + t.stderr:
             print("[TELEAPISUB_REFRESH_FAIL] mihomo -t failed: rc=%s out=%r err=%r" % (
                 t.returncode, t.stdout[-300:], t.stderr[-300:]), file=sys.stderr)
-            restore_config_pair(cfg_before, nodes_before)
             return 1
 
-        # 2026-11-28 P0: systemctl/ss 硬编码在 tebi 容器必炸, 走 refresh_common
-        from refresh_common import apply_dynamic_refresh, wait_for_listeners
-        apply_dynamic_refresh()
-        ports = [l["port"] for l in new_listeners]
-        listening = wait_for_listeners(ports, len(new_listeners) - 5, timeout_s=30.0)
-        if listening < len(new_listeners) - 5:
-            print("[TELEAPISUB_REFRESH_FAIL] listeners missing: %d/%d up -> rolling back" % (
-                listening, len(new_listeners)), file=sys.stderr)
-            restore_config_pair(cfg_before, nodes_before)
-            apply_dynamic_refresh()
-            wait_for_listeners(ports, len(new_listeners) - 5, timeout_s=30.0)
-            print("[TELEAPISUB_REFRESH_ROLLBACK] restored pre-refresh state", file=sys.stderr)
-            return 1
+        refresh_written = False
+        rollback_attempted = False
+        cfg_before, nodes_before = write_config_pair(cfg_text, None)
+        refresh_written = True
+        try:
+            ports = [l["port"] for l in new_listeners]
+            min_up = max(0, len(new_listeners) - 5)
+            try:
+                listening, _ = deploy_bridge_then_core(
+                    ports,
+                    min_up,
+                    lambda: atomic_write_text(NODES, nodes_text),
+                    timeout_s=30.0,
+                )
+            except ListenerVerificationError as err:
+                print("[TELEAPISUB_REFRESH_FAIL] listeners missing: %d/%d up -> rolling back" % (
+                    err.listening, len(new_listeners)), file=sys.stderr)
+                rollback_attempted = True
+                restore_config_pair(cfg_before, nodes_before)
+                apply_dynamic_refresh()
+                if old_ports:
+                    wait_for_listeners(old_ports, max(0, len(old_ports) - 5), timeout_s=30.0)
+                refresh_written = False
+                print("[TELEAPISUB_REFRESH_ROLLBACK] restored pre-refresh state", file=sys.stderr)
+                return 1
+        except Exception:
+            if refresh_written and not rollback_attempted:
+                rollback_attempted = True
+                restore_config_pair(cfg_before, nodes_before)
+                apply_dynamic_refresh()
+                if old_ports:
+                    wait_for_listeners(old_ports, max(0, len(old_ports) - 5), timeout_s=30.0)
+            raise
+        refresh_written = False
 
         # ---- 悬空绑定清理 (部署验证通过后) ----
         dangling = old_node_names - new_names

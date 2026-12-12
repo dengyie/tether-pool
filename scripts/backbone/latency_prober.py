@@ -121,7 +121,7 @@ def probe_tcp_rtt(
         try:
             with socket.create_connection((host, int(port)), timeout=timeout):
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
-                rtts.append(elapsed_ms)
+                rtts.append(max(0.01, elapsed_ms))
         except OSError:
             continue
     if rtts:
@@ -135,7 +135,14 @@ def _resolve_entry_ids(
     if entry_id:
         cleaned = entry_id.strip()
         return [cleaned] if cleaned else []
-    entries = _request(f"{base}/v1/entries?limit=500", token, timeout)
+    from_public = False
+    try:
+        entries = _request(f"{base}/v1/entries?limit=500", token, timeout)
+    except urllib.error.HTTPError as exc:
+        if exc.code not in (401, 403):
+            raise
+        entries = _request(f"{base}/v1/backbone/entries?limit=500", token, timeout)
+        from_public = True
     if not isinstance(entries, list):
         return []
     result: List[str] = []
@@ -145,7 +152,7 @@ def _resolve_entry_ids(
         eid = (item.get("entry_id") or "").strip()
         if not eid:
             continue
-        if all_entries or item.get("enabled"):
+        if all_entries or item.get("enabled", from_public):
             result.append(eid)
     return result
 
@@ -154,7 +161,7 @@ def _fetch_exit_nodes(
     base: str, token: str, timeout: float, limit: int, include_loopback: bool
 ) -> List[Dict[str, Any]]:
     query = urllib.parse.urlencode(
-        {"status": "healthy", "limit": str(max(0, int(limit)))}
+        {"status": "healthy", "limit": "0"}
     )
     nodes = _request(f"{base}/v1/nodes?{query}", token, timeout)
     if not isinstance(nodes, list):

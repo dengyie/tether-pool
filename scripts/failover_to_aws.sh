@@ -74,7 +74,7 @@ apply(){
   ssh_aws 'systemctl start ip-pool-mesh-chain; for i in 1 2 3 4 5; do ss -tln | grep -q 11081 && break; sleep 2; done; systemctl start ip-pool-core ip-pool-dynamic-sub-bridge ip-pool-static-standalone-bridge' || { log "FAIL: start aws-oregon services"; exit 1; }
   OK=0
   for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
-    if ssh_aws 'curl -sf -m 8 http://127.0.0.1:9100/health | grep -q "ip-pool"' && \
+    if ssh_aws "curl -sf -m 8 http://${AWSMESH}:9100/health | grep -q 'ip-pool'" && \
        ssh_aws "systemctl is-active --quiet $UNITS"; then
       OK=1; break
     fi

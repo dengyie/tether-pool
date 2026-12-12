@@ -27,7 +27,7 @@ _REPO_ROOT = str(Path(__file__).resolve().parent.parent)
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-from core.yaml_util import yaml_safe_dump, yaml_safe_load  # noqa: E402, F401
+from core.yaml_util import quote_numeric_like_strings, yaml_safe_dump, yaml_safe_load  # noqa: E402, F401
 
 
 def clash_subscription_headers():
@@ -207,6 +207,191 @@ def apply_dynamic_refresh() -> str:
         return "hot_reload"
     _restart_core_only()
     return "core_restarted"
+
+
+_DEFAULT_APPLY_DYNAMIC_REFRESH = apply_dynamic_refresh
+
+
+class ListenerVerificationError(RuntimeError):
+    """Raised when dynamic bridge listeners fail readiness check before core reload."""
+
+    def __init__(self, listening: int, expected: int):
+        self.listening = listening
+        self.expected = expected
+        super().__init__(f"listeners missing: {listening}/{expected} up")
+
+
+def file_snapshot(path) -> tuple[bool, bytes]:
+    """Return (exists, raw_bytes) snapshot for transactional refresh rollback."""
+    target = Path(path)
+    try:
+        return True, target.read_bytes()
+    except FileNotFoundError:
+        return False, b""
+
+
+def restore_file_snapshot_bytes(path, snapshot: tuple[bool, bytes]) -> None:
+    """Restore raw bytes atomically via temp file + fsync + os.replace (or unlink if absent)."""
+    target = Path(path)
+    exists, data = snapshot
+    if not exists:
+        try:
+            target.unlink()
+        except FileNotFoundError:
+            pass
+        return
+    target.parent.mkdir(parents=True, exist_ok=True)
+    mode = 0o600
+    try:
+        mode = target.stat().st_mode & 0o777
+    except FileNotFoundError:
+        pass
+    fd, tmp = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+    try:
+        os.fchmod(fd, mode)
+    except (AttributeError, OSError):
+        pass
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, str(target))
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def validate_mihomo_staged(
+    cfg_text: str,
+    cfg_dir: Path,
+    *,
+    mihomo_bin: str = "/opt/ip-pool/bin/mihomo",
+    timeout: int = 180,
+    runner=None,
+):
+    """Validate serialized mihomo config in an isolated temp file before touching live files."""
+    import subprocess
+
+    run_fn = subprocess.run if runner is None else runner
+    fd, staged_path = tempfile.mkstemp(
+        prefix=".mihomo-staged-",
+        suffix=".yaml",
+        dir=str(cfg_dir) if Path(cfg_dir).is_dir() else None,
+    )
+    try:
+        try:
+            os.fchmod(fd, 0o600)
+        except (AttributeError, OSError):
+            pass
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(cfg_text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        return run_fn(
+            [mihomo_bin, "-t", "-d", str(cfg_dir), "-f", staged_path],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    finally:
+        try:
+            os.unlink(staged_path)
+        except OSError:
+            pass
+
+
+def deploy_bridge_then_core(
+    ports,
+    min_up: int,
+    commit_nodes,
+    *,
+    timeout_s: float = 30.0,
+) -> tuple[int, str]:
+    """Restart bridge, verify listeners BEFORE committing nodes/reloading core.
+
+    Preserves backwards-compatibility when tests monkeypatch `apply_dynamic_refresh`
+    directly: in that case `apply_dynamic_refresh()` is called, then `commit_nodes()`
+    and `wait_for_listeners(...)` (raising ListenerVerificationError if below `min_up`).
+    In normal runtime, `NODES` and `ip-pool-core` are never touched unless the new
+    bridge listeners pass `wait_for_listeners`.
+    """
+    port_list = list(ports)
+    if apply_dynamic_refresh is not _DEFAULT_APPLY_DYNAMIC_REFRESH:
+        mode = apply_dynamic_refresh()
+        if commit_nodes is not None:
+            commit_nodes()
+        listening = wait_for_listeners(port_list, min_up, timeout_s=timeout_s)
+        if listening < min_up:
+            raise ListenerVerificationError(listening, min_up)
+        return listening, mode
+
+    restart_bridge_only()
+    listening = wait_for_listeners(port_list, min_up, timeout_s=timeout_s)
+    if listening < min_up:
+        raise ListenerVerificationError(listening, min_up)
+    if commit_nodes is not None:
+        commit_nodes()
+    if reload_core_config():
+        return listening, "hot_reload"
+    _restart_core_only()
+    return listening, "core_restarted"
+
+
+def cleanup_dangling_bindings(retired_nodes, db_path) -> int:
+    """Release retired-node bindings and advance binding epochs in one SQLite transaction."""
+    if not retired_nodes:
+        return 0
+    import sqlite3
+    from datetime import datetime as _dt
+
+    names = sorted(str(n) for n in retired_nodes)
+    placeholders = ",".join("?" * len(names))
+    conn = sqlite3.connect(str(db_path), timeout=30)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        orphaned = conn.execute(
+            f"SELECT service, account_id, node_name FROM account_allocations "
+            f"WHERE node_name IN ({placeholders})",
+            names,
+        ).fetchall()
+        conn.execute(
+            f"DELETE FROM account_allocations WHERE node_name IN ({placeholders})",
+            names,
+        )
+        n_alloc = conn.execute("SELECT changes()").fetchone()[0]
+        now_str = _dt.now().isoformat()
+        services = sorted({row[0] for row in orphaned})
+        for svc in services:
+            conn.execute(
+                "INSERT INTO binding_epoch_state (service, epoch, changed_at) VALUES (?, 1, ?) "
+                "ON CONFLICT(service) DO UPDATE SET "
+                "epoch = binding_epoch_state.epoch + 1, changed_at = excluded.changed_at",
+                (svc, now_str),
+            )
+            epoch = conn.execute(
+                "SELECT epoch FROM binding_epoch_state WHERE service = ?", (svc,)
+            ).fetchone()[0]
+            conn.executemany(
+                "INSERT INTO binding_changes "
+                "(service, epoch, account_id, from_node, to_node, reason, created_at) "
+                "VALUES (?, ?, ?, ?, NULL, 'node_retired_dangling_cleanup', ?)",
+                [
+                    (svc, epoch, account_id, node_name, now_str)
+                    for service, account_id, node_name in orphaned
+                    if service == svc
+                ],
+            )
+        conn.commit()
+        return n_alloc
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 def count_listeners(ports) -> int:

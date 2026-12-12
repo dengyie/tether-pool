@@ -108,6 +108,18 @@ class GatewayMetricsCollector:
             self._gw._metrics_buffer = buffer
         buffer.extend(entries)
 
+    def record_pinned_refusal(self, reason: str) -> None:
+        """Buffer fail-closed pinned refusal counter for batched flush."""
+        entries = [(
+            "ip_pool_gateway_pinned_unavailable_total",
+            {"reason": reason}, 1.0,
+        )]
+        buffer = getattr(self._gw, "_metrics_buffer", None)
+        if buffer is None:
+            buffer = []
+            self._gw._metrics_buffer = buffer
+        buffer.extend(entries)
+
     def record_exit_usage(
         self,
         node_name: str,

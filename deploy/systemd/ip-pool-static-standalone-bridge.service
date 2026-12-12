@@ -4,14 +4,14 @@ After=network.target easytier.service
 
 [Service]
 WorkingDirectory=/opt/ip-pool
-ExecStart=/opt/ip-pool/scripts/bridge_keeper.sh /opt/ip-pool/bin/mihomo /opt/ip-pool/config/static-standalone-bridge /opt/ip-pool/config/static-standalone-bridge.yaml /opt/ip-pool/logs/static-standalone-bridge.log
+ExecStart=/opt/ip-pool/bin/mihomo -d /opt/ip-pool/config/static-standalone-bridge -f /opt/ip-pool/config/static-standalone-bridge.yaml
 Restart=on-failure
 RestartSec=5
 LimitNOFILE=65535
 Environment=GOMEMLIMIT=48MiB
 Environment=GOGC=50
-StandardOutput=append:/opt/ip-pool/logs/ip-pool-static-standalone-bridge.log
-StandardError=append:/opt/ip-pool/logs/ip-pool-static-standalone-bridge.log
+StandardOutput=append:/opt/ip-pool/logs/static-standalone-bridge.log
+StandardError=append:/opt/ip-pool/logs/static-standalone-bridge.log
 
 [Install]
 WantedBy=multi-user.target

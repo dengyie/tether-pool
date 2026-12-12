@@ -1,18 +1,27 @@
 #!/usr/bin/env bash
-# bridge_keeper.sh — standalone mihomo 桥核守护循环 (respawn on crash).
+# bridge_keeper.sh — standalone mihomo 桥核守护循环 (respawn on crash; 用于 start.sh 本地开发).
 # 用法: bridge_keeper.sh <bin> <home> <config> <log>
-# 生命周期归 start.sh 管理: kill 本进程 (TERM/INT) 会连带杀掉当前 mihomo 子进程。
-# 退避: 核存活 <10s 视为快速失败, 重生间隔 2s→4s→…→60s 封顶 (配置错误不刷日志);
-# 存活 ≥10s 自动重置回 2s。
 BIN="$1"; HOME_DIR="$2"; CFG="$3"; LOG="$4"
 CHILD=""
+SLEEP_PID=""
 FAILS=0
 
 log() { echo "[bridge-keeper] $* at $(date '+%F %T')" >> "$LOG"; }
 
 stop() {
     log "keeper stopping (signal), killing child ${CHILD:-none}"
-    [ -n "$CHILD" ] && kill "$CHILD" 2>/dev/null
+    [ -n "$SLEEP_PID" ] && kill "$SLEEP_PID" 2>/dev/null || true
+    if [ -n "$CHILD" ] && kill -0 "$CHILD" 2>/dev/null; then
+        kill "$CHILD" 2>/dev/null || true
+        for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+            kill -0 "$CHILD" 2>/dev/null || break
+            sleep 0.5
+        done
+        if kill -0 "$CHILD" 2>/dev/null; then
+            kill -9 "$CHILD" 2>/dev/null || true
+        fi
+        wait "$CHILD" 2>/dev/null || true
+    fi
     exit 0
 }
 trap stop TERM INT
@@ -30,6 +39,7 @@ while :; do
     log "spawned core pid=$CHILD"
     wait "$CHILD"
     RC=$?
+    CHILD=""
     now=$(date +%s)
     if [ $((now - START)) -ge 10 ]; then
         FAILS=0
@@ -44,5 +54,8 @@ while :; do
     fi
     log "core exited (rc=$RC, uptime=$((now - START))s), respawning in ${DELAY}s (fails=$FAILS)"
     START=$now
-    sleep "$DELAY"
+    sleep "$DELAY" &
+    SLEEP_PID=$!
+    wait "$SLEEP_PID" 2>/dev/null || true
+    SLEEP_PID=""
 done

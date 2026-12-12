@@ -170,7 +170,7 @@ def build_export_router(state: Any) -> APIRouter:
                            description="Max nodes returned (best-score first)"),
         min_score: int = Query(_EXPORT_CLASH_DEFAULT_MIN_SCORE, ge=0, le=100,
                                description="Minimum export_score (provenance-free) to be exported"),
-        region: Optional[str] = Query(None, description="Optional exact region filter"),
+        region: Optional[str] = Query(None, max_length=64, description="Optional exact region filter"),
     ):
         """Export one cached generation of pinned relay Clash entries.
 

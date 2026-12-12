@@ -17,7 +17,7 @@ from core.models import (
     Tier, BindingChangeRecord, BanRecord
 )
 from core.circuit import CircuitBreaker
-from core.storage_base import region_from_country
+from core.storage_base import canonical_region, region_from_country
 from core.quality import IPQualityEvaluator
 
 
@@ -45,6 +45,14 @@ _UPSERT_NODE_SQL = """
         -- (冻结 04:25 -> 04:30 load 后消失), 冻结形同虚设。与 dead_since /
         -- next_probe_allowed_at 的既有保护同口径: 既有行的 frozen 不被 yaml 清掉。
         tags=CASE
+            WHEN nodes.tags LIKE '%"geo-fixed"%' AND excluded.tags NOT LIKE '%"geo-fixed"%'
+            THEN json_insert(
+                CASE
+                    WHEN nodes.tags LIKE '%"frozen"%' AND excluded.tags NOT LIKE '%"frozen"%'
+                    THEN json_insert(excluded.tags, '$[#]', 'frozen')
+                    ELSE excluded.tags END,
+                '$[#]', 'geo-fixed'
+            )
             WHEN nodes.tags LIKE '%"frozen"%' AND excluded.tags NOT LIKE '%"frozen"%'
             THEN json_insert(excluded.tags, '$[#]', 'frozen')
             ELSE excluded.tags END,
@@ -390,7 +398,7 @@ class NodeStore:
                         new_tags = [tag for tag in new_tags if tag != "frozen"]
                     new_region, new_provider_region = node.region, node.provider_region
                     probe_region = region_from_country(res.country_code)
-                    if probe_region and probe_region != node.region and "genproxy" in node.tags:
+                    if probe_region and canonical_region(probe_region) != canonical_region(node.region) and "genproxy" in node.tags:
                         new_region = probe_region
                         new_provider_region = probe_region
                         if "geo-fixed" not in new_tags:

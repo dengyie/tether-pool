@@ -321,6 +321,12 @@ def main():
             new_proxies.append(p)
             new_listeners.append({"name": k["listener"], "type": "socks", "port": k["port"],
                                   "listen": "127.0.0.1", "proxy": k["name"], "udp": False})
+        old_ports = [
+            int(l["port"])
+            for l in main_cfg.get("listeners", [])
+            if str(l.get("name", "")).startswith(LISTENER_PREFIX)
+            and str(l.get("port", "")).isdigit()
+        ]
         main_cfg["proxies"] = [p for p in main_cfg["proxies"] if not p["name"].startswith(PROXY_PREFIX)]
         main_cfg["listeners"] = [l for l in main_cfg["listeners"] if not l["name"].startswith(LISTENER_PREFIX)]
         main_cfg["proxies"] += new_proxies
@@ -337,98 +343,98 @@ def main():
             nodes_d["nodes"] = keep
         new_names = {n["name"] for n in new_nodes}
 
-        # ---- 落盘 + 校验门 (2026-11-15 review P2: 原子写) ----
+        # ---- 隔离 staging mihomo -t 校验 → 写入 CFG → 桥核就绪 → 再写 NODES + core 重载 ----
         from atomic_yaml import atomic_write_text
-        cfg_before = CFG.read_bytes()
-        nodes_before = NODES.read_bytes()
-        atomic_write_text(CFG, yaml_safe_dump(main_cfg, allow_unicode=True, sort_keys=False))
+        from refresh_common import (
+            ListenerVerificationError,
+            apply_dynamic_refresh,
+            cleanup_dangling_bindings,
+            deploy_bridge_then_core,
+            file_snapshot,
+            quote_numeric_like_strings,
+            restore_file_snapshot_bytes,
+            validate_mihomo_staged,
+            wait_for_listeners,
+        )
+
+        cfg_text = yaml_safe_dump(
+            quote_numeric_like_strings(main_cfg), allow_unicode=True, sort_keys=False
+        )
+        nodes_text = yaml_safe_dump(
+            quote_numeric_like_strings(nodes_d), allow_unicode=True, sort_keys=False
+        )
         try:
-            t = subprocess.run(["/opt/ip-pool/bin/mihomo", "-t", "-d", str(CFG_DIR), "-f", str(CFG)],
-                               capture_output=True, text=True, timeout=180)
+            t = validate_mihomo_staged(cfg_text, CFG_DIR, runner=subprocess.run)
         except subprocess.TimeoutExpired:
-            # 校验挂死: 新 CFG 已落盘但未验证, 必须回滚旧配置
-            print("[PIGEONW_REFRESH_FAIL] mihomo -t timed out (180s) -> rolling back", file=sys.stderr)
-            latest = _latest_backup_or_fail(str(BACKUP_DIR / f"{CFG.name}.*-pigeonw"))
-            if latest is not None:
-                subprocess.run(["cp", latest, str(CFG)], timeout=30)
-            else:
-                atomic_write_text(CFG, cfg_before.decode("utf-8"))
+            print("[PIGEONW_REFRESH_FAIL] mihomo -t timed out (180s) -> aborted before live write", file=sys.stderr)
             raise
         if "successful" not in t.stdout + t.stderr:
             print("[PIGEONW_REFRESH_FAIL] mihomo -t failed: rc=%s out=%r err=%r" % (
                 t.returncode, t.stdout[-300:], t.stderr[-300:]), file=sys.stderr)
-            latest = _latest_backup_or_fail(str(BACKUP_DIR / f"{CFG.name}.*-pigeonw"))
-            if latest is not None:
-                subprocess.run(["cp", latest, str(CFG)], timeout=30)
-            else:
-                atomic_write_text(CFG, cfg_before.decode("utf-8"))
             return 1
-        atomic_write_text(NODES, yaml_safe_dump(nodes_d, allow_unicode=True, sort_keys=False))
 
-        # 2026-11-28 P0: systemctl/ss 硬编码在 tebi 容器必炸, 走 refresh_common。
-        # pigeonw 桥核拓扑 (tebi 实证): 无独立 pigeonw-bridge 进程, 其 slots 由
-        # huawei-bridge 主桥核承载 —— 容器侧只重启共用 api/gateway。
-        from refresh_common import apply_dynamic_refresh, wait_for_listeners
-        apply_dynamic_refresh()
-        ports = [slot_key(idx)["port"] for idx in assign]
-        listening = wait_for_listeners(ports, len(assign) - 2, timeout_s=30.0)
-        if listening < len(assign) - 2:
-            # 新状态已生效, 报 FAIL 会误导 (以为旧状态还在) —— 真回滚到部署前备份再重启。
-            print("[PIGEONW_REFRESH_FAIL] listeners missing: %d/%d up -> rolling back" % (
-                listening, len(assign)), file=sys.stderr)
-            cfg_bak = _latest_backup_or_fail(str(BACKUP_DIR / f"{CFG.name}.*-pigeonw"))
-            nodes_bak = _latest_backup_or_fail(str(BACKUP_DIR / "nodes.yaml.*-pigeonw"))
-            if cfg_bak is not None:
-                subprocess.run(["cp", cfg_bak, str(CFG)], check=False, timeout=30)
-            else:
-                atomic_write_text(CFG, cfg_before.decode("utf-8"))
-            if nodes_bak is not None:
-                subprocess.run(["cp", nodes_bak, str(NODES)], check=False, timeout=30)
-            else:
-                atomic_write_text(NODES, nodes_before.decode("utf-8"))
+        cfg_before = file_snapshot(CFG)
+        nodes_before = file_snapshot(NODES)
+        refresh_written = False
+        rollback_attempted = False
+
+        def _rollback_pigeonw():
+            try:
+                restore_file_snapshot_bytes(CFG, cfg_before)
+                restore_file_snapshot_bytes(NODES, nodes_before)
+            except Exception:
+                cfg_bak = _latest_backup_or_fail(str(BACKUP_DIR / f"{CFG.name}.*-pigeonw"))
+                nodes_bak = _latest_backup_or_fail(str(BACKUP_DIR / "nodes.yaml.*-pigeonw"))
+                if cfg_bak is None or nodes_bak is None:
+                    print("[PIGEONW_REFRESH_ROLLBACK_FAIL] missing rollback backup pair", file=sys.stderr)
+                    raise
+                restore_file_snapshot_bytes(CFG, (True, Path(cfg_bak).read_bytes()))
+                restore_file_snapshot_bytes(NODES, (True, Path(nodes_bak).read_bytes()))
             apply_dynamic_refresh()
-            listening2 = wait_for_listeners(ports, len(assign) - 2, timeout_s=30.0)
-            print("[PIGEONW_REFRESH_ROLLBACK] restored pre-refresh state, listeners=%d/%d" % (
-                listening2, len(assign)), file=sys.stderr)
-            return 1
+            if old_ports:
+                expected = max(0, len(old_ports) - 2)
+                listening2 = wait_for_listeners(old_ports, expected, timeout_s=30.0)
+                print("[PIGEONW_REFRESH_ROLLBACK] restored pre-refresh state, listeners=%d/%d" % (
+                    listening2, len(old_ports)), file=sys.stderr)
+                if listening2 < expected:
+                    print("[PIGEONW_REFRESH_ROLLBACK_FAIL] old listeners incomplete %d/%d" % (
+                        listening2, expected), file=sys.stderr)
+                    raise RuntimeError(f"rollback listeners missing: {listening2}/{expected}")
 
-        # ---- 悬空绑定清理 (部署验证通过后执行: 旧桥核活着时先清理, 请求可能重绑到已退役节点) ----
+        try:
+            atomic_write_text(CFG, cfg_text)
+            refresh_written = True
+            ports = [slot_key(idx)["port"] for idx in assign]
+            try:
+                listening, _ = deploy_bridge_then_core(
+                    ports,
+                    max(0, len(assign) - 2),
+                    lambda: atomic_write_text(NODES, nodes_text),
+                    timeout_s=30.0,
+                )
+            except ListenerVerificationError as err:
+                print("[PIGEONW_REFRESH_FAIL] listeners missing: %d/%d up -> rolling back" % (
+                    err.listening, len(assign)), file=sys.stderr)
+                rollback_attempted = True
+                _rollback_pigeonw()
+                refresh_written = False
+                return 1
+        except Exception:
+            if refresh_written and not rollback_attempted:
+                rollback_attempted = True
+                try:
+                    _rollback_pigeonw()
+                    refresh_written = False
+                except Exception as rb_err:
+                    print("[PIGEONW_REFRESH_ROLLBACK_FAIL] %s" % rb_err, file=sys.stderr)
+            raise
+
+        refresh_written = False
+        # ---- 悬空绑定清理 (部署验证通过后执行) ----
         dangling = old_node_names - new_names
         if dangling:
-            import sqlite3
-            from datetime import datetime as _dt
-            conn = sqlite3.connect(str(DB))
-            cur = conn.cursor()
-            ph = ",".join("?" * len(dangling))
-            # 2026-11-15 review P1: epoch 推进 + change 行 (to_node=NULL),
-            # 不删 binding_changes 历史 (保留窗由 prune_binding_changes 管)。
-            orphaned = cur.execute(
-                f"SELECT service, account_id, node_name FROM account_allocations "
-                f"WHERE node_name IN ({ph})", tuple(dangling)).fetchall()
-            cur.execute(f"DELETE FROM account_allocations WHERE node_name IN ({ph})", tuple(dangling))
-            n_alloc = cur.rowcount
-            now_str = _dt.now().isoformat()
-            services = sorted({r[0] for r in orphaned})
-            for svc in services:
-                cur.execute("""
-                    INSERT INTO binding_epoch_state (service, epoch, changed_at)
-                    VALUES (?, 1, ?)
-                    ON CONFLICT(service) DO UPDATE SET
-                        epoch = binding_epoch_state.epoch + 1, changed_at = excluded.changed_at
-                """, (svc, now_str))
-                epoch = cur.execute(
-                    "SELECT epoch FROM binding_epoch_state WHERE service = ?", (svc,)).fetchone()[0]
-                for s, acct, node in orphaned:
-                    if s != svc:
-                        continue
-                    cur.execute("""
-                        INSERT INTO binding_changes (service, epoch, account_id, from_node, to_node, reason, created_at)
-                        VALUES (?, ?, ?, ?, NULL, 'node_retired_dangling_cleanup', ?)
-                    """, (svc, epoch, acct, node, now_str))
-            conn.commit()
-            conn.close()
-            print(f"dangling bindings cleaned: {n_alloc} allocations over {len(dangling)} retired nodes "
-                  f"(epoch advanced for {services or 'no services'})")
+            n_alloc = cleanup_dangling_bindings(dangling, DB)
+            print(f"dangling bindings cleaned: {n_alloc} allocations over {len(dangling)} retired nodes")
 
         print("deployed: %d slots (kept=%d changed=%d retired=%d), verified listening=%d, nodes=%d" % (
             len(assign), len(assign) - len(changed), len(changed), len(retired), listening, len(keep)))

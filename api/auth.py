@@ -6,7 +6,8 @@ ADMIN_TOKEN, SERVICE_TOKENS, AUTH_COOKIE_NAME, and ADMIN_PATH_PREFIXES dynamical
 from `state` per request so runtime/test monkeypatches take effect immediately.
 """
 
-from typing import Any, Optional
+import json
+from typing import Any, Optional, Tuple
 
 from fastapi import Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
@@ -39,6 +40,30 @@ _BACKBONE_SELF_AUTH_PATHS = frozenset({
 })
 
 _AUTH_PEEK_BODY_LIMIT = 256 * 1024
+_MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+
+
+def _is_json_content_type(header_val: Optional[str]) -> bool:
+    media_type = (header_val or "").split(";", 1)[0].strip().lower()
+    return media_type == "application/json" or (
+        media_type.startswith("application/") and media_type.endswith("+json")
+    )
+
+
+async def _read_bounded_body(request: Request, limit: int) -> Tuple[Optional[bytes], bool]:
+    """Read request stream up to `limit` bytes, caching `_body` when within limit."""
+    chunks = []
+    total = 0
+    async for chunk in request.stream():
+        if not chunk:
+            continue
+        total += len(chunk)
+        if total > limit:
+            return None, True
+        chunks.append(chunk)
+    raw = b"".join(chunks)
+    request._body = raw
+    return raw, False
 
 
 def is_admin_path(path: str, prefixes: tuple = ADMIN_PATH_PREFIXES) -> bool:
@@ -70,34 +95,32 @@ def _provided_token(request: Request, cookie_name: str = AUTH_COOKIE_NAME) -> st
 
 
 async def _request_service(request: Request) -> Optional[str]:
-    """返回请求声明的唯一 service scope，冲突时返回不可授权哨兵。
-
-    支持通用 `service` 与反女巫/电池接口使用的 `target_service`；同时检查
-    query 和 JSON body，避免额外参数遮蔽 handler 实际消费的业务作用域。
-    Starlette 会缓存窥视过的 body，端点仍可正常解析。
-
-    2026-11-23 F4: 鉴权中间件在验证 token 前就 await request.json() 读完整
-    body —— 未认证请求可借超大 body 耗尽解析内存。加 content-length 上限
-    (业务 body 只有几 KB 的 scope 声明; 超限视为无 body, 鉴权口径不受影响,
-    后续 handler 自己按 413/422 拒绝)。"""
+    """返回请求声明的唯一 service scope，冲突或不可信校验时返回不可授权哨兵。"""
     scopes = [
         value.strip()
         for key in ("service", "target_service")
         for value in request.query_params.getlist(key)
         if value and value.strip()
     ]
-    # 256KB 上限: scope 声明只需几字节; 巨型 body 不为鉴权而解析
-    if (request.headers.get("content-type", "") or "").startswith("application/json"):
-        try:
-            raw_cl = request.headers.get("content-length")
-            if raw_cl is not None and 0 <= int(raw_cl) <= _AUTH_PEEK_BODY_LIMIT:
-                body = await request.json()
-            else:
-                body = None
-        except (ValueError, TypeError):
-            body = None  # 缺失/非数值 content-length -> 流式 body, 不窥视 (保守放行鉴权)
-        except Exception:
-            body = None
+    is_mutating = request.method.upper() in _MUTATING_METHODS
+    if _is_json_content_type(request.headers.get("content-type")):
+        raw_cl = request.headers.get("content-length")
+        if raw_cl is not None:
+            try:
+                cl_val = int(raw_cl)
+            except (TypeError, ValueError):
+                cl_val = -1
+            if cl_val < 0 or cl_val > _AUTH_PEEK_BODY_LIMIT:
+                return "__ambiguous_service_scope__" if is_mutating else None
+        raw_bytes, too_large = await _read_bounded_body(request, _AUTH_PEEK_BODY_LIMIT)
+        if too_large or raw_bytes is None:
+            return "__ambiguous_service_scope__" if is_mutating else None
+        body = None
+        if raw_bytes.strip():
+            try:
+                body = json.loads(raw_bytes.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                return "__ambiguous_service_scope__" if is_mutating else None
         if isinstance(body, dict):
             scopes.extend(
                 value.strip()
@@ -126,62 +149,45 @@ def make_bearer_auth_middleware(state: Any):
         if api_token or service_tokens or admin_token:
             if request.url.path != "/health" and request.url.path not in _BACKBONE_SELF_AUTH_PATHS:
                 token = _provided_token(request, cookie_name=cookie_name)
-                svc = await _request_service(request) if service_tokens else None
                 service_token_admin_path = is_admin_path(request.url.path, prefixes=admin_prefixes)
 
                 def _tok_eq(a: Optional[str], b: Optional[str]) -> bool:
-                    # 时序安全 + bytes 比较 —— 共享实现 core/auth_utils.secret_eq
-                    # (2026-11-28 review P2: 与网关 _password_ok 同源不同名, 收敛单处)
                     return secret_eq(a, b)
 
                 if api_token and _tok_eq(token, api_token):
                     authorized = True
                 elif (admin_token and service_token_admin_path
                       and _tok_eq(token, admin_token)):
-                    # 管理专用令牌: 仅 admin 路径; 消费方 token 不能借此变成
-                    # 管理凭据 (上面 service_token_admin_path 分支仍拒绝它们)。
                     authorized = True
-                elif (
-                    request.url.path == "/v1/nodes"
-                    and request.method in ("GET", "HEAD")
-                    and service_tokens
-                    and svc in (None, "backbone")
-                    and token
-                    and _tok_eq(token, (service_tokens.get("backbone") or "").strip())
-                ):
-                    # Least-privilege read-only node listing for backbone latency probers.
-                    # Never grants writes, single-node admin routes, or other service tokens.
-                    authorized = True
-                elif service_token_admin_path:
-                    # A consumer token must never become an admin credential merely by
-                    # adding ?service=<consumer> to an infrastructure route.
+                elif request.method.upper() in _MUTATING_METHODS and not token:
+                    # Unauthenticated mutating requests are always unauthorized; never
+                    # buffer chunked/oversized JSON bodies before checking credentials.
                     authorized = False
-                elif service_tokens and svc is not None and token and _tok_eq(token, service_tokens.get(svc)):
-                    authorized = True
-                elif api_token:
-                    # 全局令牌模式 (既有行为): 除 /health 外一律要求全局令牌,
-                    # dashboard 走 ?token= 换 cookie 握手。
-                    authorized = False
-                elif svc is None:
-                    # 仅 per-service 模式: 读类端点 (GET/HEAD: dashboard / metrics /
-                    # node_pipeline) 维持 Mesh 内网现状放行 (需求 §8)。
-                    # 2026-11-15 review api#2: 破坏性端点 (POST/DELETE — delete /
-                    # bulk-disable / config reload / circuit reset / disable) 若也
-                    # fail-open, "tokenized 部署" 实际形同虚设 —— 任何无 service
-                    # 请求都能删节点。写操作一律要求凭据 (全局令牌或对应 service 令牌)。
-                    if request.method in ("GET", "HEAD", "OPTIONS"):
+                else:
+                    svc = await _request_service(request) if service_tokens else None
+                    if svc == "__ambiguous_service_scope__":
+                        authorized = False
+                    elif (
+                        request.url.path == "/v1/nodes"
+                        and request.method in ("GET", "HEAD")
+                        and service_tokens
+                        and svc in (None, "backbone")
+                        and token
+                        and _tok_eq(token, (service_tokens.get("backbone") or "").strip())
+                    ):
                         authorized = True
+                    elif service_token_admin_path:
+                        authorized = False
+                    elif service_tokens and svc is not None and token and _tok_eq(token, service_tokens.get(svc)):
+                        authorized = True
+                    elif api_token:
+                        authorized = False
+                    elif svc is None:
+                        authorized = request.method in ("GET", "HEAD", "OPTIONS")
+                    elif not service_tokens or svc not in service_tokens:
+                        authorized = request.method in ("GET", "HEAD", "OPTIONS")
                     else:
                         authorized = False
-                elif svc not in service_tokens:
-                    # 未配专用令牌的 service: 读放行; 写一律要求凭据。
-                    # 2026-11-19 review P0: 旧写法 `not token or method in GET...` 在
-                    # "无凭据 + 写端点 + ?service=<任意未配名>" 时 fail-open, 一句
-                    # query 参数就绕过了整个 fail-closed 设计 (注释声称的方向相反)。
-                    authorized = request.method in ("GET", "HEAD", "OPTIONS")
-                else:
-                    # 目标 service 配了专用令牌: 必须持匹配令牌。
-                    authorized = False
                 if not authorized:
                     if api_token:
                         # Browsers cannot attach an Authorization header to a navigation request,

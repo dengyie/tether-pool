@@ -27,11 +27,11 @@ is_loopback_host() {
     esac
 }
 
-if ! is_loopback_host "$HOST" && [ -z "${IP_POOL_API_TOKEN:-}" ]; then
+if ! is_loopback_host "$HOST" && [ -z "${IP_POOL_API_TOKEN//[[:space:]]/}" ]; then
     echo "[-] HOST=$HOST is non-loopback but IP_POOL_API_TOKEN is not set" >&2
     exit 1
 fi
-if ! is_loopback_host "$GATEWAY_HOST" && [ -z "${GATEWAY_PASSWORD:-}" ]; then
+if ! is_loopback_host "$GATEWAY_HOST" && [ -z "${GATEWAY_PASSWORD//[[:space:]]/}" ]; then
     echo "[-] GATEWAY_HOST=$GATEWAY_HOST is non-loopback but GATEWAY_PASSWORD is not set" >&2
     exit 1
 fi

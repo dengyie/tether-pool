@@ -1,20 +1,13 @@
 #!/usr/bin/env bash
 # Sequential overnight dynamic-pool refresh orchestrator.
-# Avoids concurrent bridge-writer lock contention & mihomo restart races
-# across sub, pigeonw, skyward, and teleapisub refresh jobs.
+# Uses secrets_env.py (--scope refresh, zero shell eval) so unquoted '&' in
+# subscription URLs is never split by bash.
 set -u
 
 SECRETS_FILE="${IP_POOL_SECRETS_FILE:-/etc/ip-pool-secrets.env}"
 REPO_DIR="${IP_POOL_DIR:-/opt/ip-pool}"
 PYTHON_BIN="${IP_POOL_PYTHON:-/usr/bin/python3}"
 LOG_DIR="${IP_POOL_REFRESH_LOG_DIR:-/var/log}"
-
-if [ -r "$SECRETS_FILE" ]; then
-  set -a
-  # shellcheck disable=SC1090
-  . "$SECRETS_FILE"
-  set +a
-fi
 
 cd "$REPO_DIR" || exit 1
 
@@ -24,9 +17,33 @@ run_step() {
   local logfile="$3"
   local rc=0
   printf '[%s] [overnight] starting %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$name" >> "$logfile"
-  (
-    cd "$REPO_DIR" && "$PYTHON_BIN" "$REPO_DIR/scripts/$script"
-  ) >> "$logfile" 2>&1
+  if [ -f "$REPO_DIR/scripts/secrets_env.py" ]; then
+    (
+      cd "$REPO_DIR" && "$PYTHON_BIN" "$REPO_DIR/scripts/secrets_env.py" \
+        --scope refresh --secrets-file "$SECRETS_FILE" \
+        -- "$PYTHON_BIN" "$REPO_DIR/scripts/$script"
+    ) >> "$logfile" 2>&1
+  else
+    (
+      cd "$REPO_DIR" && "$PYTHON_BIN" -c '
+import os, re, sys
+sec, scr = sys.argv[1], sys.argv[2]
+env = dict(os.environ)
+if os.path.exists(sec):
+    for raw in open(sec, encoding="utf-8"):
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k, v = k.strip(), v.strip()
+        if len(v) >= 2 and ((v[0] == v[-1] == "\"") or (v[0] == v[-1] == chr(39))):
+            v = v[1:-1]
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k):
+            env.setdefault(k, v)
+os.execvpe(sys.executable, [sys.executable, scr], env)
+' "$SECRETS_FILE" "$REPO_DIR/scripts/$script"
+    ) >> "$logfile" 2>&1
+  fi
   rc=$?
   printf '[%s] [overnight] finished %s rc=%d\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$name" "$rc" >> "$logfile"
   return "$rc"

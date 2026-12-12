@@ -93,7 +93,7 @@ def test_settings_invalid_yaml_values_fall_back_and_timeout_accepts_fraction(mon
     }})
     assert settings_state.PROBE_INTERVAL_SECONDS == 300
     assert settings_state.prober.timeout == pytest.approx(0.125)
-    assert settings_state.PROBE_CONCURRENCY == 0
+    assert settings_state.PROBE_CONCURRENCY == 50
     assert settings_state.PROBE_HISTORY_KEEP_DAYS == 7
 
 

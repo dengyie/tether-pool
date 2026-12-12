@@ -428,7 +428,7 @@ class Prober:
                 # 真的恢复, 需人工 POST /v1/probe?force 或 revive, 防止 dead_since
                 # 锚点被偶然探活抖动清掉、驱逐倒计时被打断。
                 nodes = [n for n in nodes if "frozen" not in n.tags]
-        sem = asyncio.Semaphore(concurrency)
+        sem = asyncio.Semaphore(max(1, int(concurrency or 1)))
         # Mesh probes all funnel through the single mesh-chain gateway +
         # EasyTier SOCKS5 hop, which saturates under burst concurrency
         # (measured 2026-12-04: x5 ok, x24+ all 12s timeouts while curl

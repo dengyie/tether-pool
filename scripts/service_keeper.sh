@@ -1,52 +1,54 @@
 #!/usr/bin/env bash
-# service_keeper.sh — 通用 Python 服务守护循环 (respawn on crash).
+# service_keeper.sh — 通用 Python 服务守护循环 (respawn on crash; 用于 start.sh 本地开发).
 # 用法: service_keeper.sh <name> <logfile> <cmd...>
-# 生命周期归 start.sh 管理: kill 本进程 (TERM/INT) 会连带杀掉当前服务子进程。
-# 退避: 服务存活 <10s 视为快速失败, 重生间隔 2s→4s→…→60s 封顶 (启动错误不刷日志);
-# 存活 ≥10s 自动重置回 2s。(与 bridge_keeper.sh 同语义, 2026-11-28 review P0:
-# api/gateway 此前是裸 nohup, 崩溃即静默停服。)
+# 生产 systemd / supervisord 单元直接 exec 目标进程 (通过 secrets_env.py 加载 scoped 凭据),
+# 不在此壳外再套一层守护。
 NAME="$1"; shift
 LOG="$1"; shift
-
-# Supervisor has no systemd EnvironmentFile support. Load the same root-only
-# secret contract before spawning the API/embedded gateway child.
+SCRIPT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" >/dev/null 2>&1 && pwd )"
+PYTHON_BIN="${IP_POOL_PYTHON:-python3}"
 SECRETS_FILE="${IP_POOL_SECRETS_FILE:-/etc/ip-pool-secrets.env}"
-if [ -r "$SECRETS_FILE" ]; then
-    set -a
-    # shellcheck disable=SC1090
-    . "$SECRETS_FILE"
-    set +a
-fi
-if [ "$NAME" = "api" ] && [ "${IP_POOL_EMBED_GATEWAY:-0}" = "1" ]; then
-    case "${GATEWAY_PASSWORD:-}" in
-        *[![:space:]]*) : ;;
-        *)
-            echo "[service-keeper:$NAME] GATEWAY_PASSWORD must be set and non-blank" >&2
-            exit 1
-            ;;
-    esac
-fi
 
 CHILD=""
+SLEEP_PID=""
 FAILS=0
 
 log() { echo "[service-keeper:$NAME] $* at $(date '+%F %T')" >> "$LOG"; }
 
 stop() {
     log "keeper stopping (signal), killing child ${CHILD:-none}"
-    [ -n "$CHILD" ] && kill "$CHILD" 2>/dev/null
+    [ -n "$SLEEP_PID" ] && kill "$SLEEP_PID" 2>/dev/null || true
+    if [ -n "$CHILD" ] && kill -0 "$CHILD" 2>/dev/null; then
+        kill "$CHILD" 2>/dev/null || true
+        for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+            kill -0 "$CHILD" 2>/dev/null || break
+            sleep 0.5
+        done
+        if kill -0 "$CHILD" 2>/dev/null; then
+            kill -9 "$CHILD" 2>/dev/null || true
+        fi
+        wait "$CHILD" 2>/dev/null || true
+    fi
     exit 0
 }
 trap stop TERM INT
 
+if [ "$NAME" = "api" ] || [ "$NAME" = "gateway" ]; then
+    "$PYTHON_BIN" "$SCRIPT_DIR/secrets_env.py" --scope core --secrets-file "$SECRETS_FILE" --check-only >> "$LOG" 2>&1 || exit 1
+    SPAWN_CMD=("$PYTHON_BIN" "$SCRIPT_DIR/secrets_env.py" --scope core --secrets-file "$SECRETS_FILE" -- "$@")
+else
+    SPAWN_CMD=("$@")
+fi
+
 log "keeper started (pid $$, name=$NAME)"
 START=$(date +%s)
 while :; do
-    "$@" >> "$LOG" 2>&1 &
+    "${SPAWN_CMD[@]}" >> "$LOG" 2>&1 &
     CHILD=$!
     log "spawned service pid=$CHILD"
     wait "$CHILD"
     RC=$?
+    CHILD=""
     now=$(date +%s)
     if [ $((now - START)) -ge 10 ]; then
         FAILS=0
@@ -61,5 +63,8 @@ while :; do
     fi
     log "service exited (rc=$RC, uptime=$((now - START))s), respawning in ${DELAY}s (fails=$FAILS)"
     START=$now
-    sleep "$DELAY"
+    sleep "$DELAY" &
+    SLEEP_PID=$!
+    wait "$SLEEP_PID" 2>/dev/null || true
+    SLEEP_PID=""
 done

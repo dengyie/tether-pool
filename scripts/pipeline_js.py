@@ -182,7 +182,7 @@ def group_kind(group: dict) -> str:
     - 'mesh':       kind=mesh — EasyTier mesh 宿主机直连 socks5 (节点 host=mesh IP,
                     无桥核/无 Verge/无 listener, check L4 = 远端拨测, heal 只同步 nodes.yaml)
     - 'verge':      默认 — Clash Verge 注入组 (Script.js 托管块 + mihomo 活体)"""
-    if (group.get("bridge_core") or {}).get("type") == "standalone-mihomo":
+    if (group.get("bridge_core") or {}).get("type") in ("standalone-mihomo", "static-standalone-mihomo"):
         return "standalone"
     if group.get("kind") == "mesh":
         return "mesh"

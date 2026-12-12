@@ -46,6 +46,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 from core.models import ProxyNode
 from core.quality import IPQualityEvaluator
 from core.region_guard import is_cn_region
+from core.storage_base import canonical_region
 
 _SERVABLE_STATUSES = frozenset({"healthy"})
 
@@ -63,6 +64,7 @@ class SelectionConfig:
     exclude_cn: bool = True
     fault_domain_cap: int = 8
     max_new: int = 5
+    upgrade_margin: int = 0
     dedupe_endpoints: bool = True
     dedupe_exit_ip: bool = True
 
@@ -158,21 +160,53 @@ def membership_hash(names: Iterable[str]) -> str:
     return hashlib.sha256(joined.encode("utf-8")).hexdigest()[:16] if joined else ""
 
 
+def summarize_selection(chosen: Sequence[ProxyNode]) -> Tuple[Dict[str, Any], int, str]:
+    """Compute (composition, fd_max, membership_hash) for any ordered node list."""
+    names = [n.name for n in chosen]
+    regions: Counter = Counter(n.region for n in chosen)
+    egress_types: Counter = Counter(n.egress_type for n in chosen)
+    fault_domains: Counter = Counter(fault_domain_of(n) for n in chosen)
+    fd_max = max(fault_domains.values()) if fault_domains else 0
+    composition: Dict[str, Any] = {
+        "regions": dict(regions),
+        "egress_types": dict(egress_types),
+        "fault_domains": dict(fault_domains),
+        "ipv4_capable": sum(1 for n in chosen if is_ipv4_capable(n)),
+    }
+    return composition, fd_max, membership_hash(names)
+
+
 def _eligible(node: ProxyNode, cfg: SelectionConfig) -> bool:
     if node.status not in _SERVABLE_STATUSES:
         return False
-    if cfg.region and node.region != cfg.region:
+    if cfg.region and canonical_region(node.region) != canonical_region(cfg.region):
         return False
     if cfg.exclude_cn and is_cn_region(node.region):
         return False
     return export_score(node) >= cfg.min_score
 
 
-def _dedupe(ordered: List[ProxyNode], cfg: SelectionConfig) -> List[ProxyNode]:
+def _dedupe(
+    ordered: List[ProxyNode],
+    cfg: SelectionConfig,
+    prev_names: frozenset = frozenset(),
+) -> List[ProxyNode]:
     seen_endpoint = set()
     seen_exit_ip = set()
     out: List[ProxyNode] = []
-    for node in ordered:
+    margin = max(0, int(getattr(cfg, "upgrade_margin", 0)))
+    if prev_names:
+        candidates = sorted(
+            ordered,
+            key=lambda n: (
+                -(export_score(n) + (margin if n.name in prev_names else 0)),
+                0 if n.name in prev_names else 1,
+                quality_key(n),
+            ),
+        )
+    else:
+        candidates = ordered
+    for node in candidates:
         endpoint = (node.host, node.port)
         exit_ip = (node.exit_ip or "").strip()
         if cfg.dedupe_endpoints and endpoint in seen_endpoint:
@@ -183,6 +217,8 @@ def _dedupe(ordered: List[ProxyNode], cfg: SelectionConfig) -> List[ProxyNode]:
         if exit_ip:
             seen_exit_ip.add(exit_ip)
         out.append(node)
+    if prev_names:
+        out.sort(key=quality_key)
     return out
 
 
@@ -270,8 +306,21 @@ def _apply_caps(
                 _add(node)
                 if budget > 0:
                     budget -= 1
-            else:
-                _add(weakest)  # spread/dedupe blocked the swap, not quality
+                continue
+            _add(weakest)
+            fd = fault_domain_of(node)
+            if cap > 0 and fd_counts[fd] >= cap:
+                same_fd = [c for c in chosen if fault_domain_of(c) == fd]
+                if same_fd:
+                    fd_weakest = max(same_fd, key=quality_key)
+                    if export_score(node) > export_score(fd_weakest):
+                        _drop(fd_weakest)
+                        if _fits(node):
+                            _add(node)
+                            if budget > 0:
+                                budget -= 1
+                        else:
+                            _add(fd_weakest)
 
     chosen.sort(key=quality_key)
     fd_max = max(fd_counts.values()) if fd_counts else 0
@@ -287,21 +336,12 @@ def select_nodes(
     prev = frozenset(prev_names)
     eligible = [n for n in nodes if _eligible(n, cfg)]
     ordered = sorted(eligible, key=quality_key)
-    qualified = _dedupe(ordered, cfg)
+    qualified = _dedupe(ordered, cfg, prev)
     chosen, fd_max = _apply_caps(qualified, cfg, prev)
 
     names = [n.name for n in chosen]
     newcomers = sum(1 for n in names if n not in prev) if prev else 0
-
-    regions: Counter = Counter(n.region for n in chosen)
-    egress_types: Counter = Counter(n.egress_type for n in chosen)
-    fault_domains: Counter = Counter(fault_domain_of(n) for n in chosen)
-    composition: Dict[str, Any] = {
-        "regions": dict(regions),
-        "egress_types": dict(egress_types),
-        "fault_domains": dict(fault_domains),
-        "ipv4_capable": sum(1 for n in chosen if is_ipv4_capable(n)),
-    }
+    composition, summary_fd_max, mhash = summarize_selection(chosen)
 
     return Selection(
         nodes=chosen,
@@ -309,7 +349,7 @@ def select_nodes(
         qualified=len(qualified),
         truncated=len(qualified) > len(chosen),
         newcomers=newcomers,
-        fd_max=fd_max,
-        membership_hash=membership_hash(names),
+        fd_max=summary_fd_max if chosen else fd_max,
+        membership_hash=mhash,
         composition=composition,
     )

@@ -400,7 +400,8 @@ class BindingStore:
             with self._immediate_txn(conn):
                 rows = conn.execute("""
                     SELECT a.service, a.account_id, a.node_name,
-                           a.bound_region AS bound_region, n.region AS node_region
+                           a.bound_region AS bound_region, n.region AS node_region,
+                           n.status AS node_status
                     FROM account_allocations a
                     JOIN nodes n ON n.name = a.node_name
                     WHERE a.bound_region <> ''

@@ -5,6 +5,7 @@ Transparently maps client requests to sticky EasyTier SOCKS5 exits based on head
 
 import asyncio
 import collections
+import ipaddress
 import logging
 import os
 import sqlite3
@@ -569,21 +570,11 @@ class ForwardProxyGateway:
             chain=f"{MESH_CHAIN_HOST}:{MESH_CHAIN_PORT}")
 
     async def _record_pinned_refusal(self, reason: str) -> None:
-        """Count fail-closed pinned refusals (2026-12-10 §108).
-
-        Pinned requests never fail over, so a 503 is the only signal the consumer
-        gets — and until now it was invisible on /metrics (production logs showed
-        0 such refusals, but nobody could prove it was 0 rather than unmeasured).
-        Best-effort: a metric write failure must not turn a 503 into a 500.
-        """
+        """Count fail-closed pinned refusals (2026-12-10 §108) via metrics buffer."""
         try:
-            await asyncio.to_thread(
-                self.storage.incr_metric,
-                "ip_pool_gateway_pinned_unavailable_total",
-                {"reason": reason},
-            )
+            self._ensure_metrics_collector().record_pinned_refusal(reason)
         except Exception:
-            logger.warning("pinned refusal metric write failed", exc_info=True)
+            logger.warning("pinned refusal metric buffer failed", exc_info=True)
 
     async def _open_pinned_upstream(
         self,
@@ -648,6 +639,7 @@ class ForwardProxyGateway:
             # 不是本节点的错 —— 跳过探活写库 (避免舰队误标 dead)。pinned 语义
             # 不变: 不换节点, 直接报错。
             self._record_attempts(1)
+            await self._record_pinned_refusal("mesh_chain_unreachable")
             logger.error("pinned upstream %s connect failed: mesh chain gateway "
                          "%s:%s unreachable; node feedback skipped (chain-level outage)",
                          node.name, MESH_CHAIN_HOST, MESH_CHAIN_PORT)
@@ -669,6 +661,7 @@ class ForwardProxyGateway:
                 logger.error("[-] Probe-result write failed for pinned %s: %s",
                              node.name, probe_err)
             self._record_attempts(1)
+            await self._record_pinned_refusal("connect_failed")
             # 2026-11-23 G2 同口径: 内部细节只落日志, 不进客户端响应体。
             logger.error("pinned upstream %s connect failed for %s: %s",
                          node.name, target_host, fmt_exc(exc))
@@ -1428,9 +1421,41 @@ class ForwardProxyGateway:
             self._target_probe_runner = runner
         await runner.run()
 
+    @staticmethod
+    def _is_loopback_host(host: str) -> bool:
+        cleaned = (host or "").strip()
+        if cleaned.startswith("[") and cleaned.endswith("]"):
+            cleaned = cleaned[1:-1]
+        if cleaned.lower() == "localhost":
+            return True
+        try:
+            return ipaddress.ip_address(cleaned).is_loopback
+        except ValueError:
+            return False
+
     async def start(self):
+        if (
+            not self._is_loopback_host(self.host)
+            and not self.password
+            and os.environ.get("IP_POOL_ALLOW_UNAUTHENTICATED_GATEWAY", "").strip() != "1"
+        ):
+            raise RuntimeError(
+                f"Refusing to bind ForwardProxyGateway on non-loopback host {self.host!r} "
+                "without GATEWAY_PASSWORD"
+            )
+        if not self.password:
+            logger.warning(
+                "GATEWAY_PASSWORD not set: running unauthenticated on loopback host %s:%s",
+                self.host,
+                self.port,
+            )
         self.server = await asyncio.start_server(self.handle_client, self.host, self.port)
-        logger.info("Unified Forward Proxy Gateway listening on %s:%s", self.host, self.port)
+        logger.info(
+            "Unified Forward Proxy Gateway listening on %s:%s (auth=%s)",
+            self.host,
+            self.port,
+            "enabled" if self.password else "disabled",
+        )
 
         def _task_done_callback(name: str):
             def _cb(task: asyncio.Task):

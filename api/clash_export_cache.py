@@ -25,8 +25,14 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from core.export_selector import Selection, SelectionConfig, select_nodes
+from core.export_selector import (
+    Selection,
+    SelectionConfig,
+    select_nodes,
+    summarize_selection,
+)
 from core.models import ProxyNode
+from core.storage_base import canonical_region
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +45,7 @@ _MAX_CACHED_KEYS = 16
 # Fallback generation age: 2 sweeps. A sweep refreshes every 300 s; expiry only
 # matters if the sweep loop stalls, and then the DB is still the best truth.
 _FALLBACK_TTL_SECONDS = 600.0
+_EMPTY_TTL_SECONDS = 30.0
 
 # Default generation key. Derived from the policy dataclass on purpose: this used
 # to be a hardcoded `(30, 70, None)` while the route default moved to 65 (§114),
@@ -57,6 +64,7 @@ class _Entry:
     generation: int
     created_at: float          # wall clock, for the payload
     created_mono: float        # monotonic, for TTL
+    last_used_mono: float = 0.0
 
 
 @dataclass
@@ -109,15 +117,14 @@ def _config(state: Any, key: Tuple[int, int, Optional[str]]) -> SelectionConfig:
     )
 
 
-def _prev_names(state: Any, key: Tuple[int, int, Optional[str]]) -> Tuple[str, ...]:
-    """Previous membership for hysteresis: same key first, then the default key.
+def _normalize_region(region: Optional[str]) -> Optional[str]:
+    cleaned = (region or "").strip()
+    return canonical_region(cleaned) if cleaned else None
 
-    A one-off filtered request (e.g. `region=tokyo`) should not restart the
-    membership from scratch; borrowing the default generation keeps the
-    incumbent budget meaningful.
-    """
-    cache = _cache_map(state)
-    entry = cache.get(key) or cache.get(DEFAULT_KEY)
+
+def _prev_names(state: Any, key: Tuple[int, int, Optional[str]]) -> Tuple[str, ...]:
+    """Previous membership for hysteresis, scoped strictly to the same key."""
+    entry = _cache_map(state).get(key)
     return entry.selection.names if entry else ()
 
 
@@ -126,21 +133,19 @@ def _record_metrics(
     selection: Selection,
     trigger: str,
     key: Tuple[int, int, Optional[str]],
+    *,
+    had_previous: bool = False,
 ) -> None:
     """Emit generation counters/gauges. Best-effort: metrics must never break export."""
     storage = getattr(state, "storage", None)
     if storage is None:
         return
     try:
-        storage.incr_metrics([
+        items = [
             ("ip_pool_export_generation_total", {"trigger": trigger}, 1.0),
             ("ip_pool_export_newcomers_total", {}, float(selection.newcomers)),
-        ])
-        # The unlabelled gauges describe the *default* export — the generation the
-        # probe sweep refreshes. A caller-driven filtered generation (region= /
-        # min_score= / limit=) would overwrite them with a much smaller set and
-        # leave the value unreadable, so only the default key may write them
-        # (§114 review P2-2). Filtered rebuilds still bump the counters above.
+        ]
+        storage.incr_metrics(items)
         if key != DEFAULT_KEY:
             return
         gauges = {
@@ -156,10 +161,15 @@ def _record_metrics(
 
 
 def _prune_cache(cache: Dict[Tuple[int, int, Optional[str]], _Entry]) -> None:
-    """Keep the cache bounded: region/limit/min_score are caller-controlled."""
+    """Evict least-recently-used non-default keys while keeping DEFAULT_KEY pinned."""
     if len(cache) <= _MAX_CACHED_KEYS:
         return
-    for key, _entry in sorted(cache.items(), key=lambda kv: kv[1].created_mono)[:-_MAX_CACHED_KEYS]:
+    victims = sorted(
+        ((k, e.last_used_mono or e.created_mono) for k, e in cache.items() if k != DEFAULT_KEY),
+        key=lambda kv: kv[1],
+    )
+    excess = len(cache) - _MAX_CACHED_KEYS
+    for key, _ in victims[:excess]:
         cache.pop(key, None)
 
 
@@ -168,18 +178,23 @@ def _rebuild(
     key: Tuple[int, int, Optional[str]],
     cache: Dict[Tuple[int, int, Optional[str]], _Entry],
     trigger: str,
+    *,
+    healthy_nodes: Optional[Sequence[ProxyNode]] = None,
 ) -> _Entry:
     """Build one generation. Caller must hold the lock."""
-    storage = state.storage
-    nodes = storage.list_nodes(status="healthy")
-    selection = select_nodes(nodes, _config(state, key), _prev_names(state, key))
+    nodes = healthy_nodes if healthy_nodes is not None else state.storage.list_nodes(status="healthy")
+    had_previous = key in cache
+    prev = cache[key].selection.names if had_previous else ()
+    selection = select_nodes(nodes, _config(state, key), prev)
     generation = int(getattr(state, "_clash_export_generation", 0)) + 1
     state._clash_export_generation = generation
+    now_mono = time.monotonic()
     entry = _Entry(
         selection=selection,
         generation=generation,
         created_at=time.time(),
-        created_mono=time.monotonic(),
+        created_mono=now_mono,
+        last_used_mono=now_mono,
     )
     cache[key] = entry
     _prune_cache(cache)
@@ -191,7 +206,7 @@ def _rebuild(
         selection.newcomers, selection.fd_max,
         selection.composition.get("ipv4_capable", 0), selection.membership_hash,
     )
-    _record_metrics(state, selection, trigger, key)
+    _record_metrics(state, selection, trigger, key, had_previous=had_previous)
     return entry
 
 
@@ -229,6 +244,34 @@ def reset(state: Any) -> None:
         setattr(state, "_clash_export_generation", 0)
 
 
+def _snapshot_from_entry(
+    entry: _Entry,
+    live: List[ProxyNode],
+    *,
+    served_from_cache: bool,
+) -> ExportSnapshot:
+    selection = entry.selection
+    if len(live) != len(selection.nodes):
+        comp, fd_max, mhash = summarize_selection(live)
+    else:
+        comp = dict(selection.composition)
+        fd_max = selection.fd_max
+        mhash = selection.membership_hash
+    return ExportSnapshot(
+        nodes=live,
+        eligible=selection.eligible,
+        qualified=selection.qualified,
+        truncated=selection.truncated,
+        newcomers=selection.newcomers,
+        fd_max=fd_max,
+        membership_hash=mhash,
+        composition=comp,
+        generation=entry.generation,
+        created_at=entry.created_at,
+        served_from_cache=served_from_cache,
+    )
+
+
 def get_export(
     state: Any,
     limit: int,
@@ -236,18 +279,23 @@ def get_export(
     region: Optional[str],
 ) -> ExportSnapshot:
     """Serve the current generation, rebuilding on miss/expiry/all-members-gone."""
-    key: Tuple[int, int, Optional[str]] = (int(limit), int(min_score), region)
+    key: Tuple[int, int, Optional[str]] = (int(limit), int(min_score), _normalize_region(region))
     ttl = _ttl(state)
     with _lock(state):
         cache = _cache_map(state)
         entry = cache.get(key)
+        now_mono = time.monotonic()
         trigger = "cache"
         if entry is None:
             trigger = "cold"
-        elif time.monotonic() - entry.created_mono > ttl:
-            trigger = "lazy"
+        else:
+            effective_ttl = min(ttl, _EMPTY_TTL_SECONDS) if not entry.selection.nodes else ttl
+            if now_mono - entry.created_mono > effective_ttl:
+                trigger = "lazy"
         if trigger != "cache":
             entry = _rebuild(state, key, cache, trigger)
+        else:
+            entry.last_used_mono = now_mono
         live = _servable_nodes(state, entry.selection.nodes)
         if entry.selection.nodes and not live:
             # Whole generation became unservable (e.g. one host taking 10 members
@@ -256,28 +304,11 @@ def get_export(
             live = entry.selection.nodes
             trigger = "empty"
 
-    selection = entry.selection
-    return ExportSnapshot(
-        nodes=live,
-        eligible=selection.eligible,
-        qualified=selection.qualified,
-        truncated=selection.truncated,
-        newcomers=selection.newcomers,
-        fd_max=selection.fd_max,
-        membership_hash=selection.membership_hash,
-        composition=dict(selection.composition),
-        generation=entry.generation,
-        created_at=entry.created_at,
-        served_from_cache=trigger == "cache",
-    )
+    return _snapshot_from_entry(entry, live, served_from_cache=(trigger == "cache"))
 
 
 def refresh_generation(state: Any, reason: str = "sweep") -> Optional[ExportSnapshot]:
-    """Rebuild the default generation. Called once at the end of a probe sweep.
-
-    Runs in a worker thread (the sweep calls it through `asyncio.to_thread`) so
-    the full-table read does not block the event loop.
-    """
+    """Rebuild the default generation and all active cached keys once per sweep."""
     try:
         return _refresh_default(state, reason)
     except Exception:
@@ -286,24 +317,18 @@ def refresh_generation(state: Any, reason: str = "sweep") -> Optional[ExportSnap
 
 
 def _refresh_default(state: Any, reason: str) -> ExportSnapshot:
-    key = DEFAULT_KEY
     with _lock(state):
-        entry = _rebuild(state, key, _cache_map(state), reason)
-        live = _servable_nodes(state, entry.selection.nodes)
-    selection = entry.selection
-    return ExportSnapshot(
-        nodes=live,
-        eligible=selection.eligible,
-        qualified=selection.qualified,
-        truncated=selection.truncated,
-        newcomers=selection.newcomers,
-        fd_max=selection.fd_max,
-        membership_hash=selection.membership_hash,
-        composition=dict(selection.composition),
-        generation=entry.generation,
-        created_at=entry.created_at,
-        served_from_cache=False,
-    )
+        cache = _cache_map(state)
+        healthy_nodes = state.storage.list_nodes(status="healthy")
+        other_keys = [k for k in list(cache.keys()) if k != DEFAULT_KEY]
+        default_entry = _rebuild(
+            state, DEFAULT_KEY, cache, reason, healthy_nodes=healthy_nodes
+        )
+        for key in other_keys:
+            if key in cache:
+                _rebuild(state, key, cache, reason, healthy_nodes=healthy_nodes)
+        live = _servable_nodes(state, default_entry.selection.nodes)
+    return _snapshot_from_entry(default_entry, live, served_from_cache=False)
 
 
 async def refresh_generation_async(state: Any, reason: str = "sweep") -> None:

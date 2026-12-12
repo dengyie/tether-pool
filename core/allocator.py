@@ -18,6 +18,7 @@ from core.models import (
     AccountAllocationItem, AllocationStrategy
 )
 from core.storage import Storage
+from core.storage_base import canonical_region
 from core.locks import BINDING_WRITE_LOCK
 from core.router import CapacityExhaustedError
 from core.ban import node_isp, ip_in_excluded_nets, collect_ban_exclusions
@@ -98,7 +99,7 @@ class AllocationEngine:
                      p_status: str, p_tier: Optional[str]) -> bool:
             return (
                 n.status == p_status
-                and (p_region is None or n.region == p_region)
+                and (p_region is None or canonical_region(n.region) == canonical_region(p_region))
                 and (p_egress is None or n.egress_type == p_egress)
                 and (p_tier is None or n.tier == p_tier)
             )
@@ -150,7 +151,7 @@ class AllocationEngine:
             if not nodes and region:
                 # region-only 中间档 (对齐 Router: region+egress -> region -> 全球)
                 nodes = [
-                    n for n in snap if n.region == region
+                    n for n in snap if canonical_region(n.region) == canonical_region(region)
                     and n.status not in (HealthStatus.DEAD.value, HealthStatus.DISABLED.value)
                 ]
             if not nodes:
@@ -163,7 +164,7 @@ class AllocationEngine:
         # region_strict: 丢弃第三级跨区兜底带来的外区节点 (region 是硬承诺,
         # 候选剔空 -> 调用方 503, 与 Router region_strict 同语义)。
         if region_strict and region:
-            nodes = [n for n in nodes if n.region == region]
+            nodes = [n for n in nodes if canonical_region(n.region) == canonical_region(region)]
 
         # Ensure no DEAD node ever passes through
         nodes = [n for n in nodes if n.status not in (HealthStatus.DEAD.value, HealthStatus.DISABLED.value)]
@@ -504,7 +505,7 @@ class AllocationEngine:
                     matches = True
                     if egress_preference and node.egress_type != egress_preference:
                         matches = False
-                    if region and node.region != region:
+                    if region and canonical_region(node.region) != canonical_region(region):
                         matches = False
                     if tier_policy == TierPolicy.PREMIUM_ONLY.value and node.tier != Tier.PREMIUM.value:
                         matches = False
@@ -578,7 +579,7 @@ class AllocationEngine:
             constraints: Dict[str, Any] = {}
             if egress_preference and least_loaded_node.egress_type == egress_preference:
                 constraints["egress_type"] = egress_preference
-            if region and least_loaded_node.region == region:
+            if region and canonical_region(least_loaded_node.region) == canonical_region(region):
                 constraints["region"] = region
                 constraints["region_strict"] = bool(region_strict)
             if tier and not tier_policy and least_loaded_node.tier == tier:

@@ -4,14 +4,14 @@ After=network.target easytier.service
 
 [Service]
 WorkingDirectory=/opt/ip-pool
-ExecStart=/opt/ip-pool/scripts/bridge_keeper.sh /opt/ip-pool/bin/mihomo /opt/ip-pool/config/dynamic-sub-bridge /opt/ip-pool/config/dynamic-sub-bridge.yaml /opt/ip-pool/logs/dynamic-sub-bridge.log
+ExecStart=/opt/ip-pool/bin/mihomo -d /opt/ip-pool/config/dynamic-sub-bridge -f /opt/ip-pool/config/dynamic-sub-bridge.yaml
 Restart=on-failure
 RestartSec=5
 LimitNOFILE=65535
 Environment=GOMEMLIMIT=96MiB
 Environment=GOGC=50
-StandardOutput=append:/opt/ip-pool/logs/ip-pool-dynamic-sub-bridge.log
-StandardError=append:/opt/ip-pool/logs/ip-pool-dynamic-sub-bridge.log
+StandardOutput=append:/opt/ip-pool/logs/dynamic-sub-bridge.log
+StandardError=append:/opt/ip-pool/logs/dynamic-sub-bridge.log
 
 [Install]
 WantedBy=multi-user.target
