@@ -19,11 +19,11 @@ if [ -r "$SECRETS_FILE" ]; then
 fi
 if [ "$NAME" = "api" ] && [ "${IP_POOL_EMBED_GATEWAY:-0}" = "1" ]; then
     case "${GATEWAY_PASSWORD:-}" in
-        ""|*[![:space:]]*)
+        *[![:space:]]*) : ;;
+        *)
             echo "[service-keeper:$NAME] GATEWAY_PASSWORD must be set and non-blank" >&2
             exit 1
             ;;
-        *) : ;;
     esac
 fi
 
