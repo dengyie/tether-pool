@@ -287,9 +287,14 @@ async def sick_probe_sweep(state: Any) -> None:
     for test drivability, same pattern as _scheduled_probe_sweep)."""
     if state._probe_lock.locked():
         return
-    # list_nodes 是全表查询 (3600 行), 移出事件环 (review #5)
-    sick = (await asyncio.to_thread(state.storage.list_nodes,
-                                    status=HealthStatus.DEGRADED.value))[:state.PROBE_SICK_CAP]
+    now_iso = datetime.now().isoformat()
+    all_degraded = await asyncio.to_thread(
+        state.storage.list_nodes, status=HealthStatus.DEGRADED.value
+    )
+    sick = [
+        n for n in all_degraded
+        if not n.next_probe_allowed_at or n.next_probe_allowed_at <= now_iso
+    ][:state.PROBE_SICK_CAP]
     if not sick:
         return
     results = await state.prober.probe_all(concurrency=state.PROBE_SICK_CONCURRENCY, nodes=sick)

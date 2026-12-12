@@ -105,7 +105,8 @@ MESH_CHAIN_PORT = int(_MESH_CHAIN_PORT or "11081")
 # chain 三段握手 (本地 chain -> easytier socks -> 节点 socks) 偶超通用
 # attempt 预算 2s, 首拨失败重试才成功 (实测 typed 首拨 4.48s)。mesh 腿
 # 给 4s 下限, 非 mesh 腿预算不变。
-MESH_CHAIN_TIMEOUT = float(os.environ.get("IP_POOL_MESH_CHAIN_TIMEOUT", "4.0"))
+MESH_CHAIN_TIMEOUT = float(os.environ.get("IP_POOL_MESH_CHAIN_TIMEOUT", "6.0"))
+MESH_DIAL_CONCURRENCY = max(1, int(os.environ.get("IP_POOL_GATEWAY_MESH_DIAL_CONCURRENCY", "8")))
 
 # 2026-12-07 收口: mesh-chain 已稳态运行, 默认启用网关反馈 (0);
 # GATEWAY_SUPPRESS_MESH_FEEDBACK=1 仅作应急降级开关。
@@ -472,12 +473,13 @@ class ForwardProxyGateway:
             # 仅 ConnectionRefused 算 chain 故障; timeout/其他 OSError 仍按
             # 节点失败正常反馈 (raise 穿透)。
             try:
-                return await socks5_connect_auth(
-                    MESH_CHAIN_HOST, MESH_CHAIN_PORT,
-                    target_host, target_port,
-                    username=node.name,
-                    timeout=max(self.attempt_timeout, MESH_CHAIN_TIMEOUT),
-                )
+                async with self._get_mesh_dial_semaphore():
+                    return await socks5_connect_auth(
+                        MESH_CHAIN_HOST, MESH_CHAIN_PORT,
+                        target_host, target_port,
+                        username=node.name,
+                        timeout=max(self.attempt_timeout, MESH_CHAIN_TIMEOUT),
+                    )
             except Exception as exc:
                 if not _is_conn_refused(exc):
                     raise
@@ -548,6 +550,18 @@ class ForwardProxyGateway:
                     raise
                 # Both direct and chained relay failed; emergency bridge via relay hop directly as egress
                 return await socks5_connect(relay_hop.host, relay_hop.port, target_host, target_port, timeout=relay_budget)
+
+    def _get_mesh_dial_semaphore(self) -> asyncio.Semaphore:
+        """Lazily bind a per-loop semaphore capping concurrent mesh chain handshakes."""
+        loop = asyncio.get_running_loop()
+        sem = getattr(self, "_mesh_dial_sem", None)
+        sem_loop = getattr(self, "_mesh_dial_sem_loop", None)
+        limit = max(1, int(getattr(self, "_mesh_dial_concurrency", MESH_DIAL_CONCURRENCY)))
+        if sem is None or sem_loop is not loop:
+            sem = asyncio.Semaphore(limit)
+            self._mesh_dial_sem = sem
+            self._mesh_dial_sem_loop = loop
+        return sem
 
     def _ensure_metrics_collector(self) -> GatewayMetricsCollector:
         """collector 接线 (惰性: 兼容测试 __new__ 裸实例, 正常路径在 __init__ 完成)。"""

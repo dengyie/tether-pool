@@ -54,35 +54,124 @@ POOLS = [
 NO_REGION_CHECK = {"cloud"}
 
 
+_REGION_ALIASES = {
+    "hongkong": "hk", "hong-kong": "hk",
+    "tokyo": "jp", "osaka": "jp", "japan": "jp",
+    "singapore": "sg",
+    "germany": "de",
+    "netherlands": "nl", "amsterdam": "nl",
+    "india": "in",
+    "france": "fr",
+    "italy": "it",
+    "taiwan": "tw",
+    "china": "cn",
+    "russia": "ru",
+    "australia": "au",
+    "united-kingdom": "gb", "uk": "gb", "britain": "gb",
+    "korea": "kr", "south-korea": "kr",
+    "vietnam": "vn",
+    "switzerland": "ch",
+    "norway": "no",
+    "canada": "ca",
+    "brazil": "br",
+    "mexico": "mx",
+    "turkey": "tr",
+    "poland": "pl",
+    "sweden": "se",
+    "finland": "fi",
+    "spain": "es",
+    "malaysia": "my",
+    "thailand": "th",
+    "indonesia": "id",
+    "philippines": "ph",
+    "romania": "ro",
+    "ukraine": "ua",
+    "ireland": "ie",
+    "austria": "at",
+    "belgium": "be",
+    "denmark": "dk",
+    "czech": "cz",
+    "israel": "il",
+    "argentina": "ar",
+    "chile": "cl",
+    "colombia": "co",
+    "peru": "pe",
+    "south-africa": "za",
+    "uae": "ae",
+    "united-states": "us", "usa": "us",
+}
+
+
 def region_matches(db_region, cc):
-    """DB region 与 ip-api 国家码比对: us->us-west 桶名, hk 因地理库偏差不判."""
-    if not cc or db_region in ("hk", "misc", None, ""):
-        return True  # hk 名字优先原则; misc 无从比对
-    c = cc.strip().lower()
-    return db_region == ("us-west" if c == "us" else c)
+    """DB region 与 ip-api 国家码比对: 归一化长名, us 兼容 us-west/us-east/us-central, hk 例外。"""
+    db_raw = str(db_region or "").strip().lower()
+    if not cc or db_raw in ("hk", "misc", "global", ""):
+        return True  # hk 名字优先原则; misc/global 无从比对
+    db_canon = _REGION_ALIASES.get(db_raw, db_raw)
+    c = str(cc).strip().lower()
+    if c == "us":
+        return db_canon in ("us", "us-west", "us-east", "us-central")
+    return db_canon == _REGION_ALIASES.get(c, c)
 
 
 def socks5_probe(ip, port, node_region, region_check=True):
-    """直连桥核 listener: SOCKS5 + ip-api /json, 返回 (ok, detail)。
+    """直连桥核 listener: SOCKS5 + ip-api /json (缓冲变长 ATYP + 单调总超时), 返回 (ok, detail)。
     region_check=False 用于出口共享网关型池 (cloud), 只验连通不验归属。"""
     try:
-        s = socket.create_connection(("127.0.0.1", port), timeout=TIMEOUT)
-        s.settimeout(TIMEOUT)
-        s.sendall(b"\x05\x01\x00")
-        if s.recv(2) != b"\x05\x00":
-            return False, "socks5 handshake refused"
-        ipb = bytes(int(x) for x in "208.95.112.1".split("."))
-        s.sendall(b"\x05\x01\x00\x01" + ipb + b"\x00\x50")
-        if s.recv(10)[1] != 0:
-            return False, "connect rejected by upstream"
-        s.sendall(b"GET /json HTTP/1.0\r\nHost: ip-api.com\r\n\r\n")
-        data = b""
-        while len(data) <= 8192:
-            chunk = s.recv(4096)
-            if not chunk:
-                break
-            data += chunk
-        s.close()
+        with socket.create_connection(("127.0.0.1", port), timeout=TIMEOUT) as s:
+            buf = bytearray()
+
+            def _read_n(n, deadline):
+                while len(buf) < n:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        return b""
+                    s.settimeout(rem)
+                    chunk = s.recv(max(4096, n - len(buf)))
+                    if not chunk:
+                        return b""
+                    buf.extend(chunk)
+                out = bytes(buf[:n])
+                del buf[:n]
+                return out
+
+            deadline = time.monotonic() + TIMEOUT
+            s.settimeout(TIMEOUT)
+            s.sendall(b"\x05\x01\x00")
+            if _read_n(2, deadline) != b"\x05\x00":
+                return False, "socks5 handshake refused"
+            ipb = bytes(int(x) for x in "208.95.112.1".split("."))
+            s.sendall(b"\x05\x01\x00\x01" + ipb + b"\x00\x50")
+            hdr = _read_n(4, deadline)
+            if len(hdr) != 4 or hdr[0] != 5 or hdr[1] != 0:
+                return False, "connect rejected by upstream"
+            atyp = hdr[3]
+            if atyp == 1:
+                if len(_read_n(6, deadline)) != 6:
+                    return False, "truncated socks5 reply"
+            elif atyp == 4:
+                if len(_read_n(18, deadline)) != 18:
+                    return False, "truncated socks5 reply"
+            elif atyp == 3:
+                ln_b = _read_n(1, deadline)
+                if not ln_b or len(_read_n(ln_b[0] + 2, deadline)) != ln_b[0] + 2:
+                    return False, "truncated socks5 reply"
+            else:
+                return False, f"unsupported socks5 atyp={atyp}"
+
+            s.sendall(b"GET /json HTTP/1.0\r\nHost: ip-api.com\r\n\r\n")
+            http_deadline = time.monotonic() + TIMEOUT
+            data = bytes(buf)
+            buf.clear()
+            while len(data) <= 8192:
+                rem = http_deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                s.settimeout(rem)
+                chunk = s.recv(4096)
+                if not chunk:
+                    break
+                data += chunk
         body = data.split(b"\r\n\r\n", 1)[1] if b"\r\n\r\n" in data else b""
         j = json.loads(body)
         exit_ip, cc = j.get("query"), j.get("countryCode")
@@ -96,18 +185,23 @@ def socks5_probe(ip, port, node_region, region_check=True):
 
 
 def gateway_probe():
-    """网关端到端: Basic auth 经 9101 出口, 返回成功次数。"""
+    """网关端到端: Basic auth 经 9101 出口, 返回成功次数 (经 curl -K - stdin 传凭据, 不进 ps argv)。"""
     import subprocess
     pw = os.environ.get("GATEWAY_PASSWORD", "")
     auth = base64.b64encode(f"gateway:{pw}".encode()).decode()
+    curl_cfg = f'header = "Proxy-Authorization: Basic {auth}"\n'
     ok = 0
     for _ in range(GATEWAY_N):
-        # 凭据经 -H Authorization 头传递 (2026-11-28 review P2: 旧版 URL 内嵌
-        # `user:pass@` 会出现在 `ps` argv 里, 本机其它用户/进程列表可读)。
-        r = subprocess.run(["curl", "-sS", "-m", "15", "-x", "http://127.0.0.1:9101",
-                            "-H", f"Proxy-Authorization: Basic {auth}",
-                            "http://ip-api.com/json/?fields=countryCode,query"],
-                           capture_output=True, text=True)
+        r = subprocess.run(
+            [
+                "curl", "-sS", "-m", "15", "-x", "http://127.0.0.1:9101",
+                "-K", "-",
+                "http://ip-api.com/json/?fields=countryCode,query",
+            ],
+            input=curl_cfg,
+            capture_output=True,
+            text=True,
+        )
         try:
             j = json.loads(r.stdout)
             if j.get("query"):

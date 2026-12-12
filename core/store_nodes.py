@@ -265,9 +265,10 @@ class NodeStore:
                 UPDATE nodes SET
                     status = ?,
                     circuit_state = ?,
-                    -- 2026-11-15 review #5: 离开 dead 必须清锚点, 否则旧
-                    -- dead_since 会被下次 DEAD 落锤沿用 (janitor 秒冻结)
-                    dead_since = CASE WHEN ? != 'dead' THEN NULL ELSE dead_since END
+                    -- 2026-11-15 review #5: 离开 dead (进入观察/恢复) 清锚点;
+                    -- 2026-12-13 根修: dead -> half_open 试探期间保留 dead_since,
+                    -- 防止复核失败回 dead 时倒计时清零导致永不冻结/驱逐。
+                    dead_since = CASE WHEN ? NOT IN ('dead', 'half_open') THEN NULL ELSE dead_since END
                 WHERE name = ?
             """, (status, status, status, node_name))
 
@@ -295,7 +296,7 @@ class NodeStore:
                     UPDATE nodes SET
                         status = ?,
                         circuit_state = ?,
-                        dead_since = CASE WHEN ? != 'dead' THEN NULL ELSE dead_since END
+                        dead_since = CASE WHEN ? NOT IN ('dead', 'half_open') THEN NULL ELSE dead_since END
                     WHERE name = ? AND status = ?
                 """, (status, status, status, node_name, from_state))
                 if cur.rowcount:
@@ -363,7 +364,7 @@ class NodeStore:
                 )
 
                 if (not res.success and new_state == HealthStatus.DEAD.value
-                        and old_state != HealthStatus.DEAD.value):
+                        and old_state not in (HealthStatus.DEAD.value, HealthStatus.HALF_OPEN.value)):
                     allowed, guard_reason = CircuitBreaker.allow_trip(node, conn)
                     if not allowed:
                         new_state = HealthStatus.DEGRADED.value
@@ -433,10 +434,7 @@ class NodeStore:
                         res.node_name
                     ))
                 else:
-                    dead_since_val = node.dead_since if old_state == HealthStatus.DEAD.value else (
-                        getattr(node, "dead_since", None) or now_str if new_state == HealthStatus.DEAD.value else None)
-                    if new_state != HealthStatus.DEAD.value:
-                        dead_since_val = None
+                    dead_since_val = (node.dead_since or now_str) if new_state == HealthStatus.DEAD.value else None
                     conn.execute("""
                         UPDATE nodes SET
                             fail_count = fail_count + 1,

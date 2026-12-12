@@ -21,6 +21,13 @@ DEFAULT_SECRETS_FILE = "/etc/ip-pool-secrets.env"
 
 _CORE_ALLOW_EXACT = frozenset({"GATEWAY_PASSWORD"})
 _CORE_ALLOW_PREFIXES = ("IP_POOL_", "BACKBONE_")
+_BACKBONE_ALLOW_EXACT = frozenset({
+    "IP_POOL_API_TOKEN",
+    "IP_POOL_ADMIN_TOKEN",
+    "IP_POOL_SERVICE_TOKENS",
+    "IP_POOL_API_BASE",
+})
+_BACKBONE_ALLOW_PREFIXES = ("IP_POOL_BACKBONE_", "BACKBONE_")
 
 _SUB_URL_RE = re.compile(r"^SUB\d+_(?:URL|RELAY)$")
 _REFRESH_EXTRA_EXACT = frozenset({
@@ -78,6 +85,8 @@ def key_allowed_for_scope(key: str, scope: str) -> bool:
     is_core_key = key in _CORE_ALLOW_EXACT or key.startswith(_CORE_ALLOW_PREFIXES)
     if scope in ("core", "api"):
         return is_core_key
+    if scope == "backbone":
+        return key in _BACKBONE_ALLOW_EXACT or key.startswith(_BACKBONE_ALLOW_PREFIXES)
     if scope == "refresh":
         return (
             key.startswith(_CORE_ALLOW_PREFIXES)
@@ -124,7 +133,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument(
         "--scope",
         required=True,
-        choices=("core", "api", "mesh-chain", "refresh", "all"),
+        choices=("core", "api", "mesh-chain", "refresh", "backbone", "all"),
         help="Service secret allowlist scope",
     )
     parser.add_argument(
