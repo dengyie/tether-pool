@@ -54,6 +54,12 @@ class MeshChainUnreachableError(RuntimeError):
     timeout / 其他 OSError 仍是真实的节点级信号, 照常反馈。"""
 
 
+class MeshChainBackpressureError(MeshChainUnreachableError):
+    """本地 mesh dial 信号量排队超时或队列内预算耗尽。
+
+    属于网关侧并发背压而非目标节点故障: 跳过节点级断路器/隔离器惩罚。"""
+
+
 def _is_conn_refused(exc: BaseException) -> bool:
     """ConnectionRefused 判定 (含 asyncio/OSError 包装形态)。
 

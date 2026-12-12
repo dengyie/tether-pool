@@ -103,7 +103,7 @@ async def _request_service(request: Request) -> Optional[str]:
         if value and value.strip()
     ]
     is_mutating = request.method.upper() in _MUTATING_METHODS
-    if _is_json_content_type(request.headers.get("content-type")):
+    if is_mutating and _is_json_content_type(request.headers.get("content-type")):
         raw_cl = request.headers.get("content-length")
         if raw_cl is not None:
             try:

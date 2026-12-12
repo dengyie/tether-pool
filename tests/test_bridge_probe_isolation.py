@@ -17,9 +17,9 @@ import teleapi_pool_refresh as teleapi  # noqa: E402
 
 EXPECTED_SEGMENTS = {
     "sub": (61001, 64999),
-    "pigeonw": (30001, 30499),
-    "skyward": (30501, 30999),
-    "teleapi": (31001, 32760),
+    "pigeonw": (30701, 30899),
+    "skyward": (30901, 31099),
+    "teleapi": (31101, 32760),
 }
 
 
@@ -56,6 +56,14 @@ def test_probe_pool_segments_disjoint_from_each_other_bridge_and_ephemeral_ports
         assert not overlap_with_ephemeral, (
             f"{name} probe segment {start}-{end} overlaps ephemeral range 32768..60999"
         )
+
+        for mod_name, mod in (("sub", sub), ("pigeonw", pigeonw), ("skyward", skyward), ("teleapi", teleapi)):
+            mod_range = set(range(mod.BASE_PORT, mod.MAX_PORT + 1))
+            overlap_live = seg & mod_range
+            assert not overlap_live, (
+                f"{name} probe segment {start}-{end} overlaps {mod_name} live ports "
+                f"{mod.BASE_PORT}-{mod.MAX_PORT}: {sorted(overlap_live)[:5]}"
+            )
 
 
 def test_default_external_controller_port_outside_ephemeral_range():
@@ -180,13 +188,13 @@ def test_probe_via_listeners_fails_fast_when_proc_reports_occupied_port(monkeypa
 
     monkeypatch.setattr(bridge_probe.subprocess, "run", fake_run)
     monkeypatch.setattr(bridge_probe.subprocess, "Popen", fail_popen)
-    monkeypatch.setattr(bridge_probe, "_proc_listening_ports", lambda: {(30002, 9999)})
+    monkeypatch.setattr(bridge_probe, "_proc_listening_ports", lambda: {(30702, 9999)})
 
     proxies = [
         {"name": "p1", "type": "socks5", "server": "1.2.3.4", "port": 1001},
         {"name": "p2", "type": "socks5", "server": "1.2.3.5", "port": 1002},
     ]
-    got = bridge_probe.probe_via_listeners(proxies, 30001, str(tmp_path / "probe"))
+    got = bridge_probe.probe_via_listeners(proxies, 30701, str(tmp_path / "probe"))
     assert got == []
     assert popen_called == []
     assert run_cmds == [["ss", "-tlnp"]]

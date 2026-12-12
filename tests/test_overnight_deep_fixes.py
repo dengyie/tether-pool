@@ -419,16 +419,23 @@ def test_run_overnight_refresh_sh_syntax_order_and_failure_continuation(tmp_path
     syntax = subprocess.run(["bash", "-n", str(sh_path)], capture_output=True, text=True)
     assert syntax.returncode == 0, syntax.stderr
 
-    # Build a mock /opt/ip-pool tree under tmp_path
+    # Build a mock /opt/ip-pool tree under tmp_path including real secrets_env.py
+    import shutil
     repo = tmp_path / "repo"
     scripts = repo / "scripts"
     logs = tmp_path / "logs"
     scripts.mkdir(parents=True)
     logs.mkdir(parents=True)
+    shutil.copy2(SCRIPTS_DIR / "secrets_env.py", scripts / "secrets_env.py")
 
     order_log = tmp_path / "order.txt"
     secrets = tmp_path / "secrets.env"
-    secrets.write_text("OVERNIGHT_TEST_SECRET_MARKER=loaded_ok\n", encoding="utf-8")
+    secrets.write_text(
+        "SUB1_URL=https://example.com/sub?a=1&b=2\n"
+        "GATEWAY_PASSWORD=should-not-leak\n"
+        "IP_POOL_SERVICE_TOKENS=svcA=secret\n",
+        encoding="utf-8",
+    )
 
     for name, rc_val in (
         ("sub_pool_refresh.py", 0),
@@ -438,14 +445,22 @@ def test_run_overnight_refresh_sh_syntax_order_and_failure_continuation(tmp_path
     ):
         (scripts / name).write_text(
             f"import os, sys\n"
+            f"val = '|'.join([\n"
+            f"    os.environ.get('SUB1_URL', ''),\n"
+            f"    os.environ.get('GATEWAY_PASSWORD', 'MISSING'),\n"
+            f"    os.environ.get('IP_POOL_SERVICE_TOKENS', 'MISSING'),\n"
+            f"])\n"
             f"with open({str(order_log)!r}, 'a') as f:\n"
-            f"    f.write('{name}:' + os.environ.get('OVERNIGHT_TEST_SECRET_MARKER', '') + '\\n')\n"
+            f"    f.write('{name}:' + val + '\\n')\n"
             f"print('ran {name}')\n"
             f"sys.exit(int(os.environ.get('FAIL_{name.split('_')[0].upper()}', '{rc_val}')))\n",
             encoding="utf-8",
         )
 
-    env = dict(os.environ)
+    env = {
+        k: v for k, v in os.environ.items()
+        if k not in ("SUB1_URL", "GATEWAY_PASSWORD", "IP_POOL_SERVICE_TOKENS")
+    }
     env.update(
         {
             "IP_POOL_SECRETS_FILE": str(secrets),
@@ -459,10 +474,10 @@ def test_run_overnight_refresh_sh_syntax_order_and_failure_continuation(tmp_path
     assert res_ok.returncode == 0, res_ok.stdout + res_ok.stderr
     assert "summary: sub=0 pigeonw=0 skyward=0 teleapi=0" in res_ok.stdout
     assert order_log.read_text(encoding="utf-8").splitlines() == [
-        "sub_pool_refresh.py:loaded_ok",
-        "pigeonw_pool_refresh.py:loaded_ok",
-        "skyward_pool_refresh.py:loaded_ok",
-        "teleapi_pool_refresh.py:loaded_ok",
+        "sub_pool_refresh.py:https://example.com/sub?a=1&b=2|MISSING|MISSING",
+        "pigeonw_pool_refresh.py:https://example.com/sub?a=1&b=2|MISSING|MISSING",
+        "skyward_pool_refresh.py:https://example.com/sub?a=1&b=2|MISSING|MISSING",
+        "teleapi_pool_refresh.py:https://example.com/sub?a=1&b=2|MISSING|MISSING",
     ]
     for lf in (
         "sub_pool_refresh.log",

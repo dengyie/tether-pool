@@ -105,6 +105,27 @@ def canonical_region(value: Optional[str]) -> str:
     v = (value or "").strip().lower()
     return REGION_ALIASES.get(v, v)
 
+
+_US_SUBREGIONS = frozenset({"us", "us-west", "us-east", "us-central"})
+
+
+def regions_match(requested: Optional[str], actual: Optional[str]) -> bool:
+    """Compare requested region against node/actual region.
+
+    Generic ``us`` / ``united-states`` / ``usa`` matches any US bucket
+    (``us``, ``us-west``, ``us-east``, ``us-central``), while explicit
+    sub-regions remain distinct from one another.
+    """
+    req = canonical_region(requested)
+    act = canonical_region(actual)
+    if not req or not act:
+        return req == act
+    if req == act:
+        return True
+    if req == "us" and act in _US_SUBREGIONS:
+        return True
+    return False
+
 class StorageBase:
     """存储基座: 连接管理 / IMMEDIATE 事务 / 建表迁移 / 行映射。"""
 

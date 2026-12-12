@@ -16,7 +16,7 @@ from core.models import (
     Tier, BindingChangeRecord, BanRecord
 )
 from core.circuit import CircuitBreaker
-from core.storage_base import region_from_country, canonical_region
+from core.storage_base import region_from_country, regions_match
 from core.quality import IPQualityEvaluator
 
 
@@ -410,7 +410,7 @@ class BindingStore:
                 # 词表归一后再比: 池内长名(hongkong/tokyo/singapore…)与 ISO(hk/jp/sg…)
                 # 并存, 同一国家两种写法不算漂移 (否则会误释放仍然成立的承诺)。
                 stale = [r for r in rows
-                         if canonical_region(r["bound_region"]) != canonical_region(r["node_region"])]
+                         if not regions_match(r["bound_region"], r["node_region"])]
                 if not stale:
                     return []
                 conn.executemany("""

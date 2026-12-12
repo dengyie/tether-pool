@@ -24,7 +24,7 @@ from core.region_guard import (
     SERVICE_CN_EXCLUDED_SERVICES, filter_cn_for_service, is_cn_region,
 )
 from core.storage import Storage
-from core.storage_base import canonical_region
+from core.storage_base import canonical_region, regions_match
 from core.locks import BINDING_WRITE_LOCK
 
 # 一号一节点硬互斥 (service-exclusive 2026-11-21 迭代): 这些 service 的数据面
@@ -243,7 +243,7 @@ class Router:
             c = _call_constraints()
             if selected.egress_type != (c["egress_type"] or None):
                 c["egress_type"] = ""
-            if canonical_region(selected.region) != canonical_region(c["region"] or None):
+            if c["region"] and not regions_match(c["region"], selected.region):
                 c["region"] = ""
                 c["region_strict"] = False
             if c["tier"] and selected.tier != c["tier"]:
@@ -255,7 +255,7 @@ class Router:
         def _node_matches_constraints(node: ProxyNode) -> bool:
             if egress_type and node.egress_type != egress_type:
                 return False
-            if region and canonical_region(node.region) != canonical_region(region):
+            if region and not regions_match(region, node.region):
                 return False
             if policy == TierPolicy.PREMIUM_ONLY.value and node.tier != Tier.PREMIUM.value:
                 return False
@@ -493,7 +493,7 @@ class Router:
         def _sel(n: ProxyNode, r: Optional[str], e: Optional[str],
                  status: Optional[str], tier: Optional[str]) -> bool:
             # truthiness 边界与 SQL 的 `if param:` 拼接语义一致 (空串同样省略)
-            return ((not r or canonical_region(n.region) == canonical_region(r))
+            return ((not r or regions_match(r, n.region))
                     and (not e or n.egress_type == e)
                     and (not status or n.status == status)
                     and (not tier or n.tier == tier))
@@ -647,7 +647,7 @@ class Router:
         for region, egress, tier in ladder:
             cands = [
                 n for n in snap_healthy
-                if (region is None or canonical_region(n.region) == canonical_region(region))
+                if (region is None or regions_match(region, n.region))
                 and (egress is None or n.egress_type == egress)
                 and (tier is None or n.tier == tier)
             ]
@@ -763,7 +763,7 @@ class Router:
             nodes = [
                 n for n in self.storage.list_nodes_snapshot()
                 if n.status == HealthStatus.HEALTHY.value
-                and (bound_region is None or canonical_region(n.region) == canonical_region(bound_region))
+                and (bound_region is None or regions_match(bound_region, n.region))
                 and (egress is None or n.egress_type == egress)
                 and (tier is None or n.tier == tier)
             ]

@@ -61,6 +61,7 @@ from gateway.errors import (  # noqa: F401
     ERR_NO_HEALTHY_TARGET,
     NoPoolNodesError,
     MeshChainUnreachableError,
+    MeshChainBackpressureError,
     UpstreamFailoverError,
     _is_conn_refused,
     _is_mesh_host,
@@ -107,6 +108,7 @@ MESH_CHAIN_PORT = int(_MESH_CHAIN_PORT or "11081")
 # 给 4s 下限, 非 mesh 腿预算不变。
 MESH_CHAIN_TIMEOUT = float(os.environ.get("IP_POOL_MESH_CHAIN_TIMEOUT", "6.0"))
 MESH_DIAL_CONCURRENCY = max(1, int(os.environ.get("IP_POOL_GATEWAY_MESH_DIAL_CONCURRENCY", "8")))
+MESH_DIAL_QUEUE_TIMEOUT = max(0.01, float(os.environ.get("IP_POOL_GATEWAY_MESH_DIAL_QUEUE_TIMEOUT", "2.0")))
 
 # 2026-12-07 收口: mesh-chain 已稳态运行, 默认启用网关反馈 (0);
 # GATEWAY_SUPPRESS_MESH_FEEDBACK=1 仅作应急降级开关。
@@ -141,6 +143,38 @@ EASYTIER_SCAN_INTERVAL_SEC = float(os.environ.get("EASYTIER_SCAN_INTERVAL_SEC", 
 # isolator.report_unreachable (纯内存)。这些保持裸 to_thread。
 # (判定函数 _is_db_lock_error 与重试预算常量 _DB_LOCK_RETRY_* 已上移至
 # gateway/metrics_collector.py, 顶部 import re-export, 值与语义不变。)
+
+
+async def _acquire_semaphore_bounded(sem: asyncio.Semaphore, timeout: float) -> None:
+    """Acquire ``sem`` within ``timeout`` seconds without calling ``asyncio.wait_for``."""
+    if not sem.locked():
+        await sem.acquire()
+        return
+    loop = asyncio.get_running_loop()
+    acq_task = asyncio.ensure_future(sem.acquire())
+    timed_out = False
+    acquired = False
+
+    def _on_timeout() -> None:
+        nonlocal timed_out
+        if not acq_task.done():
+            timed_out = True
+            acq_task.cancel()
+
+    handle = loop.call_later(timeout, _on_timeout)
+    try:
+        await acq_task
+        acquired = True
+    except asyncio.CancelledError as exc:
+        if timed_out:
+            raise asyncio.TimeoutError() from exc
+        raise
+    finally:
+        handle.cancel()
+    if timed_out:
+        if acquired:
+            sem.release()
+        raise asyncio.TimeoutError()
 
 
 async def _to_thread_lock_safe(func, *args, **kwargs):
@@ -466,20 +500,32 @@ class ForwardProxyGateway:
         # pinned connect failed, chain 拨的正是 pinned 节点本身, 出口语义不变),
         # 不兜底到错误出口。chain 腿拿满整个 attempt 预算 (直连腿根本不存在)。
         if _is_mesh_host(node.host):
-            # 2026-12-06 chain 单点故障护栏: 本地 chain 网关进程挂掉时, 这里
-            # 每次拨号都是 ConnectionRefused —— 若按节点失败照常写库, 一次
-            # chain 故障会把整个 mesh 舰队误标 dead。识别 refused 并改抛
-            # MeshChainUnreachableError, 由调用方跳过节点级 DB 反馈。
-            # 仅 ConnectionRefused 算 chain 故障; timeout/其他 OSError 仍按
-            # 节点失败正常反馈 (raise 穿透)。
+            # 2026-12-06 chain 单点故障护栏 + 2026-12-13 信号量背压隔离:
+            # 仅拿到并发拨号 permit 后才进入真实 socks5 握手; 等 permit 超时属于
+            # 本地排队背压 (MeshChainBackpressureError), 不扣目标节点健康分。
+            _chain_budget = max(self.attempt_timeout, MESH_CHAIN_TIMEOUT)
+            _q_cfg = max(0.01, float(getattr(self, "_mesh_dial_queue_timeout", MESH_DIAL_QUEUE_TIMEOUT)))
+            _queue_timeout = max(0.01, min(_chain_budget * 0.5, _q_cfg))
+            _sem = self._get_mesh_dial_semaphore()
             try:
-                async with self._get_mesh_dial_semaphore():
-                    return await socks5_connect_auth(
-                        MESH_CHAIN_HOST, MESH_CHAIN_PORT,
-                        target_host, target_port,
-                        username=node.name,
-                        timeout=max(self.attempt_timeout, MESH_CHAIN_TIMEOUT),
-                    )
+                await _acquire_semaphore_bounded(_sem, _queue_timeout)
+            except asyncio.TimeoutError as exc:
+                self._record_mesh_chain_unreachable()
+                logger.warning(
+                    "[MESH_CHAIN_BACKPRESSURE] mesh dial queue saturated "
+                    "(node=%s, target=%s:%s, queue_timeout=%.2fs); skipping node-level DB feedback",
+                    node.name, target_host, target_port, _queue_timeout,
+                )
+                raise MeshChainBackpressureError(
+                    f"mesh dial semaphore queue timeout ({_queue_timeout:.2f}s); chain backpressure"
+                ) from exc
+            try:
+                return await socks5_connect_auth(
+                    MESH_CHAIN_HOST, MESH_CHAIN_PORT,
+                    target_host, target_port,
+                    username=node.name,
+                    timeout=_chain_budget,
+                )
             except Exception as exc:
                 if not _is_conn_refused(exc):
                     raise
@@ -495,6 +541,8 @@ class ForwardProxyGateway:
                     f"mesh chain gateway {MESH_CHAIN_HOST}:{MESH_CHAIN_PORT} "
                     f"unreachable (connection refused); not a node fault"
                 ) from exc
+            finally:
+                _sem.release()
 
         # 热路径上 resolve_relay_hop 含同步 sqlite 查询 (busy 等待可达 10s),
         # 必须移出事件环 —— 否则 DB 抖动会冻结全部并发连接 (2026-11-28 review P0)。
@@ -648,15 +696,19 @@ class ForwardProxyGateway:
                 ),
                 timeout=_pinned_budget,
             )
-        except MeshChainUnreachableError:
-            # chain 单点故障 (2026-12-06): 全 mesh 节点拨号都会同样 refused,
-            # 不是本节点的错 —— 跳过探活写库 (避免舰队误标 dead)。pinned 语义
-            # 不变: 不换节点, 直接报错。
+        except MeshChainUnreachableError as exc:
+            # chain 单点故障 (2026-12-06) 或信号量排队背压 (2026-12-13):
+            # 不是目标节点的错 —— 跳过探活写库 (避免舰队误标 dead)。pinned 语义不变。
             self._record_attempts(1)
-            await self._record_pinned_refusal("mesh_chain_unreachable")
-            logger.error("pinned upstream %s connect failed: mesh chain gateway "
-                         "%s:%s unreachable; node feedback skipped (chain-level outage)",
-                         node.name, MESH_CHAIN_HOST, MESH_CHAIN_PORT)
+            refusal_reason = (
+                "mesh_chain_backpressure"
+                if isinstance(exc, MeshChainBackpressureError)
+                else "mesh_chain_unreachable"
+            )
+            await self._record_pinned_refusal(refusal_reason)
+            logger.error("pinned upstream %s connect failed: %s; "
+                         "node feedback skipped (chain-level issue)",
+                         node.name, fmt_exc(exc))
             raise UpstreamFailoverError(
                 ERR_NO_HEALTHY_TARGET,
                 f"Pinned node {node.name} connect failed; no failover (pinned semantics)",

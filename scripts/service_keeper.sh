@@ -33,8 +33,11 @@ stop() {
 }
 trap stop TERM INT
 
-if [ "$NAME" = "api" ] || [ "$NAME" = "gateway" ]; then
+if [ "$NAME" = "api" ]; then
     "$PYTHON_BIN" "$SCRIPT_DIR/secrets_env.py" --scope core --secrets-file "$SECRETS_FILE" --check-only >> "$LOG" 2>&1 || exit 1
+    SPAWN_CMD=("$PYTHON_BIN" "$SCRIPT_DIR/secrets_env.py" --scope core --secrets-file "$SECRETS_FILE" -- "$@")
+elif [ "$NAME" = "gateway" ]; then
+    IP_POOL_EMBED_GATEWAY=1 "$PYTHON_BIN" "$SCRIPT_DIR/secrets_env.py" --scope core --secrets-file "$SECRETS_FILE" --check-only >> "$LOG" 2>&1 || exit 1
     SPAWN_CMD=("$PYTHON_BIN" "$SCRIPT_DIR/secrets_env.py" --scope core --secrets-file "$SECRETS_FILE" -- "$@")
 else
     SPAWN_CMD=("$@")

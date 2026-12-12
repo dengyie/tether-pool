@@ -26,15 +26,37 @@ _BACKBONE_ALLOW_EXACT = frozenset({
     "IP_POOL_ADMIN_TOKEN",
     "IP_POOL_SERVICE_TOKENS",
     "IP_POOL_API_BASE",
+    "INGRESS_TRAFFIC_LOG",
+    "INGRESS_BRIDGE_STATE_FILE",
 })
 _BACKBONE_ALLOW_PREFIXES = ("IP_POOL_BACKBONE_", "BACKBONE_")
+_BACKBONE_SERVICE_TOKEN_ALLOW = frozenset({"backbone"})
 
 _SUB_URL_RE = re.compile(r"^SUB\d+_(?:URL|RELAY)$")
 _REFRESH_EXTRA_EXACT = frozenset({
     "PIGEONW_SUB_URL",
     "SKYWARD_SUB_URL",
     "TELEAPISUB_URL",
+    "SUB_SOURCE_DEATH_AFTER",
+    "PIGEONW_DEATH_AFTER",
+    "SKYWARD_DEATH_AFTER",
+    "TELEAPISUB_DEATH_AFTER",
 })
+_REFRESH_DENY_EXACT = frozenset({"IP_POOL_SERVICE_TOKENS"})
+
+
+def _filter_service_tokens(raw: str, allowed_services: frozenset) -> str:
+    """Keep only comma-separated ``service=token`` entries for allowed_services."""
+    kept: List[str] = []
+    for pair in (raw or "").split(","):
+        if "=" not in pair:
+            continue
+        svc, tok = pair.split("=", 1)
+        svc_s = svc.strip()
+        tok_s = tok.strip()
+        if svc_s and tok_s and svc_s in allowed_services:
+            kept.append(f"{svc_s}={tok_s}")
+    return ",".join(kept)
 
 
 def is_loopback_host(host: str) -> bool:
@@ -88,6 +110,8 @@ def key_allowed_for_scope(key: str, scope: str) -> bool:
     if scope == "backbone":
         return key in _BACKBONE_ALLOW_EXACT or key.startswith(_BACKBONE_ALLOW_PREFIXES)
     if scope == "refresh":
+        if key in _REFRESH_DENY_EXACT:
+            return False
         return (
             key.startswith(_CORE_ALLOW_PREFIXES)
             or key in _REFRESH_EXTRA_EXACT
@@ -108,8 +132,13 @@ def build_scoped_env(
     for key, val in secrets.items():
         if not key_allowed_for_scope(key, scope):
             continue
+        effective_val = val
+        if scope == "backbone" and key == "IP_POOL_SERVICE_TOKENS":
+            effective_val = _filter_service_tokens(val, _BACKBONE_SERVICE_TOKEN_ALLOW)
+            if not effective_val:
+                continue
         if override or key not in env:
-            env[key] = val
+            env[key] = effective_val
     if scope in ("core", "api", "mesh-chain"):
         env.setdefault("MALLOC_ARENA_MAX", "2")
     return env
@@ -177,7 +206,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if enforce_pw:
         err = validate_embedded_gateway_password(
             env,
-            force_check=args.check_gateway_password or args.check_only,
+            force_check=args.check_gateway_password,
         )
         if err:
             print(f"[secrets_env] {err}", file=sys.stderr)

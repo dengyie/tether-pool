@@ -41,7 +41,7 @@ MAX_PORT = 30699          # 753 端口 (生产实证 71 个端口双池争抢, m
                           # 搬 29701+ (实测 ss 全空闲, 现有最高 29668), 与 sub/skyward/
                           # s8isp(27xxx)/gen(21-24xxx) 全隔离。消费方按节点名钉, 端口
                           # 换段随全量替换机制天然生效, 无需单独迁移。
-PROBE_POOL = 31001        # 临时探活监听段 (31001-32760, 与 sub/pigeonw/skyward 及 ephemeral 隔离)
+PROBE_POOL = 31101        # 临时探活监听段 (31101-32760, 与 sub/pigeonw/skyward、live 29701-30699 及 ephemeral 隔离)
 PROBE_DIR = "/tmp/mihomo-probe-teleapisub"
 KEEP_BACKUPS = 7
 PROXY_PREFIX = "TELEAPISUB-"
@@ -330,6 +330,22 @@ def main():
         rollback_attempted = False
         cfg_before, nodes_before = write_config_pair(cfg_text, None)
         refresh_written = True
+
+        def _rollback_teleapi():
+            restore_config_pair(cfg_before, nodes_before)
+            apply_dynamic_refresh()
+            if old_ports:
+                expected = max(0, len(old_ports) - 5)
+                listening2 = wait_for_listeners(old_ports, expected, timeout_s=30.0)
+                print("[TELEAPISUB_REFRESH_ROLLBACK] restored pre-refresh state, listeners=%d/%d" % (
+                    listening2, len(old_ports)), file=sys.stderr)
+                if listening2 < expected:
+                    print("[TELEAPISUB_REFRESH_ROLLBACK_FAIL] old listeners incomplete %d/%d" % (
+                        listening2, expected), file=sys.stderr)
+                    raise RuntimeError(f"rollback listeners missing: {listening2}/{expected}")
+            else:
+                print("[TELEAPISUB_REFRESH_ROLLBACK] restored pre-refresh state", file=sys.stderr)
+
         try:
             ports = [l["port"] for l in new_listeners]
             min_up = max(0, len(new_listeners) - 5)
@@ -344,20 +360,13 @@ def main():
                 print("[TELEAPISUB_REFRESH_FAIL] listeners missing: %d/%d up -> rolling back" % (
                     err.listening, len(new_listeners)), file=sys.stderr)
                 rollback_attempted = True
-                restore_config_pair(cfg_before, nodes_before)
-                apply_dynamic_refresh()
-                if old_ports:
-                    wait_for_listeners(old_ports, max(0, len(old_ports) - 5), timeout_s=30.0)
+                _rollback_teleapi()
                 refresh_written = False
-                print("[TELEAPISUB_REFRESH_ROLLBACK] restored pre-refresh state", file=sys.stderr)
                 return 1
         except Exception:
             if refresh_written and not rollback_attempted:
                 rollback_attempted = True
-                restore_config_pair(cfg_before, nodes_before)
-                apply_dynamic_refresh()
-                if old_ports:
-                    wait_for_listeners(old_ports, max(0, len(old_ports) - 5), timeout_s=30.0)
+                _rollback_teleapi()
             raise
         refresh_written = False
 

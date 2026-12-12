@@ -30,13 +30,15 @@ def test_supervisor_units_use_direct_exec_without_keeper_wrappers():
     for text in (core, mesh, dyn, sta):
         assert "service_keeper.sh" not in text
         assert "bridge_keeper.sh" not in text
+        assert "\nminfds=" not in text
+        assert b"\r" not in text.encode("utf-8")
     assert "scripts/secrets_env.py --scope core --check-gateway-password -- /opt/ip-pool/.venv/bin/uvicorn api.server:app --host 0.0.0.0 --port 9100 --workers 1 --log-config /opt/ip-pool/config/uvicorn-logging.json" in core
     assert "scripts/secrets_env.py --scope mesh-chain -- /opt/ip-pool/.venv/bin/python3 gateway/mesh_chain_proxy.py" in mesh
     assert "/opt/ip-pool/bin/mihomo -d /opt/ip-pool/config/dynamic-sub-bridge -f /opt/ip-pool/config/dynamic-sub-bridge.yaml" in dyn
     assert "/opt/ip-pool/bin/mihomo -d /opt/ip-pool/config/static-standalone-bridge -f /opt/ip-pool/config/static-standalone-bridge.yaml" in sta
 
 
-def test_gateway_password_guard_rejects_blank_values():
+def test_gateway_password_guard_rejects_blank_values(tmp_path):
     import os
     import subprocess
 
@@ -49,6 +51,14 @@ def test_gateway_password_guard_rejects_blank_values():
     env["GATEWAY_PASSWORD"] = "configured-secret"
     result = subprocess.run(["bash", str(guard)], env=env, capture_output=True, text=True)
     assert result.returncode == 0
+
+    # Also verify IP_POOL_SECRETS_FILE fallback when GATEWAY_PASSWORD is unset in parent env
+    sec = tmp_path / "secrets.env"
+    sec.write_text("GATEWAY_PASSWORD=from-file-pw\n", encoding="utf-8")
+    env2 = {k: v for k, v in os.environ.items() if k != "GATEWAY_PASSWORD"}
+    env2["IP_POOL_SECRETS_FILE"] = str(sec)
+    res_file = subprocess.run(["bash", str(guard)], env=env2, capture_output=True, text=True)
+    assert res_file.returncode == 0
 
 
 def test_service_keeper_loads_scoped_secrets_and_guards_embedded_gateway():

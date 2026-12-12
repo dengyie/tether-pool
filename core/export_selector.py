@@ -46,7 +46,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 from core.models import ProxyNode
 from core.quality import IPQualityEvaluator
 from core.region_guard import is_cn_region
-from core.storage_base import canonical_region
+from core.storage_base import regions_match
 
 _SERVABLE_STATUSES = frozenset({"healthy"})
 
@@ -179,7 +179,7 @@ def summarize_selection(chosen: Sequence[ProxyNode]) -> Tuple[Dict[str, Any], in
 def _eligible(node: ProxyNode, cfg: SelectionConfig) -> bool:
     if node.status not in _SERVABLE_STATUSES:
         return False
-    if cfg.region and canonical_region(node.region) != canonical_region(cfg.region):
+    if cfg.region and not regions_match(cfg.region, node.region):
         return False
     if cfg.exclude_cn and is_cn_region(node.region):
         return False

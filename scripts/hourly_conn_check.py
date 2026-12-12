@@ -105,9 +105,9 @@ _REGION_ALIASES = {
 def region_matches(db_region, cc):
     """DB region 与 ip-api 国家码比对: 归一化长名, us 兼容 us-west/us-east/us-central, hk 例外。"""
     db_raw = str(db_region or "").strip().lower()
-    if not cc or db_raw in ("hk", "misc", "global", ""):
-        return True  # hk 名字优先原则; misc/global 无从比对
     db_canon = _REGION_ALIASES.get(db_raw, db_raw)
+    if not cc or db_canon in ("hk", "misc", "global", ""):
+        return True  # hk 名字优先原则; misc/global 无从比对
     c = str(cc).strip().lower()
     if c == "us":
         return db_canon in ("us", "us-west", "us-east", "us-central")

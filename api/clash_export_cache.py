@@ -180,21 +180,28 @@ def _rebuild(
     trigger: str,
     *,
     healthy_nodes: Optional[Sequence[ProxyNode]] = None,
+    touch_last_used: bool = True,
 ) -> _Entry:
     """Build one generation. Caller must hold the lock."""
     nodes = healthy_nodes if healthy_nodes is not None else state.storage.list_nodes(status="healthy")
-    had_previous = key in cache
-    prev = cache[key].selection.names if had_previous else ()
+    prev_entry = cache.get(key)
+    had_previous = prev_entry is not None
+    prev = prev_entry.selection.names if had_previous else ()
     selection = select_nodes(nodes, _config(state, key), prev)
     generation = int(getattr(state, "_clash_export_generation", 0)) + 1
     state._clash_export_generation = generation
     now_mono = time.monotonic()
+    last_used_mono = (
+        now_mono
+        if (touch_last_used or prev_entry is None)
+        else (prev_entry.last_used_mono or prev_entry.created_mono)
+    )
     entry = _Entry(
         selection=selection,
         generation=generation,
         created_at=time.time(),
         created_mono=now_mono,
-        last_used_mono=now_mono,
+        last_used_mono=last_used_mono,
     )
     cache[key] = entry
     _prune_cache(cache)
@@ -320,13 +327,28 @@ def _refresh_default(state: Any, reason: str) -> ExportSnapshot:
     with _lock(state):
         cache = _cache_map(state)
         healthy_nodes = state.storage.list_nodes(status="healthy")
+        ttl = _ttl(state)
+        now_mono = time.monotonic()
         other_keys = [k for k in list(cache.keys()) if k != DEFAULT_KEY]
         default_entry = _rebuild(
             state, DEFAULT_KEY, cache, reason, healthy_nodes=healthy_nodes
         )
         for key in other_keys:
-            if key in cache:
-                _rebuild(state, key, cache, reason, healthy_nodes=healthy_nodes)
+            entry = cache.get(key)
+            if entry is None:
+                continue
+            last_used = entry.last_used_mono or entry.created_mono
+            if now_mono - last_used > ttl:
+                cache.pop(key, None)
+                continue
+            _rebuild(
+                state,
+                key,
+                cache,
+                reason,
+                healthy_nodes=healthy_nodes,
+                touch_last_used=False,
+            )
         live = _servable_nodes(state, default_entry.selection.nodes)
     return _snapshot_from_entry(default_entry, live, served_from_cache=False)
 

@@ -93,9 +93,15 @@ def test_secrets_env_gateway_password_check_only_enforced_when_exposed(monkeypat
     monkeypatch.delenv("GATEWAY_PASSWORD", raising=False)
     assert secrets_env.validate_embedded_gateway_password({"IP_POOL_EMBED_GATEWAY": "1", "GATEWAY_HOST": "0.0.0.0"}) is not None
     assert secrets_env.validate_embedded_gateway_password({"IP_POOL_EMBED_GATEWAY": "1", "GATEWAY_HOST": "127.0.0.1"}) is None
+    # Loopback local-dev --check-only passes without password; explicit --check-gateway-password or exposed host fails
+    assert secrets_env.main(["--scope", "core", "--secrets-file", "/nonexistent-xyz", "--check-only"]) == 0
+    assert secrets_env.main(["--scope", "core", "--secrets-file", "/nonexistent-xyz", "--check-gateway-password", "--check-only"]) == 1
+    monkeypatch.setenv("IP_POOL_EMBED_GATEWAY", "1")
+    monkeypatch.setenv("GATEWAY_HOST", "0.0.0.0")
     assert secrets_env.main(["--scope", "core", "--secrets-file", "/nonexistent-xyz", "--check-only"]) == 1
     monkeypatch.setenv("GATEWAY_PASSWORD", "pw-ok")
     assert secrets_env.main(["--scope", "core", "--secrets-file", "/nonexistent-xyz", "--check-only"]) == 0
+    assert secrets_env.main(["--scope", "core", "--secrets-file", "/nonexistent-xyz", "--check-gateway-password", "--check-only"]) == 0
 
 
 @pytest.mark.asyncio

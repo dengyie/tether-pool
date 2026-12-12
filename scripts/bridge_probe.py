@@ -35,9 +35,9 @@ HTTP_READ_TIMEOUT = 6.0
 
 PROBE_POOL_SEGMENTS: Dict[str, Tuple[int, int]] = {
     "sub": (61001, 64999),
-    "pigeonw": (30001, 30499),
-    "skyward": (30501, 30999),
-    "teleapi": (31001, 32760),
+    "pigeonw": (30701, 30899),
+    "skyward": (30901, 31099),
+    "teleapi": (31101, 32760),
 }
 
 _PROC_NET_TCP_PATHS: Tuple[str, ...] = ("/proc/net/tcp", "/proc/net/tcp6")

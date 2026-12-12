@@ -17,7 +17,7 @@ from core.models import (
     Tier, BindingChangeRecord, BanRecord
 )
 from core.circuit import CircuitBreaker
-from core.storage_base import canonical_region, region_from_country
+from core.storage_base import region_from_country, regions_match
 from core.quality import IPQualityEvaluator
 
 
@@ -399,7 +399,7 @@ class NodeStore:
                         new_tags = [tag for tag in new_tags if tag != "frozen"]
                     new_region, new_provider_region = node.region, node.provider_region
                     probe_region = region_from_country(res.country_code)
-                    if probe_region and canonical_region(probe_region) != canonical_region(node.region) and "genproxy" in node.tags:
+                    if probe_region and not regions_match(node.region, probe_region) and "genproxy" in node.tags:
                         new_region = probe_region
                         new_provider_region = probe_region
                         if "geo-fixed" not in new_tags:

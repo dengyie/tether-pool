@@ -51,6 +51,7 @@ def test_gitattributes_enforces_lf_and_zero_crlf_in_runtime_scripts():
 
     targets = (
         list((ROOT / "scripts").glob("*.sh"))
+        + list((ROOT / "scripts").glob("*.py"))
         + list((ROOT / "scripts" / "backbone").glob("*.py"))
         + list((ROOT / "deploy" / "systemd").glob("*.service"))
         + list((ROOT / "deploy" / "supervisor").glob("*.conf"))
