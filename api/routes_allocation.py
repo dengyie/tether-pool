@@ -137,7 +137,8 @@ def build_allocation_router(state: Any) -> APIRouter:
         cooldown: int = Query(1800, ge=0, le=86400, description="IP cooldown seconds after registration (0-86400)"),
         region: Optional[str] = Query(None, description="Optional target region preference"),
         egress_type: Optional[str] = Query(None, description="Optional preferred egress type (clash_proxy, native_ipv4, warp_ipv6)"),
-        tier: Optional[str] = Query("premium", description="Optional quality tier preference (defaults to premium for registration protection)")
+        tier: Optional[str] = Query("premium", description="Optional quality tier preference (defaults to premium for registration protection)"),
+        region_strict: bool = Query(False, description="Hard region boundary: return 503 instead of cross-region fallback when target region has no clean exits"),
     ):
         """
         Dedicated anti-sybil egress lease assignment for batch registration bots.
@@ -153,7 +154,8 @@ def build_allocation_router(state: Any) -> APIRouter:
             region=region,
             egress_type=egress_type,
             tier=tier,
-            cooldown_seconds=cooldown
+            cooldown_seconds=cooldown,
+            region_strict=region_strict,
         )
         if not lease:
             raise HTTPException(status_code=503, detail="No clean proxy node available for registration (all candidates cooled)")

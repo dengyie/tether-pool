@@ -77,10 +77,10 @@ class Router:
         import time
         now = time.time()
         if self._hub_cache is None or now - self._hub_cache_ts > self._hub_cache_ttl:
-            hub_regions = {"hongkong", "tokyo", "singapore", "us-west"}
+            hub_regions = ("hongkong", "tokyo", "singapore", "us-west")
             self._hub_cache = [
                 n for n in self.storage.list_nodes_snapshot()
-                if n.region in hub_regions
+                if any(regions_match(hr, n.region) for hr in hub_regions)
                 and n.egress_type == EgressType.CLASH_PROXY.value
                 and n.status == HealthStatus.HEALTHY.value
             ]
@@ -1158,7 +1158,7 @@ class Router:
             cross_region = bool(
                 failed.region
                 and selected.region
-                and selected.region != failed.region
+                and not regions_match(failed.region, selected.region)
             )
             moved = self.storage.move_account_binding(
                 service=svc,
@@ -1246,7 +1246,8 @@ class Router:
         region: Optional[str] = None,
         egress_type: Optional[str] = None,
         tier: Optional[str] = Tier.PREMIUM.value,
-        cooldown_seconds: int = 1800
+        cooldown_seconds: int = 1800,
+        region_strict: bool = False,
     ) -> Optional[RegistrationLease]:
         """
         Dedicated anti-sybil egress assignment for batch account registration bots.
@@ -1259,7 +1260,13 @@ class Router:
         """
         with BINDING_WRITE_LOCK:
             return self._acquire_for_registration(
-                account_id, target_service, region, egress_type, tier, cooldown_seconds
+                account_id,
+                target_service,
+                region,
+                egress_type,
+                tier,
+                cooldown_seconds,
+                region_strict=region_strict,
             )
 
     def _acquire_for_registration(
@@ -1269,51 +1276,80 @@ class Router:
         region: Optional[str],
         egress_type: Optional[str],
         tier: Optional[str] = Tier.PREMIUM.value,
-        cooldown_seconds: int = 1800
+        cooldown_seconds: int = 1800,
+        region_strict: bool = False,
     ) -> Optional[RegistrationLease]:
         self.storage.clean_expired_cooldowns()
 
-        # 1. Fetch eligible candidates (tier-aware)
-        candidates = []
-        if tier:
-            candidates = self.storage.list_nodes(region=region, egress_type=egress_type, status=HealthStatus.HEALTHY.value, tier=tier)
-            if not candidates and region:
-                candidates = self.storage.list_nodes(region=region, status=HealthStatus.HEALTHY.value, tier=tier)
-            if not candidates and egress_type:
-                candidates = self.storage.list_nodes(egress_type=egress_type, status=HealthStatus.HEALTHY.value, tier=tier)
-            if not candidates:
-                candidates = self.storage.list_nodes(status=HealthStatus.HEALTHY.value, tier=tier)
+        region_f = (region or "").strip() or None
+        egress_f = (egress_type or "").strip() or None
+        tier_f = (tier or "").strip() or None
 
-        if not candidates:
-            candidates = self.storage.list_nodes(region=region, egress_type=egress_type, status=HealthStatus.HEALTHY.value)
-            if not candidates and region:
-                candidates = self.storage.list_nodes(region=region, status=HealthStatus.HEALTHY.value)
-            if not candidates and egress_type:
-                candidates = self.storage.list_nodes(egress_type=egress_type, status=HealthStatus.HEALTHY.value)
-            if not candidates:
-                candidates = self.storage.list_nodes(status=HealthStatus.HEALTHY.value)
-
-        if not candidates:
-            return None
-
-        # 2. Only nodes with a known exit IP can be protected by an IP cooldown. Nodes
-        # that have not been probed yet would bypass the filter entirely and lock their
-        # shared mesh host, so they are excluded until a probe reveals their exit.
-        candidates = [c for c in candidates if c.exit_ip]
-        if not candidates:
+        # 1. Load cached snapshot once inside BINDING_WRITE_LOCK and apply hard
+        # anti-sybil / service guards (known exit_ip, CN exclusion, active cooldowns)
+        # UP FRONT so relaxed preference rungs still find clean in-region exits
+        # instead of exhausting on cooled premium nodes or leaking out of region.
+        snap = self.storage.list_nodes_snapshot()
+        healthy_with_ip = [
+            n for n in snap
+            if n.status == HealthStatus.HEALTHY.value and n.exit_ip
+        ]
+        healthy_with_ip = filter_cn_for_service(target_service, healthy_with_ip)
+        if not healthy_with_ip:
             return None
 
         cooled_exit_ips = {
             c.exit_ip for c in self.storage.get_active_cooldowns(target_service=target_service)
             if c.exit_ip
         }
-
-        clean_candidates = [c for c in candidates if c.exit_ip not in cooled_exit_ips]
-
-        if not clean_candidates:
+        clean_pool = [n for n in healthy_with_ip if n.exit_ip not in cooled_exit_ips]
+        if not clean_pool:
             # Every healthy exit is cooling down for this target service.
             # Refuse the allocation instead of silently reusing a burned exit
             # (callers translate None into HTTP 503).
+            return None
+
+        def _pick(r: Optional[str], e: Optional[str], t: Optional[str]) -> List[ProxyNode]:
+            return [
+                n for n in clean_pool
+                if (r is None or regions_match(r, n.region))
+                and (e is None or n.egress_type == e)
+                and (t is None or n.tier == t)
+            ]
+
+        rungs: List[Tuple[Optional[str], Optional[str], Optional[str]]] = []
+
+        def _add_rung(r: Optional[str], e: Optional[str], t: Optional[str]) -> None:
+            key = (r, e, t)
+            if key not in rungs:
+                rungs.append(key)
+
+        if region_f:
+            if egress_f and tier_f:
+                _add_rung(region_f, egress_f, tier_f)
+            if tier_f:
+                _add_rung(region_f, None, tier_f)
+            if egress_f:
+                _add_rung(region_f, egress_f, None)
+            _add_rung(region_f, None, None)
+
+        if not (region_f and region_strict):
+            if egress_f and tier_f:
+                _add_rung(None, egress_f, tier_f)
+            if tier_f:
+                _add_rung(None, None, tier_f)
+            if egress_f:
+                _add_rung(None, egress_f, None)
+            _add_rung(None, None, None)
+
+        clean_candidates: List[ProxyNode] = []
+        for r, e, t in rungs:
+            matched = _pick(r, e, t)
+            if matched:
+                clean_candidates = matched
+                break
+
+        if not clean_candidates:
             return None
 
         clean_candidates.sort(key=lambda x: x.name)

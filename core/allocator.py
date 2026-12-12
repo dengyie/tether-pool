@@ -18,7 +18,7 @@ from core.models import (
     AccountAllocationItem, AllocationStrategy
 )
 from core.storage import Storage
-from core.storage_base import regions_match
+from core.storage_base import canonical_region, regions_match
 from core.locks import BINDING_WRITE_LOCK
 from core.router import CapacityExhaustedError
 from core.ban import node_isp, ip_in_excluded_nets, collect_ban_exclusions
@@ -172,7 +172,7 @@ class AllocationEngine:
         # Interleave nodes across regions for maximum geographical diversity
         region_buckets: Dict[str, List[ProxyNode]] = {}
         for n in nodes:
-            region_buckets.setdefault(n.region, []).append(n)
+            region_buckets.setdefault(canonical_region(n.region), []).append(n)
 
         for bucket in region_buckets.values():
             bucket.sort(key=lambda x: x.name)

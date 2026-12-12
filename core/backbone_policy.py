@@ -12,6 +12,7 @@ from core.backbone_p2_models import (
 from core.ban import build_ban_excluded_networks, ip_in_excluded_nets
 from core.models import ProxyNode
 from core.region_guard import filter_cn_for_service, is_cn_region
+from core.storage_base import canonical_region
 from core.target_health import TARGET_CLASS_CANARIES, TargetHealthTracker, classify_target
 
 
@@ -25,9 +26,10 @@ def normalize_region_family(region: str) -> str:
         return ""
     if is_cn_region(r):
         return "cn"
-    if r == "us" or r == "usa" or r.startswith("us-") or r.startswith("us_"):
+    c = canonical_region(r)
+    if c == "us" or c.startswith("us-") or c.startswith("us_"):
         return "us"
-    return r
+    return c
 
 
 def is_same_region(entry_region: str, exit_region: str) -> bool:
@@ -90,7 +92,9 @@ def _score_candidate(
     if req.target_region:
         req_reg = req.target_region.strip().lower()
         node_reg = (node.region or "").strip().lower()
-        if node_reg == req_reg:
+        req_canon = canonical_region(req_reg)
+        node_canon = canonical_region(node_reg)
+        if node_reg == req_reg or (req_canon and node_canon and req_canon == node_canon):
             score += 60.0
             reasons.append(f"target_region_exact:{node.region}")
         elif is_same_region(req.target_region, node.region):

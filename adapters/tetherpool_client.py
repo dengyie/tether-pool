@@ -195,6 +195,39 @@ class TetherPoolClient:
         return self._http_request("GET", "/v1/allocation/accounts",
                                   params={"service": service}, idempotent=True)
 
+    # --- Registration (anti-sybil) lease ---
+
+    def acquire_for_registration(
+        self,
+        account_id: str,
+        target_service: str = "grok_reg",
+        cooldown: int = 1800,
+        region: Optional[str] = None,
+        egress_type: Optional[str] = None,
+        tier: Optional[str] = "premium",
+        region_strict: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Dedicated anti-sybil egress lease for batch registration bots (POST /v1/acquire_for_registration).
+        """
+        params: Dict[str, Any] = {
+            "account_id": account_id,
+            "target_service": target_service,
+            "service": target_service,
+            "cooldown": cooldown,
+        }
+        if region:
+            params["region"] = region
+        if egress_type:
+            params["egress_type"] = egress_type
+        if tier is not None:
+            params["tier"] = tier
+        if region_strict:
+            params["region_strict"] = True
+        return self._http_request(
+            "POST", "/v1/acquire_for_registration", params=params, idempotent=False
+        )
+
     # --- Zero-Config Gateway URL Generation ---
 
     def get_gateway_proxy_url(
@@ -249,6 +282,7 @@ class TetherPoolClient:
             "node_name": node_name,
             "event_type": error_type,
             "target_service": service,
+            "service": service,
             "force_rebind": force_rebind
         }
         # report 类写操作绝不重试 (idempotent 默认 False): 重复上报会触发多次

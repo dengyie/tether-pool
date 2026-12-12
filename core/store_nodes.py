@@ -557,9 +557,6 @@ class NodeStore:
     ) -> List[ProxyNode]:
         query = "SELECT * FROM nodes WHERE 1=1"
         params = []
-        if region:
-            query += " AND region = ?"
-            params.append(region)
         if egress_type:
             query += " AND egress_type = ?"
             params.append(egress_type)
@@ -573,7 +570,12 @@ class NodeStore:
 
         with self._get_conn() as conn:
             rows = conn.execute(query, params).fetchall()
-            return [self._row_to_node(r) for r in rows]
+            nodes = [self._row_to_node(r) for r in rows]
+
+        region_filter = (region or "").strip()
+        if region_filter:
+            nodes = [n for n in nodes if regions_match(region_filter, n.region)]
+        return nodes
 
     def list_nodes_by_names(self, names: Sequence[str]) -> List[ProxyNode]:
         """Fetch only the given node names (ORDER BY name for determinism).

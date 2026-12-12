@@ -53,7 +53,7 @@ def region_from_country(cc: Optional[str]) -> Optional[str]:
 # 的判断都要先归一, 否则会把 `singapore` 承诺在 `sg` 节点上误判成漂移, 或按
 # region 过滤时把同一国家的两半池子劈开 (rehome_blocked 的隐藏来源之一)。
 REGION_ALIASES = {
-    "hongkong": "hk", "hong-kong": "hk",
+    "hongkong": "hk", "hong-kong": "hk", "hong_kong": "hk",
     "tokyo": "jp", "osaka": "jp", "japan": "jp",
     "singapore": "sg",
     "germany": "de",
@@ -65,8 +65,8 @@ REGION_ALIASES = {
     "china": "cn",
     "russia": "ru",
     "australia": "au",
-    "united-kingdom": "gb", "uk": "gb", "britain": "gb",
-    "korea": "kr", "south-korea": "kr",
+    "united-kingdom": "gb", "united_kingdom": "gb", "uk": "gb", "britain": "gb",
+    "korea": "kr", "south-korea": "kr", "south_korea": "kr",
     "vietnam": "vn",
     "switzerland": "ch",
     "norway": "no",
@@ -96,7 +96,7 @@ REGION_ALIASES = {
     "peru": "pe",
     "south-africa": "za",
     "uae": "ae",
-    "united-states": "us", "usa": "us",
+    "united-states": "us", "united_states": "us", "usa": "us",
 }
 
 
