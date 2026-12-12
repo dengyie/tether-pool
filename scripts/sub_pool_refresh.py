@@ -109,18 +109,153 @@ def load_slot_state(path=None):
 
 
 def save_slot_state(state, path=None):
-    """原子写 0600 (tmp+replace)。"""
+    """原子写 0600 (tmp+replace), 并清理失败留下的临时文件。"""
     target = Path(path or SLOTS_STATE)
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.with_name(target.name + ".tmp")
     fd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as handle:
-        json.dump(state, handle, ensure_ascii=False, indent=1, sort_keys=True)
-    os.replace(tmp, target)
     try:
-        os.chmod(target, 0o600)
-    except OSError:
+        with os.fdopen(fd, "w") as handle:
+            json.dump(state, handle, ensure_ascii=False, indent=1, sort_keys=True)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, target)
+        try:
+            os.chmod(target, 0o600)
+        except OSError:
+            pass
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _file_snapshot(path):
+    """Return (exists, bytes) for an artifact that must be recoverable."""
+    target = Path(path)
+    try:
+        return True, target.read_bytes()
+    except FileNotFoundError:
+        return False, b""
+
+
+def _restore_file_snapshot(path, snapshot):
+    """Restore a UTF-8 artifact atomically, including the absent-file state."""
+    from atomic_yaml import atomic_write_text
+
+    target = Path(path)
+    exists, data = snapshot
+    if exists:
+        atomic_write_text(target, data.decode("utf-8"))
+        return
+    try:
+        target.unlink()
+    except FileNotFoundError:
         pass
+
+
+def write_config_pair(cfg_text, nodes_text, cfg_path=CFG, nodes_path=NODES):
+    """Atomically write CFG/NODES as a pair, restoring both on write failure."""
+    cfg_before = _file_snapshot(cfg_path)
+    nodes_before = _file_snapshot(nodes_path)
+    try:
+        from atomic_yaml import atomic_write_text
+        atomic_write_text(cfg_path, cfg_text)
+        atomic_write_text(nodes_path, nodes_text)
+    except Exception:
+        _restore_file_snapshot(cfg_path, cfg_before)
+        _restore_file_snapshot(nodes_path, nodes_before)
+        raise
+    return cfg_before, nodes_before
+
+
+def _restore_backup_pair():
+    """Restore the newest complete sub CFG/NODES backup pair with checked copies."""
+    own_suffixes = ("-skyward", "-teleapisub", "-pigeonw", "-sub", "-genfix")
+    cfg_baks = [p for p in sorted(glob.glob(str(BACKUP_DIR / f"{CFG.name}.*")))
+                if not any(p.endswith(s) for s in own_suffixes)]
+    nodes_baks = [p for p in sorted(glob.glob(str(BACKUP_DIR / f"{NODES.name}.*")))
+                  if not any(p.endswith(s) for s in own_suffixes)]
+    cfg_by_stamp = {p.rsplit(".", 1)[-1]: p for p in cfg_baks}
+    nodes_by_stamp = {p.rsplit(".", 1)[-1]: p for p in nodes_baks}
+    common = sorted(set(cfg_by_stamp) & set(nodes_by_stamp))
+    if not common:
+        raise RuntimeError("no complete matching CFG/NODES backup pair")
+    stamp = common[-1]
+    subprocess.run(["cp", cfg_by_stamp[stamp], str(CFG)], check=True, timeout=30)
+    subprocess.run(["cp", nodes_by_stamp[stamp], str(NODES)], check=True, timeout=30)
+
+
+def _restore_refresh_state(cfg_before, nodes_before, slots_before, old_ports=(), *, restart=True):
+    """Restore all refresh artifacts and re-activate old config, failing closed."""
+    try:
+        _restore_file_snapshot(CFG, cfg_before)
+        _restore_file_snapshot(NODES, nodes_before)
+    except Exception as primary_error:
+        print("[SUB_REFRESH_ROLLBACK] in-memory restore failed; trying matched backup pair",
+              file=sys.stderr)
+        try:
+            _restore_backup_pair()
+        except Exception as backup_error:
+            print("[SUB_REFRESH_ROLLBACK_FAIL] config restore failed: %s; backup restore failed: %s"
+                  % (redact_secrets(primary_error), redact_secrets(backup_error)), file=sys.stderr)
+            raise
+    _restore_file_snapshot(SLOTS_STATE, slots_before)
+    if restart:
+        _restart_services()
+        if old_ports:
+            from refresh_common import wait_for_listeners
+            expected = max(0, len(old_ports) - 2)
+            listening = wait_for_listeners(old_ports, expected, timeout_s=30.0)
+            if listening < expected:
+                raise RuntimeError(f"rollback listeners missing: {listening}/{expected}")
+
+
+def cleanup_dangling_bindings(retired_nodes, db_path=DB):
+    """Release retired-node bindings in one rollback-safe SQLite transaction."""
+    if not retired_nodes:
+        return 0
+    import sqlite3
+    from datetime import datetime as _dt
+
+    names = sorted(str(n) for n in retired_nodes)
+    placeholders = ",".join("?" * len(names))
+    conn = sqlite3.connect(str(db_path), timeout=30)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        orphaned = conn.execute(
+            f"SELECT service, account_id, node_name FROM account_allocations "
+            f"WHERE node_name IN ({placeholders})", names).fetchall()
+        conn.execute(
+            f"DELETE FROM account_allocations WHERE node_name IN ({placeholders})", names)
+        n_alloc = conn.execute("SELECT changes()").fetchone()[0]
+        now_str = _dt.now().isoformat()
+        for svc in sorted({row[0] for row in orphaned}):
+            conn.execute(
+                "INSERT INTO binding_epoch_state (service, epoch, changed_at) VALUES (?, 1, ?) "
+                "ON CONFLICT(service) DO UPDATE SET "
+                "epoch = binding_epoch_state.epoch + 1, changed_at = excluded.changed_at",
+                (svc, now_str),
+            )
+            epoch = conn.execute(
+                "SELECT epoch FROM binding_epoch_state WHERE service = ?", (svc,)
+            ).fetchone()[0]
+            conn.executemany(
+                "INSERT INTO binding_changes "
+                "(service, epoch, account_id, from_node, to_node, reason, created_at) "
+                "VALUES (?, ?, ?, ?, NULL, 'node_retired_dangling_cleanup', ?)",
+                [(svc, epoch, account_id, node_name, now_str)
+                 for service, account_id, node_name in orphaned if service == svc],
+            )
+        conn.commit()
+        return n_alloc
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 def seed_slots_from_nodes(nodes):
@@ -772,6 +907,10 @@ def main():
     # 才取(见 backup_with_rotation 之前), 网络/探活全程锁外。
     from atomic_yaml import acquire_bridge_writer_lock, release_bridge_writer_lock
     bridge_wlock = None
+    # 初始化异常补偿状态，确保抓取/探活阶段失败时不会被未绑定局部变量掩盖。
+    cfg_before = nodes_before = slots_before = None
+    old_ports = []
+    refresh_written = False
     try:
         sources = _sub_sources()
         main = yaml_safe_load(CFG.read_text())
@@ -905,6 +1044,15 @@ def main():
         # 锁内重读: 抓取/探活期间其它池可能已写入 huawei-bridge.yaml,
         # 用最新快照改本命名空间, 避免整份覆盖别人的部署(丢更新)。
         main = yaml_safe_load(CFG.read_text())
+        # 这些快照是本轮刷新自己的恢复源。备份目录只作为灾难恢复辅助手段，
+        # 不能用它决定回滚到哪一代 (CFG/NODES 可能来自不同时间戳)。
+        cfg_before = _file_snapshot(CFG)
+        nodes_before = _file_snapshot(NODES)
+        slots_before = _file_snapshot(SLOTS_STATE)
+        old_ports = [int(listener["port"]) for listener in main.get("listeners", [])
+                     if str(listener.get("name", "")).startswith("sub-bridge-")
+                     and str(listener.get("port", "")).isdigit()]
+        refresh_written = False
         backup_with_rotation()
 
         # 替换桥核 (sub 前缀条目)
@@ -983,57 +1131,35 @@ def main():
         new_names = {n["name"] for n in new_nodes}
 
         # 落盘前先校验 (2026-11-15 review P2: 原子写, 崩溃不留半截 yaml)
-        from atomic_yaml import atomic_write_text
-        atomic_write_text(CFG, yaml_safe_dump(main, allow_unicode=True, sort_keys=False))
+        # 成对写入并保留内存快照，后续任何阶段失败都由统一补偿路径恢复。
+        write_config_pair(
+            yaml_safe_dump(main, allow_unicode=True, sort_keys=False),
+            yaml_safe_dump(nodes_d, allow_unicode=True, sort_keys=False),
+            cfg_path=CFG,
+            nodes_path=NODES,
+        )
+        refresh_written = True
         try:
             t = subprocess.run(["/opt/ip-pool/bin/mihomo", "-t", "-d", str(CFG_DIR),
                                 "-f", str(CFG)], capture_output=True, text=True, timeout=180)
         except subprocess.TimeoutExpired:
-            # 校验挂死 (mihomo -t 极端卡死): 新 CFG 已落盘但未验证, 必须回滚旧配置
             print("[SUB_REFRESH_FAIL] mihomo -t timed out (180s) -> rolling back", file=sys.stderr)
-            # 回滚 glob 圈定 sub 命名空间 (与下方 :713 同口径, 2026-11-28 review P1:
-            # 裸 `huawei-bridge.yaml.*` 也匹配 -skyward/-teleapisub 后缀备份)
-            _own_suffixes = ("-skyward", "-teleapisub", "-pigeonw", "-sub", "-genfix")
-            baks = [b for b in sorted(glob.glob(str(BACKUP_DIR / f"{CFG.name}.*")))
-                    if not any(b.endswith(s) for s in _own_suffixes)]
-            if not baks:
-                # 2026-12-02 review P1: baks 空时旧版静默跳过 cp —— 失败配置残留
-                # 在 CFG 在位, keeper 一旦重启即拒载 (duplicate-name) 全桥核停摆,
-                # 且无任何日志线索。退路: data/snapshots/ 下最近的手工快照。
-                snaps = sorted(glob.glob(f"/opt/ip-pool/data/snapshots/*/{CFG.stem}*.yaml"))
-                if snaps:
-                    baks = [snaps[-1]]
-                    print("[SUB_REFRESH_ROLLBACK] no namespace backup, falling back to manual snapshot", file=sys.stderr)
-            if baks:
-                subprocess.run(["cp", baks[-1], str(CFG)], timeout=30)
-            else:
-                print("[SUB_REFRESH_ROLLBACK_FAIL] no usable backup found — CFG left as failed config, MANUAL INTERVENTION REQUIRED", file=sys.stderr)
+            _restore_refresh_state(cfg_before, nodes_before, slots_before,
+                                   restart=False)
+            refresh_written = False
             raise
         if "successful" not in t.stdout + t.stderr:
-            print("[SUB_REFRESH_FAIL] mihomo -t failed: rc=%s out=%r err=%r" % (t.returncode, t.stdout[-300:], t.stderr[-300:]), file=sys.stderr)
+            print("[SUB_REFRESH_FAIL] mihomo -t failed: rc=%s out=%r err=%r" % (
+                t.returncode, t.stdout[-300:], t.stderr[-300:]), file=sys.stderr)
             # 失败配置含全部订阅凭据 (URL 即凭据铁律): 0600 落盘, 部署成功后清理
             _fc = "/tmp/sub-refresh-failed-cfg.yaml"
             _fd = os.open(_fc, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
             with os.fdopen(_fd, "w") as _ff:
                 _ff.write(Path(str(CFG)).read_text())
-            # 回滚 glob 圈定 sub 命名空间 (同上, 防别家池状态滚进来)
-            _own_suffixes = ("-skyward", "-teleapisub", "-pigeonw", "-sub", "-genfix")
-            baks = [b for b in sorted(glob.glob(str(BACKUP_DIR / f"{CFG.name}.*")))
-                    if not any(b.endswith(s) for s in _own_suffixes)]
-            if not baks:
-                # 2026-12-02 review P1: baks 空时旧版静默跳过 cp —— 失败配置残留
-                # 在 CFG 在位, keeper 一旦重启即拒载 (duplicate-name) 全桥核停摆,
-                # 且无任何日志线索。退路: data/snapshots/ 下最近的手工快照。
-                snaps = sorted(glob.glob(f"/opt/ip-pool/data/snapshots/*/{CFG.stem}*.yaml"))
-                if snaps:
-                    baks = [snaps[-1]]
-                    print("[SUB_REFRESH_ROLLBACK] no namespace backup, falling back to manual snapshot", file=sys.stderr)
-            if baks:
-                subprocess.run(["cp", baks[-1], str(CFG)], timeout=30)
-            else:
-                print("[SUB_REFRESH_ROLLBACK_FAIL] no usable backup found — CFG left as failed config, MANUAL INTERVENTION REQUIRED", file=sys.stderr)
+            _restore_refresh_state(cfg_before, nodes_before, slots_before,
+                                   restart=False)
+            refresh_written = False
             return 1
-        atomic_write_text(NODES, yaml_safe_dump(nodes_d, allow_unicode=True, sort_keys=False))
 
         from refresh_common import wait_for_listeners
         _restart_services()
@@ -1041,24 +1167,10 @@ def main():
         _ports = [l["port"] for l in new_listeners]
         listening = wait_for_listeners(_ports, len(new_listeners) - 2, timeout_s=30.0)
         if listening < len(new_listeners) - 2:
-            # 新状态已生效, 报 FAIL 会误导 —— 真回滚到部署前备份再重启。
             print("[SUB_REFRESH_FAIL] listeners missing: %d/%d up -> rolling back" % (
                 listening, len(new_listeners)), file=sys.stderr)
-            # 2026-11-23 review P3: 回滚 glob 必须圈定 sub 命名空间 —— 旧版
-            # `huawei-bridge.yaml.*` 也匹配 -skyward/-teleapisub/-pigeonw 后缀
-            # 备份, 若它们的备份时间更新, sub 会把别家池的状态回滚进来。
-            # sub 自身备份无后缀 (纯时间戳), 排除任何带 "-" 后缀的文件
-            # (与 refresh_common.backup_with_rotation 的轮转过滤同一口径)。
-            _own_suffixes = ("-skyward", "-teleapisub", "-pigeonw", "-sub", "-genfix")
-            for pattern, dst in ((f"{CFG.name}.*", CFG), ("nodes.yaml.*", NODES)):
-                baks = [b for b in sorted(glob.glob(str(BACKUP_DIR / pattern)))
-                        if not any(b.endswith(s) for s in _own_suffixes)]
-                if baks:
-                    subprocess.run(["cp", baks[-1], str(dst)], check=False, timeout=30)
-            _restart_services()
-            listening2 = wait_for_listeners(_ports, len(new_listeners) - 2, timeout_s=30.0)
-            print("[SUB_REFRESH_ROLLBACK] restored pre-refresh state, listeners=%d/%d" % (
-                listening2, len(new_listeners)), file=sys.stderr)
+            _restore_refresh_state(cfg_before, nodes_before, slots_before, old_ports)
+            refresh_written = False
             return 1
 
         # 槽位台账只在部署验证通过后落盘: 回滚轮保留旧映射, 下一轮自然延续
@@ -1068,54 +1180,32 @@ def main():
 
         # 悬空绑定清理 (移到部署验证通过后: 旧桥核活着时先清理, 请求可能重新绑到已退役节点)
         dangling = old_node_names - new_names
+        n_alloc = cleanup_dangling_bindings(dangling, DB)
         if dangling:
-            import sqlite3
-            from datetime import datetime as _dt
-            conn = sqlite3.connect(str(DB))
-            cur = conn.cursor()
-            ph = ",".join("?" * len(dangling))
-            # 2026-11-15 review P1: 悬空绑定也要推进 epoch + 落 change 行
-            # (to_node=NULL), 下游 reconcile 才知道这批账户要重新拉绑定;
-            # 同时绝不删 binding_changes 历史 (那是下游增量 diff 的账本,
-            # 保留窗由 prune_binding_changes 统一管)。
-            orphaned = cur.execute(
-                f"SELECT service, account_id, node_name FROM account_allocations "
-                f"WHERE node_name IN ({ph})", tuple(dangling)).fetchall()
-            cur.execute(f"DELETE FROM account_allocations WHERE node_name IN ({ph})", tuple(dangling))
-            n_alloc = cur.rowcount
-            now_str = _dt.now().isoformat()
-            services = sorted({r[0] for r in orphaned})
-            for svc in services:
-                cur.execute("""
-                    INSERT INTO binding_epoch_state (service, epoch, changed_at)
-                    VALUES (?, 1, ?)
-                    ON CONFLICT(service) DO UPDATE SET
-                        epoch = binding_epoch_state.epoch + 1, changed_at = excluded.changed_at
-                """, (svc, now_str))
-                epoch = cur.execute(
-                    "SELECT epoch FROM binding_epoch_state WHERE service = ?", (svc,)).fetchone()[0]
-                for s, acct, node in orphaned:
-                    if s != svc:
-                        continue
-                    cur.execute("""
-                        INSERT INTO binding_changes (service, epoch, account_id, from_node, to_node, reason, created_at)
-                        VALUES (?, ?, ?, ?, NULL, 'node_retired_dangling_cleanup', ?)
-                    """, (svc, epoch, acct, node, now_str))
-            conn.commit()
-            conn.close()
-            print(f"dangling bindings cleaned: {n_alloc} allocations over {len(dangling)} retired nodes "
-                  f"(epoch advanced for {services or 'no services'})")
+            print(f"dangling bindings cleaned: {n_alloc} allocations over {len(dangling)} retired nodes")
 
+        # 到这里 CFG/NODES/runtime/slots 与 dangling DB 清理均已提交；后续只做
+        # best-effort 日志/临时文件清理，不能因清理失败把已提交部署误判成可回滚事务。
+        refresh_written = False
         print("deployed: %d sub nodes, bridge listeners=%d, nodes=%d, verified listening=%d" % (len(alive), len(main["listeners"]), len(nl), listening))
         # 2026-11-23 S2: 部署成功后清理失败转储 (转储含全部订阅凭据, URL 即凭据
         # 铁律 —— 只在排障窗口期保留, 成功即删; 上次失败后不再留凭据在 /tmp)
         try:
             os.unlink("/tmp/sub-refresh-failed-cfg.yaml")
-        except FileNotFoundError:
+        except OSError:
             pass
         return 0
     except Exception as e:
         import traceback
+        # 所有写入后的异常都从同一份内存快照补偿，避免 CFG/NODES/slots
+        # 或运行态停在不同代次。补偿失败必须显式暴露给值班人员。
+        if refresh_written:
+            try:
+                _restore_refresh_state(cfg_before, nodes_before, slots_before, old_ports)
+                refresh_written = False
+                print("[SUB_REFRESH_ROLLBACK] restored pre-refresh state", file=sys.stderr)
+            except Exception as rollback_error:
+                print("[SUB_REFRESH_ROLLBACK_FAIL] %s" % redact_secrets(rollback_error), file=sys.stderr)
         # 二轮复盘: traceback 原文含异常串, 同样过 redact (URL 即凭据铁律)
         print("[SUB_REFRESH_FAIL] unexpected:", redact_secrets(e), file=sys.stderr)
         print(redact_secrets(traceback.format_exc()), file=sys.stderr)
