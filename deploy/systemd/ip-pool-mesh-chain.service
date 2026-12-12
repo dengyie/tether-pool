@@ -4,7 +4,7 @@ After=network.target easytier.service
 
 [Service]
 WorkingDirectory=/opt/ip-pool
-ExecStart=/opt/ip-pool/scripts/supervise-run.sh /opt/ip-pool/.venv/bin/python3 gateway/mesh_chain_proxy.py
+ExecStart=/opt/ip-pool/scripts/service_keeper.sh mesh-chain /opt/ip-pool/logs/ip-pool-mesh-chain.log /opt/ip-pool/.venv/bin/python3 gateway/mesh_chain_proxy.py
 Restart=on-failure
 RestartSec=5
 LimitNOFILE=65535

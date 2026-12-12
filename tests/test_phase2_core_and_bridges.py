@@ -99,6 +99,35 @@ def test_refresh_common_restart_services_supervisor_and_systemd(monkeypatch):
     ]
 
 
+def test_restart_helpers_fail_closed_on_nonzero_exit(monkeypatch):
+    import subprocess
+    import pytest
+
+    monkeypatch.setattr(os.path, "isdir", lambda _p: False)
+    def failed_run(cmd, **kwargs):
+        if kwargs.get("check"):
+            raise subprocess.CalledProcessError(1, cmd, stderr="restart failed")
+        return SimpleNamespace(returncode=1, stdout="", stderr="restart failed")
+
+    monkeypatch.setattr(subprocess, "run", failed_run)
+    with pytest.raises(subprocess.CalledProcessError):
+        refresh_common.restart_bridge_only()
+    with pytest.raises(subprocess.CalledProcessError):
+        refresh_common._restart_core_only()
+
+
+def test_apply_dynamic_refresh_does_not_report_success_when_bridge_restart_fails(monkeypatch):
+    import subprocess
+    import pytest
+
+    monkeypatch.setattr(refresh_common, "restart_bridge_only",
+                        lambda: (_ for _ in ()).throw(subprocess.CalledProcessError(1, "restart")))
+    monkeypatch.setattr(refresh_common, "reload_core_config",
+                        lambda: pytest.fail("must not reload after bridge restart failure"))
+    with pytest.raises(subprocess.CalledProcessError):
+        refresh_common.apply_dynamic_refresh()
+
+
 def test_refresh_scripts_target_dynamic_sub_bridge():
     """All 4 dynamic refresh scripts point CFG at config/dynamic-sub-bridge.yaml."""
     import pigeonw_pool_refresh

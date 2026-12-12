@@ -12,11 +12,13 @@ probe_via_listeners: 起临时 mihomo 核, 为每个 proxy 开一个本地 socks
   - MAX_WORKERS  探活线程数 (sub 50 / pigeonw 20)
 """
 
+import ipaddress
 import json
 import os
 import re
 import shutil
 import socket
+import tempfile
 import subprocess
 import sys
 import threading
@@ -217,7 +219,9 @@ def _reality_ok(p):
     ro = p.get("reality-opts")
     if isinstance(ro, dict) and "public-key" in ro:
         sid = ro.get("short-id")
-        return isinstance(sid, str) and 0 < len(sid) <= 16
+        # mihomo decodes hex into a fixed [8]byte short ID; empty is valid,
+        # but odd-length/non-hex strings and values longer than 16 chars fail.
+        return isinstance(sid, str) and len(sid) <= 16 and re.fullmatch(r"(?:[0-9a-fA-F]{2})*", sid) is not None
     return True
 
 
@@ -272,7 +276,19 @@ def _probe_socket(s):
             break
     body = data.split(b"\r\n\r\n", 1)[1] if b"\r\n\r\n" in data else b""
     j = json.loads(body)
-    return (j["query"], j.get("countryCode") or None) if j.get("query") else None
+    query = j.get("query")
+    country_code = j.get("countryCode")
+    if not isinstance(query, str):
+        return None
+    try:
+        ipaddress.ip_address(query)
+    except ValueError:
+        return None
+    if country_code is not None:
+        if not isinstance(country_code, str) or not re.fullmatch(r"[A-Za-z]{2}", country_code):
+            return None
+        country_code = country_code.upper()
+    return query, country_code
 
 
 def probe_via_listeners(
@@ -295,104 +311,117 @@ def probe_via_listeners(
     供代理里的 `dialer-proxy: <name>` 解析, 不参与探活结果。
     """
     import yaml
-    # 探活前剔除半截 reality 节点 (见 _reality_ok docstring)
-    dropped_reality = [p["name"] for p in proxies if not _reality_ok(p)]
-    if dropped_reality:
-        print("probe: dropped %d proxies with invalid REALITY opts (e.g. %s)" % (
-            len(dropped_reality), dropped_reality[0]), file=sys.stderr)
-        proxies = [p for p in proxies if _reality_ok(p)]
-    extra_proxies = [p for p in (extra_proxies or [])
-                     if p.get("name") not in {x.get("name") for x in proxies}]
-    listeners = [{"name": f"probe-{i:03d}", "type": "socks", "port": probe_pool + i,
-                  "listen": "127.0.0.1", "proxy": p["name"]} for i, p in enumerate(proxies)]
-
-    # 端口段占用预检 (2026-11-23 SUB10 实证): 8 天前遗留的孤儿探活核占着
-    # 39001+ 端口段, 新核 listener 端口冲突被 mihomo 静默跳过, 探活 connect
-    # 连到孤儿核的旧配置 -> 假活 (s10-only 探活 16 活全是假象, 清核后 0 活)。
-    # 起核前先确认段空闲, 占用即 fail-fast —— 不带着污染探活。
-    # ss / /proc/net/tcp{,6} / lsof 均不可得 (_listening_ports 返回 None) 时跳过, 走宽松兜底。
-    _want_ports = {probe_pool + i for i in range(len(proxies))}
-    _occupied = _listening_ports()
-    if _occupied is not None:
-        _busy = _want_ports & {p for p, _ in _occupied}
-        if _busy:
-            print("probe: probe port range occupied (e.g. %d), refusing to probe "
-                  "(cross-core contamination risk)" % min(_busy), file=sys.stderr)
-            return []
-
-    cfg = {"proxies": extra_proxies + list(proxies), "listeners": listeners, "mode": mode,
-           "log-level": "warning", "ipv6": False,
-           "external-controller": external_controller}
-    if allow_lan is not None:
-        cfg["allow-lan"] = allow_lan
-    pdir = Path(probe_dir)
-    # 0700: datadir 内 probe.yaml 含全部节点凭据 (2026-11-23 转储 0600 同型)
-    pdir.mkdir(exist_ok=True, mode=0o700)
-    tmp = pdir / "probe.yaml"
-    fd = os.open(str(tmp), os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        f.write(yaml.safe_dump(_numeric_like_strings(cfg), allow_unicode=True, sort_keys=False))
-    proc = subprocess.run([MIHOMO_BIN, "-t", "-d", str(pdir), "-f", str(tmp)],
-                          capture_output=True, text=True, timeout=60)
-    if "successful" not in proc.stdout + proc.stderr:
-        print("probe config invalid:", proc.stdout[-300:], proc.stderr[-300:], file=sys.stderr)
-        return []
-    core = subprocess.Popen([MIHOMO_BIN, "-d", str(pdir), "-f", str(tmp)],
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    if not wait_for_listeners(core, probe_pool, len(proxies)):
-        print("probe listeners not all up after timeout; probing anyway", file=sys.stderr)
-
-    # 按上游 server 分组节流: 单入口型上游对同源 IP 的并发 reality 握手限流
-    # (2026-11-22 SUB10 yuetong 实证: 17 条同 server 并发探 0/17 全拒,
-    # 逐条串行 17/17 全活)。同组串行、跨组仍吃满 max_workers —— 正常多源
-    # 订阅各节点 server 互异, 全局吞吐不受影响。
-    # 分组键取注册域后二段 (yuetong.online): 同一上游商的不同子域入口
-    # (17 个 *.e.yuetong.online) 共享同一真实出口, 只按整串 server 分组
-    # 防不住跨子域并发互撞 (实测全量探活 s10 仅 7/17 活)。
-    import socket as _socket
-
-    # 分组键: 纯 IP 用全串; 域名取注册域后二段 (yuetong.online)。同一上游商
-    # 的不同子域入口 (17 个 *.e.yuetong.online) 共享同一真实出口, 只按整串
-    # server 分组防不住跨子域并发互撞 (实测全量探活 s10 仅 7/17 活)。
-    # 注意 IP 不能取末二段 (181.201.5.6 会与 181.201.7.8 错并成同组硬串行)。
-    _ip_re = re.compile(r"\d{1,3}(?:\.\d{1,3}){3}|\[[0-9a-f:]+\]")
-    _domain_re = re.compile(r"^[^.]+(?:\.[^.]+)*?\.([^.]+\.[^.]+)$")
-    _sems = defaultdict(threading.Semaphore)
-
-    def _sem_key(p):
-        srv = str(p.get("server") or "")
-        if _ip_re.fullmatch(srv):
-            return srv
-        m = _domain_re.match(srv)
-        return m.group(1).lower() if m else (srv or p.get("name"))
-
-    def probe(i_p):
-        i, p = i_p
-        try:
-            with _sems[_sem_key(p)]:
-                s = socket.create_connection(
-                    ("127.0.0.1", probe_pool + i), timeout=SOCKS_CONNECT_TIMEOUT)
-                result = _probe_socket(s)
-                if result:
-                    ip, country_code = result
-                    return (i, p, ip, country_code)
-        except Exception:
-            return None
-        return None
-
+    core = None
+    pdir = None
     try:
+        # 探活前剔除半截 reality 节点 (见 _reality_ok docstring)
+        dropped_reality = [p["name"] for p in proxies if not _reality_ok(p)]
+        if dropped_reality:
+            print("probe: dropped %d proxies with invalid REALITY opts (e.g. %s)" % (
+                len(dropped_reality), dropped_reality[0]), file=sys.stderr)
+            proxies = [p for p in proxies if _reality_ok(p)]
+        if not isinstance(probe_pool, int) or isinstance(probe_pool, bool) or not 1 <= probe_pool <= 65535:
+            print("probe: invalid probe pool start", file=sys.stderr)
+            return []
+        if len(proxies) > 65536 - probe_pool:
+            print("probe: probe port range exceeds TCP port capacity", file=sys.stderr)
+            return []
+        extra_proxies = [p for p in (extra_proxies or [])
+                         if p.get("name") not in {x.get("name") for x in proxies}]
+        listeners = [{"name": f"probe-{i:03d}", "type": "socks", "port": probe_pool + i,
+                      "listen": "127.0.0.1", "proxy": p["name"]} for i, p in enumerate(proxies)]
+
+        # 端口段占用预检 (2026-11-23 SUB10 实证): 8 天前遗留的孤儿探活核占着
+        # 39001+ 端口段, 新核 listener 端口冲突被 mihomo 静默跳过, 探活 connect
+        # 连到孤儿核的旧配置 -> 假活 (s10-only 探活 16 活全是假象, 清核后 0 活)。
+        # 起核前先确认段空闲, 占用即 fail-fast —— 不带着污染探活。
+        # ss / /proc/net/tcp{,6} / lsof 均不可得 (_listening_ports 返回 None) 时跳过, 走宽松兜底。
+        _want_ports = {probe_pool + i for i in range(len(proxies))}
+        _occupied = _listening_ports()
+        if _occupied is not None:
+            _busy = _want_ports & {p for p, _ in _occupied}
+            if _busy:
+                print("probe: probe port range occupied (e.g. %d), refusing to probe "
+                      "(cross-core contamination risk)" % min(_busy), file=sys.stderr)
+                return []
+
+        cfg = {"proxies": extra_proxies + list(proxies), "listeners": listeners, "mode": mode,
+               "log-level": "warning", "ipv6": False,
+               "external-controller": external_controller}
+        if allow_lan is not None:
+            cfg["allow-lan"] = allow_lan
+        # probe_dir remains the caller-compatible parent location. Each invocation
+        # gets a fresh 0700 child so an existing probe.yaml can never be replaced.
+        parent = Path(probe_dir)
+        parent.mkdir(exist_ok=True, mode=0o700)
+        pdir = Path(tempfile.mkdtemp(prefix="mihomo-probe-", dir=str(parent)))
+        tmp = pdir / "probe.yaml"
+        fd = os.open(str(tmp), os.O_CREAT | os.O_WRONLY | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(yaml.safe_dump(_numeric_like_strings(cfg), allow_unicode=True, sort_keys=False))
+        proc = subprocess.run([MIHOMO_BIN, "-t", "-d", str(pdir), "-f", str(tmp)],
+                              capture_output=True, text=True, timeout=60)
+        if "successful" not in proc.stdout + proc.stderr:
+            print("probe config invalid:", proc.stdout[-300:], proc.stderr[-300:], file=sys.stderr)
+            return []
+        core = subprocess.Popen([MIHOMO_BIN, "-d", str(pdir), "-f", str(tmp)],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if not wait_for_listeners(core, probe_pool, len(proxies)):
+            print("probe listeners not all up after timeout; probing anyway", file=sys.stderr)
+
+        # 按上游 server 分组节流: 单入口型上游对同源 IP 的并发 reality 握手限流
+        # (2026-11-22 SUB10 yuetong 实证: 17 条同 server 并发探 0/17 全拒,
+        # 逐条串行 17/17 全活)。同组串行、跨组仍吃满 max_workers —— 正常多源
+        # 订阅各节点 server 互异, 全局吞吐不受影响。
+        _ip_re = re.compile(r"\d{1,3}(?:\.\d{1,3}){3}|\[[0-9a-f:]+\]")
+        _domain_re = re.compile(r"^[^.]+(?:\.[^.]+)*?\.([^.]+\.[^.]+)$")
+        _sems = defaultdict(threading.Semaphore)
+
+        def _sem_key(p):
+            srv = str(p.get("server") or "")
+            if _ip_re.fullmatch(srv):
+                return srv
+            m = _domain_re.match(srv)
+            return m.group(1).lower() if m else (srv or p.get("name"))
+
+        def probe(i_p):
+            i, p = i_p
+            try:
+                with _sems[_sem_key(p)]:
+                    with socket.create_connection(
+                            ("127.0.0.1", probe_pool + i), timeout=SOCKS_CONNECT_TIMEOUT) as s:
+                        result = _probe_socket(s)
+                        if result:
+                            ip, country_code = result
+                            return (i, p, ip, country_code)
+            except Exception:
+                return None
+            return None
+
         with ThreadPoolExecutor(max_workers=max_workers) as ex:
             return [r for r in ex.map(probe, enumerate(proxies)) if r]
+    except Exception as e:
+        print("probe: setup failed: %s" % e, file=sys.stderr)
+        return []
     finally:
-        core.terminate()
-        try:
-            core.wait(timeout=5)
-        except Exception:
-            core.kill()
-        # 凭据清理 (2026-11-28 review P1): probe.yaml 含全部节点明文凭据, 此前
-        # 探活结束后 /tmp/mihomo-probe-*/ 长期残留 (0600 也不能躺 /tmp)。核已
-        # 死, 目录可整体删除; 失败仅警告 —— 探活结果优先于清理失败。
-        try:
-            shutil.rmtree(str(pdir), ignore_errors=True)
-        except Exception as e:
-            print("probe: cleanup of %s failed: %s" % (pdir, e), file=sys.stderr)
+        if core is not None:
+            try:
+                core.terminate()
+            except Exception:
+                pass
+            try:
+                core.wait(timeout=5)
+            except Exception:
+                try:
+                    core.kill()
+                except Exception:
+                    pass
+                try:
+                    core.wait(timeout=5)
+                except Exception:
+                    pass
+        if pdir is not None:
+            try:
+                shutil.rmtree(str(pdir), ignore_errors=True)
+            except Exception as e:
+                print("probe: cleanup of %s failed: %s" % (pdir, e), file=sys.stderr)

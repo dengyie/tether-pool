@@ -20,31 +20,62 @@ from core.yaml_util import yaml_safe_load
 
 
 def apply_config_settings(state: Any, data: dict) -> None:
-    """#6 (二轮 review): nodes.yaml 的 settings: 块此前被静默忽略 —— 文件里写的
-    probe_interval_seconds 等根本不生效, 误导运维。契约: 配置文件值作为 env 未设
-    时的缺省 (env 优先); 同步刷新模块常量 (模块级读取发生在 import 时, 早于本函数)。"""
-    s = data.get("settings") or {}
-    if not isinstance(s, dict):
-        return
-    mapping = {
-        "probe_interval_seconds": "IP_POOL_PROBE_INTERVAL",
-        "probe_timeout_seconds": "IP_POOL_PROBE_TIMEOUT",
-        "probe_concurrency": "IP_POOL_PROBE_CONCURRENCY",
-        "probe_history_keep_days": "IP_POOL_PROBE_HISTORY_KEEP_DAYS",
+    """Apply YAML settings without changing the process environment.
+
+    YAML is a reloadable source of defaults, while an environment variable that
+    is present remains authoritative.  Keeping the two sources separate is
+    essential: writing YAML values into ``os.environ`` makes a later reload
+    mistake those old values for explicit environment overrides and prevents a
+    removed YAML setting from returning to its default.
+    """
+    settings = data.get("settings") if isinstance(data, dict) else None
+    if not isinstance(settings, dict):
+        settings = {}
+
+    specs = {
+        "probe_interval_seconds": (
+            "IP_POOL_PROBE_INTERVAL", "PROBE_INTERVAL_SECONDS", 300, int,
+        ),
+        "probe_timeout_seconds": (
+            "IP_POOL_PROBE_TIMEOUT", None,
+            float(getattr(state, "DEFAULT_PROBE_TIMEOUT", 12.0)), float,
+        ),
+        "probe_concurrency": (
+            "IP_POOL_PROBE_CONCURRENCY", "PROBE_CONCURRENCY", 50, int,
+        ),
+        "probe_history_keep_days": (
+            "IP_POOL_PROBE_HISTORY_KEEP_DAYS", "PROBE_HISTORY_KEEP_DAYS", 7, int,
+        ),
     }
-    for key, env_name in mapping.items():
-        val = s.get(key)
-        if val is None or os.environ.get(env_name):
-            continue  # 文件未写该键, 或 env 显式覆盖 -> 尊重 env
-        try:
-            os.environ[env_name] = str(int(val))
-        except (TypeError, ValueError):
-            print(f"[-] settings.{key}={val!r} is not an int; ignored")
-            continue
-    # env 已定稿 (文件缺省已并入), 常量按最终值重读
-    state.PROBE_INTERVAL_SECONDS = int(os.environ.get("IP_POOL_PROBE_INTERVAL", "300"))
-    state.PROBE_CONCURRENCY = int(os.environ.get("IP_POOL_PROBE_CONCURRENCY", "50"))
-    state.PROBE_HISTORY_KEEP_DAYS = int(os.environ.get("IP_POOL_PROBE_HISTORY_KEEP_DAYS", "7"))
+
+    values = {}
+    for key, (env_name, attr_name, default, parser) in specs.items():
+        raw_value = settings.get(key)
+        value = default
+        if raw_value is not None:
+            try:
+                value = parser(raw_value)
+            except (TypeError, ValueError):
+                print(f"[-] settings.{key}={raw_value!r} is not a valid {parser.__name__}; using default")
+
+        # Presence, rather than truthiness, defines explicit environment
+        # configuration.  An invalid explicit value falls back to the default
+        # instead of allowing a previous YAML value to leak across reloads.
+        if env_name in os.environ:
+            try:
+                value = parser(os.environ[env_name])
+            except (TypeError, ValueError):
+                print(f"[-] {env_name}={os.environ[env_name]!r} is not a valid {parser.__name__}; using default")
+                value = default
+        values[key] = value
+        if attr_name is not None:
+            setattr(state, attr_name, value)
+
+    # Prober reads its timeout for each request.  Update the live instance so a
+    # reload takes effect without rebuilding the server or mutating env state.
+    prober = getattr(state, "prober", None)
+    if prober is not None:
+        prober.timeout = values["probe_timeout_seconds"]
 
 
 def load_initial_nodes(state: Any) -> int:

@@ -216,11 +216,40 @@ def test_fetch_sends_browser_ua(monkeypatch):
 
     def fake_urlopen(req, timeout):
         seen["ua"] = req.get_header("User-agent")
+        seen["accept"] = req.get_header("Accept")
         return Resp()
 
     monkeypatch.setattr(spr.urllib.request, "urlopen", fake_urlopen)
     assert spr.fetch_and_parse("https://example.com/sub") == []
     assert seen["ua"] == "clash-verge/1.6.6"
+    assert seen["accept"] == "*/*"
+
+
+def test_fetch_rejects_http_200_token_error(monkeypatch):
+    """A provider error payload must not be treated as an empty subscription."""
+    class Resp:
+        def read(self):
+            return b'{\n  "status": "fail",\n  "message": "token is error",\n  "data": null\n}'
+
+    calls = []
+
+    def fake_urlopen(req, timeout):
+        calls.append(1)
+        return Resp()
+
+    monkeypatch.setattr(spr.urllib.request, "urlopen", fake_urlopen)
+    with pytest.raises(spr.PermanentSubError, match="token is error"):
+        spr.fetch_and_parse("https://example.com/sub")
+    assert len(calls) == 1
+
+
+def test_fetch_accepts_normal_yaml_after_response_validation(monkeypatch):
+    class Resp:
+        def read(self):
+            return b"proxies:\n  - {name: 'HK-01', type: vless, server: 1.2.3.4, port: 443}\n"
+
+    monkeypatch.setattr(spr.urllib.request, "urlopen", lambda req, timeout: Resp())
+    assert spr.fetch_and_parse("https://example.com/sub")[0]["name"] == "HK-01"
 
 
 def test_fetch_filters_yaml_info_entries(monkeypatch):

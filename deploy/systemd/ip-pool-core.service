@@ -4,7 +4,9 @@ After=network.target easytier.service
 
 [Service]
 WorkingDirectory=/opt/ip-pool
-ExecStart=/opt/ip-pool/scripts/supervise-run.sh /opt/ip-pool/.venv/bin/uvicorn api.server:app --host 0.0.0.0 --port 9100 --workers 1
+EnvironmentFile=/etc/ip-pool-secrets.env
+ExecStartPre=/opt/ip-pool/scripts/require_gateway_password.sh
+ExecStart=/opt/ip-pool/scripts/service_keeper.sh api /opt/ip-pool/logs/ip-pool-core.log /opt/ip-pool/.venv/bin/uvicorn api.server:app --host 127.0.0.1 --port 9100 --workers 1
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=15

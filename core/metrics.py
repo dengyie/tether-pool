@@ -38,9 +38,13 @@ class MetricsCollector:
         lines.append("# HELP ip_pool_node_count Total proxy nodes grouped by region, egress type, status and tier")
         lines.append("# TYPE ip_pool_node_count gauge")
         for item in node_dist:
-            lines.append(
-                f'ip_pool_node_count{{region="{item["region"]}",egress_type="{item["egress_type"]}",status="{item["status"]}",tier="{item.get("tier", "standard")}"}} {item["count"]}'
+            labels = (
+                f'region="{_escape_label(item["region"])}",'
+                f'egress_type="{_escape_label(item["egress_type"])}",'
+                f'status="{_escape_label(item["status"])}",'
+                f'tier="{_escape_label(item.get("tier", "standard"))}"'
             )
+            lines.append(f"ip_pool_node_count{{{labels}}} {item['count']}")
         lines.append("")
 
         # 2. Active account bindings by region and egress_type
@@ -48,9 +52,12 @@ class MetricsCollector:
         lines.append("# HELP ip_pool_account_bindings Active account->exit bindings grouped by region, egress type and tier")
         lines.append("# TYPE ip_pool_account_bindings gauge")
         for item in leases_dist:
-            lines.append(
-                f'ip_pool_account_bindings{{region="{item["region"]}",egress_type="{item["egress_type"]}",tier="{item.get("tier", "standard")}"}} {item["count"]}'
+            labels = (
+                f'region="{_escape_label(item["region"])}",'
+                f'egress_type="{_escape_label(item["egress_type"])}",'
+                f'tier="{_escape_label(item.get("tier", "standard"))}"'
             )
+            lines.append(f"ip_pool_account_bindings{{{labels}}} {item['count']}")
         lines.append("")
 
         # 3. Probe RTT Latencies (in seconds)
@@ -60,7 +67,8 @@ class MetricsCollector:
         for item in latencies:
             avg_sec = round(item["avg_latency"] / 1000.0, 4)
             lines.append(
-                f'ip_pool_probe_latency_seconds_avg{{region="{item["region"]}",egress_type="{item["egress_type"]}"}} {avg_sec}'
+                f'ip_pool_probe_latency_seconds_avg{{region="{_escape_label(item["region"])}",'
+                f'egress_type="{_escape_label(item["egress_type"])}"}} {avg_sec}'
             )
         lines.append("")
 
@@ -69,7 +77,8 @@ class MetricsCollector:
         for item in latencies:
             max_sec = round(item["max_latency"] / 1000.0, 4)
             lines.append(
-                f'ip_pool_probe_latency_seconds_max{{region="{item["region"]}",egress_type="{item["egress_type"]}"}} {max_sec}'
+                f'ip_pool_probe_latency_seconds_max{{region="{_escape_label(item["region"])}",'
+                f'egress_type="{_escape_label(item["egress_type"])}"}} {max_sec}'
             )
         lines.append("")
 
@@ -78,9 +87,12 @@ class MetricsCollector:
         lines.append("# HELP ip_pool_circuit_transitions_total Total circuit breaker state transition events")
         lines.append("# TYPE ip_pool_circuit_transitions_total counter")
         for item in transitions:
-            lines.append(
-                f'ip_pool_circuit_transitions_total{{region="{item["region"]}",from_state="{item["from_state"]}",to_state="{item["to_state"]}"}} {item["count"]}'
+            labels = (
+                f'region="{_escape_label(item["region"])}",'
+                f'from_state="{_escape_label(item["from_state"])}",'
+                f'to_state="{_escape_label(item["to_state"])}"'
             )
+            lines.append(f"ip_pool_circuit_transitions_total{{{labels}}} {item['count']}")
         lines.append("")
 
         lines.extend(self._runtime_metrics_block())
@@ -191,14 +203,26 @@ class MetricsCollector:
         if hist_items:
             lines.append("# HELP ip_pool_gateway_attempts_per_request Exit nodes attempted per client request")
             lines.append("# TYPE ip_pool_gateway_attempts_per_request histogram")
+            def bucket_sort_key(item):
+                le = item["labels"].get("le", "+Inf")
+                if le == "+Inf":
+                    return (1, 0.0)
+                try:
+                    return (0, float(le))
+                except (TypeError, ValueError):
+                    # Keep malformed labels observable (and escaped below)
+                    # rather than allowing one bad row to break the entire scrape.
+                    return (2, 0.0)
+
             bucket_rows = sorted(
                 (i for i in hist_items if "_bucket" in i["name"]),
-                key=lambda i: float("inf") if i["labels"].get("le") == "+Inf" else float(i["labels"]["le"]),
+                key=bucket_sort_key,
             )
             for item in bucket_rows:
                 le = item["labels"].get("le", "+Inf")
                 lines.append(
-                    f'ip_pool_gateway_attempts_per_request_bucket{{le="{le}"}} {item["value"]:.0f}'
+                    f'ip_pool_gateway_attempts_per_request_bucket{{le="{_escape_label(le)}"}} '
+                    f'{item["value"]:.0f}'
                 )
             for item in hist_items:
                 if item["name"] == histogram + "_sum":

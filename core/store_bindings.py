@@ -67,17 +67,16 @@ class BindingStore:
                 c.get("tier_policy") or "",
             )
 
-        # Keep each write transaction short enough for probe writers to make progress.  The
-        # pre-image is deliberately read inside the same IMMEDIATE transaction as the
-        # upsert; a pre-image collected before chunking can be stale or describe a
-        # different occurrence of a duplicate account.
+        # Keep chunk-sized pre-image lookups and executemany calls, but hold one
+        # IMMEDIATE transaction across all chunks so a late chunk failure rolls back
+        # every earlier chunk. Epochs still advance once per changed chunk.
         CH = 500
-        for i in range(0, len(records), CH):
-            recs = records[i:i + CH]
-            sub_desired = {(s, a): (node, allocated_at)
-                           for s, a, node, allocated_at in recs}
-            with self._get_conn() as conn:
-                with self._immediate_txn(conn):
+        with self._get_conn() as conn:
+            with self._immediate_txn(conn):
+                for i in range(0, len(records), CH):
+                    recs = records[i:i + CH]
+                    sub_desired = {(s, a): (node, allocated_at)
+                                   for s, a, node, allocated_at in recs}
                     pre_images: Dict[Tuple[str, str], Optional[str]] = {}
                     keys = list(sub_desired)
                     # Keep the lookup inside BEGIN IMMEDIATE for a fresh pre-image,
@@ -288,9 +287,10 @@ class BindingStore:
                 SELECT l.account_id, l.node_name, l.assigned_at
                 FROM leases l
                 WHERE NOT EXISTS (
-                    SELECT 1 FROM account_allocations a WHERE a.account_id = l.account_id
+                    SELECT 1 FROM account_allocations a
+                    WHERE a.service = ? AND a.account_id = l.account_id
                 )
-            """).fetchall()
+            """, (service,)).fetchall()
             if not rows:
                 return 0
             conn.executemany("""
@@ -501,6 +501,11 @@ class BindingStore:
                 ).fetchone()
                 current_epoch = current_row["epoch"] if current_row else 0
                 current_changed_at = current_row["changed_at"] if current_row else None
+                retained_epoch_count = conn.execute(
+                    "SELECT COUNT(DISTINCT epoch) FROM binding_changes "
+                    "WHERE service = ? AND epoch > ? AND epoch <= ?",
+                    (service, since_epoch, current_epoch),
+                ).fetchone()[0]
                 rows = conn.execute("""
                     SELECT id, service, epoch, account_id, from_node, to_node, reason, created_at
                     FROM binding_changes
@@ -555,7 +560,10 @@ class BindingStore:
         # 空 delta 当「无变更」推进游标, 保留窗内的全部变更被静默吞掉, 镜像从此
         # 永久漂移 (路由指向早已换绑/删绑的节点)。gap=true 时下游必须走全量
         # 冷启动导出重建镜像, 而不是信任空 delta。
-        retention_gap = bool(rows) is False and since_epoch < current_epoch
+        expected_epoch_count = max(0, current_epoch - since_epoch)
+        retention_gap = since_epoch < current_epoch and (
+            retained_epoch_count != expected_epoch_count
+        )
         return {
             "changes": changes,
             "allocations": allocations,
