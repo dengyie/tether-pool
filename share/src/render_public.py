@@ -174,6 +174,35 @@ def render_user(source_path: Path, share_nodes_path: Path, exclude_path: Path,
                    config=cfg)
 
 
+def ensure_all_nodes_in_match_target(groups: List[Any], rules: List[Any],
+                                     names: List[str],
+                                     hidden: Tuple[str, ...] = ()) -> bool:
+    """Make the MATCH target (PROXY) offer every node the subscriber receives.
+
+    A node must not be "missing from PROXY" just because the source grouped it
+    inside a gradient. Hidden names (synthetic relay hops = transport, not
+    user-selectable endpoints) stay out. Returns True when any group changed.
+    """
+    target = _match_target(rules or [])
+    changed = False
+    for g in groups or []:
+        if not (isinstance(g, dict) and g.get('name') == target
+                and isinstance(g.get('proxies'), list)):
+            continue
+        members = g['proxies']
+        missing = [n for n in names if n not in members and n not in hidden]
+        if not missing:
+            continue
+        if 'DIRECT' in members:
+            idx = members.index('DIRECT')
+            members[idx:idx] = missing
+        else:
+            members.extend(missing)
+        g['proxies'] = list(dict.fromkeys(members))
+        changed = True
+    return changed
+
+
 def _render_full_mirror(source_path: Path, out_path: Path,
                         meta_path: Optional[Path],
                         exclude: Optional[List[str]] = None,
@@ -203,22 +232,36 @@ def _render_full_mirror(source_path: Path, out_path: Path,
             raise ValueError(f'{source_path}: unparseable; refusing a verbatim '
                              'mirror that may carry owner-only nodes')
         exclude += _rules.owner_only_names(doc.get('proxies') or [], cfg.owner_only_prefixes)
-    if isinstance(doc, dict) and (exclude or pool_dead):
+    if isinstance(doc, dict):
         proxies = doc.get('proxies') or []
-        drop, pool_dropped, floor_hit = plan_drop(
-            proxies, doc.get('rules') or [], exclude, pool_dead or [])
-        _rules.assert_no_owner_only(
-            [p for p in proxies if isinstance(p, dict) and p.get('name') not in drop],
-            include_owner_only,
-            cfg.owner_only_prefixes)
+        drop: set = set()
+        if exclude or pool_dead:
+            drop, pool_dropped, floor_hit = plan_drop(
+                proxies, doc.get('rules') or [], exclude, pool_dead or [])
+            _rules.assert_no_owner_only(
+                [p for p in proxies if isinstance(p, dict) and p.get('name') not in drop],
+                include_owner_only,
+                cfg.owner_only_prefixes)
+        kept = [p for p in proxies if not (isinstance(p, dict) and p.get('name') in drop)]
+        groups_src = doc.get('proxy-groups') or []
+        groups = [dict(g, proxies=list(g['proxies']))
+                  if isinstance(g, dict) and isinstance(g.get('proxies'), list)
+                  else (dict(g) if isinstance(g, dict) else g)
+                  for g in groups_src]
         if drop:
+            groups = prune_groups(groups, drop)
+        kept_names = [p['name'] for p in kept
+                      if isinstance(p, dict) and p.get('name')]
+        completed = ensure_all_nodes_in_match_target(
+            groups, doc.get('rules') or [], kept_names,
+            (SUBSCRIBER_RELAY_GROUP, SUBSCRIBER_RELAY_MESH_NAME))
+        if drop or completed:
             pruned = dict(doc)
-            pruned['proxies'] = [p for p in proxies
-                                 if not (isinstance(p, dict) and p.get('name') in drop)]
-            pruned['proxy-groups'] = prune_groups(doc.get('proxy-groups') or [], drop)
+            pruned['proxies'] = kept
+            pruned['proxy-groups'] = groups
             out_bytes = _yaml.safe_dump(pruned, allow_unicode=True, sort_keys=False,
                                         default_flow_style=False).encode('utf-8')
-            node_count = len(pruned['proxies'])
+            node_count = len(kept)
     sha = hashlib.sha256(out_bytes).hexdigest()
     aligned = None
     try:
@@ -346,26 +389,6 @@ def _assemble_groups_and_rules_stage(
                     and g.get('name') == target and member_name not in g['proxies']):
                 g['proxies'].append(member_name)
 
-    def _list_all_nodes_in_target() -> None:
-        # The MATCH target (PROXY) must offer every node the subscriber actually
-        # receives, so a node cannot be "missing from PROXY" just because the
-        # source grouped it inside a gradient. Synthetic relay hops stay hidden
-        # (they are transport, not user-selectable endpoints).
-        target = _match_target(final_rules or [])
-        for g in final_groups or []:
-            if not (isinstance(g, dict) and g.get('name') == target
-                    and isinstance(g.get('proxies'), list)):
-                continue
-            members = g['proxies']
-            missing = [n for n in names if n not in members and n not in relay_hops]
-            if not missing:
-                continue
-            if 'DIRECT' in members:
-                idx = members.index('DIRECT')
-                members[idx:idx] = missing
-            else:
-                members.extend(missing)
-
     def _wire_group(grp: Dict[str, Any]) -> None:
         nonlocal final_groups
         gname = grp['name']
@@ -377,7 +400,8 @@ def _assemble_groups_and_rules_stage(
         _wire_group(relay_pool_group_for())
     if ingress_group is not None:
         _wire_group(ingress_group)
-    _list_all_nodes_in_target()
+    ensure_all_nodes_in_match_target(
+        final_groups or [], final_rules or [], names, tuple(relay_hops))
     if has_user_creds:
         final_rules = with_server_direct_rules(final_rules or [], picked)
     return final_groups, final_rules
