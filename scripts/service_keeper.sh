@@ -7,6 +7,26 @@
 # api/gateway 此前是裸 nohup, 崩溃即静默停服。)
 NAME="$1"; shift
 LOG="$1"; shift
+
+# Supervisor has no systemd EnvironmentFile support. Load the same root-only
+# secret contract before spawning the API/embedded gateway child.
+SECRETS_FILE="${IP_POOL_SECRETS_FILE:-/etc/ip-pool-secrets.env}"
+if [ -r "$SECRETS_FILE" ]; then
+    set -a
+    # shellcheck disable=SC1090
+    . "$SECRETS_FILE"
+    set +a
+fi
+if [ "$NAME" = "api" ] && [ "${IP_POOL_EMBED_GATEWAY:-0}" = "1" ]; then
+    case "${GATEWAY_PASSWORD:-}" in
+        ""|*[![:space:]]*)
+            echo "[service-keeper:$NAME] GATEWAY_PASSWORD must be set and non-blank" >&2
+            exit 1
+            ;;
+        *) : ;;
+    esac
+fi
+
 CHILD=""
 FAILS=0
 
