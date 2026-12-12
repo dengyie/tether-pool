@@ -330,8 +330,8 @@ def _assemble_groups_and_rules_stage(
     has_user_creds: bool,
 ) -> Tuple[Optional[List[Any]], Optional[List[Any]]]:
     names = [p['name'] for p in picked]
+    relay_hops = {SUBSCRIBER_RELAY_GROUP, SUBSCRIBER_RELAY_MESH_NAME}
     if scope != 'full':
-        relay_hops = {SUBSCRIBER_RELAY_GROUP, SUBSCRIBER_RELAY_MESH_NAME}
         auto = dict(PUBLIC_GROUPS[1])
         auto['proxies'] = [n for n in names if n not in relay_hops]
         proxy_grp = dict(PUBLIC_GROUPS[0])
@@ -339,21 +339,45 @@ def _assemble_groups_and_rules_stage(
         final_groups = [proxy_grp, auto]
         final_rules = list(PUBLIC_RULES)
 
+    def _wire_target(member_name: str) -> None:
+        target = _match_target(final_rules or [])
+        for g in final_groups or []:
+            if (isinstance(g, dict) and isinstance(g.get('proxies'), list)
+                    and g.get('name') == target and member_name not in g['proxies']):
+                g['proxies'].append(member_name)
+
+    def _list_all_nodes_in_target() -> None:
+        # The MATCH target (PROXY) must offer every node the subscriber actually
+        # receives, so a node cannot be "missing from PROXY" just because the
+        # source grouped it inside a gradient. Synthetic relay hops stay hidden
+        # (they are transport, not user-selectable endpoints).
+        target = _match_target(final_rules or [])
+        for g in final_groups or []:
+            if not (isinstance(g, dict) and g.get('name') == target
+                    and isinstance(g.get('proxies'), list)):
+                continue
+            members = g['proxies']
+            missing = [n for n in names if n not in members and n not in relay_hops]
+            if not missing:
+                continue
+            if 'DIRECT' in members:
+                idx = members.index('DIRECT')
+                members[idx:idx] = missing
+            else:
+                members.extend(missing)
+
     def _wire_group(grp: Dict[str, Any]) -> None:
         nonlocal final_groups
         gname = grp['name']
         if not any(isinstance(g, dict) and g.get('name') == gname for g in (final_groups or [])):
             final_groups = (final_groups or []) + [grp]
-        target = _match_target(final_rules or [])
-        for g in final_groups or []:
-            if (isinstance(g, dict) and isinstance(g.get('proxies'), list)
-                    and g.get('name') == target and gname not in g['proxies']):
-                g['proxies'].append(gname)
+        _wire_target(gname)
 
     if relay_added:
         _wire_group(relay_pool_group_for())
     if ingress_group is not None:
         _wire_group(ingress_group)
+    _list_all_nodes_in_target()
     if has_user_creds:
         final_rules = with_server_direct_rules(final_rules or [], picked)
     return final_groups, final_rules

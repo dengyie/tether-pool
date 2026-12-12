@@ -416,6 +416,83 @@ class RenderTests(unittest.TestCase):
         self.assertEqual(leftovers, [])
 
 
+    def test_owner_only_prefixes_env_replaces_defaults(self):
+        # 2026-12-13 owner decision: [hutao]/[pokemon] keep shipping to all
+        # subscribers; production pins only the UR feed with
+        # SHARE_OWNER_ONLY_PREFIXES="[owner]", which REPLACES the default set.
+        self.assertEqual(
+            rp.RenderConfig.from_env({}).owner_only_prefixes,
+            ('[hutao]', '[pokemon]'))
+        self.assertEqual(
+            rp.RenderConfig.from_env({'SHARE_OWNER_ONLY_PREFIXES': '[owner]'}
+                                     ).owner_only_prefixes,
+            ('[owner]',))
+        self.assertEqual(
+            rp.RenderConfig.from_env(
+                {'SHARE_OWNER_ONLY_PREFIXES': '[owner], [hutao] ,, '}
+            ).owner_only_prefixes,
+            ('[owner]', '[hutao]'))
+        # explicit constructor value still wins verbatim (test/sim overrides)
+        self.assertEqual(
+            rp.RenderConfig.from_env(
+                {}, owner_only_prefixes=('[hutao]',)).owner_only_prefixes,
+            ('[hutao]',))
+
+    def test_proxy_group_lists_every_node(self):
+        # 2026-12-13: PROXY must offer every node the subscriber receives
+        # (minus synthetic relay hops) instead of inheriting the source's
+        # gradient-only membership.
+        import yaml
+        doc = {
+            'proxies': [
+                node('[自建] public-a', uuid='A'),
+                node('[自建] leaf-b', uuid='B'),
+                node('[自建] leaf-b·mesh', uuid='C', server='10.144.144.9', port=443),
+                node('[tomorin] airport-c', uuid='D'),
+            ],
+            'proxy-groups': [
+                {'name': 'PROXY', 'type': 'select',
+                 'proxies': ['AUTO', '[自建] public-a', 'grad', 'DIRECT']},
+                {'name': 'AUTO', 'type': 'url-test',
+                 'proxies': ['[自建] public-a', '[tomorin] airport-c']},
+                {'name': 'grad', 'type': 'fallback', 'hidden': True,
+                 'proxies': ['[自建] leaf-b', '[自建] leaf-b·mesh']},
+            ],
+            'rules': ['MATCH,PROXY'],
+        }
+        src = self.root / 'leaf-src.yaml'
+        out = self.root / 'users/leaf.yaml'
+        wl = self.root / 'leaf-wl.json'
+        ex = self.root / 'leaf-ex.json'
+        src.write_text(yaml.safe_dump(doc, allow_unicode=True), encoding='utf-8')
+        wl.write_text(json.dumps([p['name'] for p in doc['proxies']]), encoding='utf-8')
+        ex.write_text('[]', encoding='utf-8')
+        for scope in ('full', 'whitelist'):
+            cfg = rp.RenderConfig(scope=scope, subscriber_relay=True,
+                                  relay_host='8.8.4.4',
+                                  owner_only_prefixes=('[hutao]', '[pokemon]'))
+            rp.render_user(src, wl, ex, out, None,
+                           user={'id': 'u-leaf', 'role': 'user',
+                                 'credentials': {'MANGO-RELAY': {'uuid': 'R'}}},
+                           cred_map=[], other_secrets=[], config=cfg)
+            rendered = yaml.safe_load(out.read_text(encoding='utf-8'))
+            names = [p['name'] for p in rendered['proxies']]
+            groups = {g['name']: g for g in rendered['proxy-groups']}
+            proxy = groups['PROXY']['proxies']
+            relay_hops = {rp.SUBSCRIBER_RELAY_GROUP, rp.SUBSCRIBER_RELAY_MESH_NAME}
+            expected = [n for n in names if n not in relay_hops]
+            for name in expected:
+                self.assertIn(name, proxy, (scope, name))
+            for hop in relay_hops:
+                self.assertNotIn(hop, proxy, (scope, hop))
+            self.assertEqual(len(proxy), len(set(proxy)), f'{scope}: duplicate PROXY member')
+            self.assertIn('DIRECT', proxy)
+            # every member must still resolve (nothing dangling)
+            group_names = set(groups)
+            for m in proxy:
+                self.assertIn(m, set(names) | group_names | {'DIRECT'}, (scope, m))
+
+
 class TokenTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
