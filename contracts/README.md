@@ -15,3 +15,15 @@ change runtime behavior.
 `up` means client-to-entry bytes and maps to pool `bytes_out`; `down` means
 entry-to-client bytes and maps to pool `bytes_in`. Examples contain only fake
 hosts, users, and keys.
+
+## Phase 2 usage transition
+
+`SHARE_USAGE_OUTBOX=1` enables the share worker and durable files under
+`SHARE_USAGE_OUTBOX_DIR` (or `<state>/usage-outbox`). The worker posts the
+aggregate `ingress:<entry_id>` record to the existing pool usage endpoint and
+keeps failed files for retry. Share quota updates are never rolled back.
+
+During transition, the legacy JSONL bridge remains available for rollback. Each
+new share JSONL line carries the same deterministic `batch_id` as the outbox,
+so the pool ledger deduplicates bridge and outbox delivery. Older lines without
+that field retain the bridge's existing offset-based identity.

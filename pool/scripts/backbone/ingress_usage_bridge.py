@@ -281,7 +281,7 @@ def _aggregate_slice(
     complete_bytes: bytes,
     allowed_entries: Set[str],
     start_offset: int,
-) -> Tuple[Dict[str, Dict[str, Dict[str, int]]], int, int, int, Dict[str, str]]:
+) -> Tuple[Dict[str, Dict[str, Dict[str, int]]], int, int, int, Dict[str, str], Dict[str, Dict[str, Any]]]:
     """Parse complete lines and aggregate usage per (date_utc, entry_id).
 
     Returns (grouped_by_date, matched_lines, skipped_non_backbone, malformed_lines, day_digests).
@@ -291,6 +291,7 @@ def _aggregate_slice(
     matched_lines = 0
     skipped_non_backbone = 0
     malformed_lines = 0
+    identified_batches: Dict[str, Dict[str, Any]] = {}
 
     cursor = start_offset
     for raw_line in complete_bytes.splitlines(keepends=True):
@@ -351,23 +352,41 @@ def _aggregate_slice(
             )
             continue
 
-        day_bucket = grouped.setdefault(date_utc, {})
-        rec = day_bucket.setdefault(
-            entry_id, {"bytes_in": 0, "bytes_out": 0, "connections": 0}
-        )
-        # Match gateway/relay.py direction semantics: bytes_in=downlink, bytes_out=uplink.
-        rec["bytes_in"] += down
-        rec["bytes_out"] += up
-        rec["connections"] += 1
-        day_hashers.setdefault(date_utc, hashlib.sha256()).update(
-            f"{line_offset}:".encode("ascii") + raw_line
-        )
+        raw_batch_id = obj.get("batch_id")
+        if isinstance(raw_batch_id, str) and raw_batch_id.strip().startswith("share-"):
+            batch_id = raw_batch_id.strip()
+            batch = identified_batches.setdefault(
+                batch_id,
+                {"date_utc": date_utc, "records": {}},
+            )
+            batch["date_utc"] = date_utc
+            batch_record = batch["records"].setdefault(
+                entry_id,
+                {"exit_node": f"ingress:{entry_id}", "bytes_in": 0,
+                 "bytes_out": 0, "connections": 0, "entry_id": entry_id},
+            )
+            batch_record["bytes_in"] += down
+            batch_record["bytes_out"] += up
+            batch_record["connections"] += 1
+        else:
+            day_bucket = grouped.setdefault(date_utc, {})
+            rec = day_bucket.setdefault(
+                entry_id, {"bytes_in": 0, "bytes_out": 0, "connections": 0}
+            )
+            # Match gateway/relay.py direction semantics: bytes_in=downlink, bytes_out=uplink.
+            rec["bytes_in"] += down
+            rec["bytes_out"] += up
+            rec["connections"] += 1
+        if not (isinstance(raw_batch_id, str) and raw_batch_id.strip().startswith("share-")):
+            day_hashers.setdefault(date_utc, hashlib.sha256()).update(
+                f"{line_offset}:".encode("ascii") + raw_line
+            )
         matched_lines += 1
 
     day_digests: Dict[str, str] = {
         d: h.hexdigest() for d, h in day_hashers.items()
     }
-    return grouped, matched_lines, skipped_non_backbone, malformed_lines, day_digests
+    return grouped, matched_lines, skipped_non_backbone, malformed_lines, day_digests, identified_batches
 
 
 def _build_batch_payloads(
@@ -377,12 +396,22 @@ def _build_batch_payloads(
     end_offset: int,
     complete_bytes: bytes,
     day_digests: Optional[Dict[str, str]] = None,
+    identified_batches: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
+    payloads: List[Dict[str, Any]] = []
+    if identified_batches:
+        payloads.extend([
+            {
+                "batch_id": batch_id,
+                "date_utc": batch["date_utc"],
+                "records": [batch["records"][key] for key in sorted(batch["records"])],
+            }
+            for batch_id, batch in sorted(identified_batches.items())
+        ])
     if not grouped:
-        return []
+        return payloads
 
     fallback_sha: Optional[str] = None
-    payloads: List[Dict[str, Any]] = []
     for date_utc in sorted(grouped.keys()):
         if day_digests is not None and date_utc in day_digests:
             day_sha = day_digests[date_utc]
@@ -547,7 +576,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             )
             return 0
 
-        grouped, matched_lines, skipped_non_backbone, malformed_lines, day_digests = _aggregate_slice(
+        grouped, matched_lines, skipped_non_backbone, malformed_lines, day_digests, identified_batches = _aggregate_slice(
             complete_bytes, allowed_entries, start_offset
         )
         payloads = _build_batch_payloads(
@@ -557,6 +586,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             end_offset,
             complete_bytes,
             day_digests=day_digests,
+            identified_batches=identified_batches,
         )
 
         if args.dry_run:

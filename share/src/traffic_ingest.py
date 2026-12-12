@@ -194,10 +194,18 @@ def add_usage(
     lines: List[str] = []
     valid_updates: List[Dict[str, Any]] = []
     duplicate = False
+    outbox_batch_id: Optional[str] = None
     if batch_id:
         batch_id = str(batch_id)
         if len(updates) > max_updates:
             raise ValueError(f'updates exceeds {max_updates} for a batch_id; shard it')
+        if os.environ.get('SHARE_USAGE_OUTBOX') == '1':
+            try:
+                import usage_outbox
+                outbox_batch_id = usage_outbox.deterministic_batch_id(
+                    node, updates, batch_id)
+            except Exception:
+                outbox_batch_id = None
     with locked_fn(path):
         records = load_fn(path)
         bpath = batches_file(path) if batch_id else None
@@ -218,8 +226,11 @@ def add_usage(
                     skipped.append({'user': name, 'reason': 'invalid'})
                     continue
                 valid_updates.append({'user': name, 'up': up, 'down': down})
-                lines.append(json.dumps({'user': name, 'node': node, 'up': up,
-                                         'down': down, 'at': now}, ensure_ascii=False))
+                record = {'user': name, 'node': node, 'up': up,
+                          'down': down, 'at': now}
+                if outbox_batch_id:
+                    record['batch_id'] = outbox_batch_id
+                lines.append(json.dumps(record, ensure_ascii=False))
                 rec = by_name.get(name)
                 if rec is None:
                     skipped.append({'user': name, 'reason': 'unknown'})
@@ -253,7 +264,7 @@ def add_usage(
         # The local quota write and JSONL append above are authoritative.  The
         # optional outbox is deliberately best-effort and cannot turn a 200
         # ingest into a failure when pool is unavailable.
-        if os.environ.get('SHARE_USAGE_OUTBOX') == '1':
+        if os.environ.get('SHARE_USAGE_OUTBOX') == '1' and batch_id:
             try:
                 import usage_outbox
                 usage_outbox.enqueue_after_ingest(

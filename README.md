@@ -29,6 +29,7 @@ See [CONTRACTS.md](CONTRACTS.md), [pool/README.md](pool/README.md),
 ## Usage migration
 
 Phase 2 adds an opt-in share usage outbox. It is disabled by default, keeps
-failed pool pushes for retry, and never rolls back share quota writes. Keep the
-existing pool JSONL bridge during testing; stop the bridge before enabling the
-outbox in production unless both paths are configured with the same batch IDs.
+failed pool pushes for retry, and never rolls back share quota writes. New
+JSONL lines carry the same deterministic batch IDs as the outbox, so the
+existing bridge can remain active during the dual-write period without double
+counting.

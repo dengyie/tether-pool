@@ -84,6 +84,12 @@ class UsageOutboxTests(unittest.TestCase):
             queued = usage_outbox.pending_files(state / 'usage-outbox')
             self.assertEqual(len(queued), 1)
             self.assertEqual(json.loads(queued[0].read_text())['records'][0]['bytes_out'], 10)
+            line = json.loads((state / 'traffic-ingest.log').read_text(encoding='utf-8').splitlines()[0])
+            self.assertEqual(
+                line['batch_id'],
+                usage_outbox.deterministic_batch_id(
+                    'entry-1', [{'user': 'mango', 'up': 10, 'down': 20}], 'source-batch-1'),
+            )
 
 
 if __name__ == '__main__':

@@ -12,7 +12,6 @@ import hashlib
 import json
 import logging
 import os
-import secrets
 import time
 import urllib.error
 import urllib.request
@@ -90,10 +89,7 @@ def deterministic_batch_id(node: str, updates: Iterable[Mapping[str, Any]], sour
     normalized = _normalized_updates(updates)
     source = str(source_batch_id or "").strip()
     if not source:
-        # Optional upstream batch IDs must not collapse distinct valid reports.
-        # This generated identity is persisted with the outbox file and reused
-        # for every retry of that file.
-        source = "generated-" + secrets.token_hex(16)
+        source = "legacy"
     raw = json.dumps(
         {"node": str(node).strip(), "source": source, "updates": normalized},
         sort_keys=True,

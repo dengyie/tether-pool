@@ -216,6 +216,32 @@ def test_jsonl_parsing_filtering_and_malformed_lines(tmp_path, monkeypatch, caps
     assert list(state_file.parent.glob(".ingress_bridge_state_*")) == []
 
 
+def test_bridge_reuses_share_outbox_batch_id_for_idempotent_double_write():
+    raw = (
+        json.dumps({
+            "user": "mango", "node": "huawei-sh-1", "up": 100, "down": 200,
+            "at": 1796716883, "batch_id": "share-deterministic-batch",
+        }) + "\n"
+    ).encode()
+    grouped, matched, skipped, malformed, digests, identified = bridge._aggregate_slice(
+        raw, {"huawei-sh-1"}, 0)
+    payloads = bridge._build_batch_payloads(
+        grouped, 1, 0, len(raw), raw,
+        day_digests=digests,
+        identified_batches=identified,
+    )
+    assert (matched, skipped, malformed) == (1, 0, 0)
+    assert len(payloads) == 1
+    assert payloads[0]["batch_id"] == "share-deterministic-batch"
+    assert payloads[0]["records"] == [{
+        "exit_node": "ingress:huawei-sh-1",
+        "bytes_in": 200,
+        "bytes_out": 100,
+        "connections": 1,
+        "entry_id": "huawei-sh-1",
+    }]
+
+
 def test_cursor_persistence_incremental_and_only_tebi_relay(tmp_path, monkeypatch):
     monkeypatch.setenv("IP_POOL_SERVICE_TOKENS", "backbone=bb-tok")
     monkeypatch.delenv("IP_POOL_API_TOKEN", raising=False)

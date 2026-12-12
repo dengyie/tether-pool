@@ -50,7 +50,10 @@ Commands and results:
 - `PYTHONPATH=src python3 -m unittest discover -s tests -p test_backbone_wiring.py -v`: **PASS, 5 tests**.
 - Pool usage/regression selection: **PASS, 6 tests**.
 
-Safety note: the current pool ledger deduplicates by `batch_id`. Independently generated bridge and outbox IDs would double count the same JSONL slice, so production rollout must verify outbox delivery and stop the bridge before enabling outbox writes.
+Safety note: the current pool ledger deduplicates by `batch_id`. New share JSONL
+lines carry the same deterministic identity as their outbox record, and the
+bridge preserves that identity, so both paths can run during the dual-write
+period. Legacy lines without an identity keep the existing bridge behavior.
 
 ## Phase 3 — shared imports and manifest versioning
 
