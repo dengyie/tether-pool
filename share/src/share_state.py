@@ -1,0 +1,334 @@
+"""Thread-safe render state, per-user caching, and ingress memo for mango-share."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Dict, Optional, Tuple
+
+import gateway_probe
+import ingress
+import node_pool
+import render_public
+import share_constants as const
+import users
+
+
+class ShareState:
+    def __init__(self) -> None:
+        self.paths = render_public.default_paths()
+        self.last_inputs_sha: str = ''
+        self.last_meta: dict = {}
+        self._render_lock = threading.Lock()
+        # per-user render memo: uid -> (inputs sha, sha256 of output)
+        self.user_renders: Dict[str, tuple] = {}
+        self._user_render_lock = threading.Lock()
+        self.pool = node_pool.NodePool(self.paths['pool'], self.paths['pool_dead'])
+        # Backbone ingress pilot (phase-2): manifest memo guarded by its own
+        # lock so an expired TTL cannot turn every /sub request into a 5s
+        # blocking station fetch (thundering herd).
+        self._ingress_memo_lock = threading.Lock()
+        self._ingress_memo: tuple = (0.0, None)  # (expires_at, entries|None)
+        self._ingress_inflight: Optional[threading.Event] = None
+        # Landing-page region badges cached by out (mtime_ns, size).
+        self._regions_lock = threading.Lock()
+        self._regions_cache: Tuple[Optional[tuple], list] = (None, [])
+
+    def _hash_inputs(self, h) -> None:
+        """Feed every render input into `h`. share-nodes.json, exclude.json
+        and pool-dead.json are optional (render reads a missing one as empty), so a
+        fresh install without them must still render; the source pool is
+        mandatory and its absence raises."""
+        for key in ('source', 'share_nodes', 'exclude', 'pool_dead'):
+            try:
+                data = self.paths[key].read_bytes()
+            except FileNotFoundError:
+                if key == 'source':
+                    raise
+                data = b'\0missing'
+            h.update(hashlib.sha256(data).digest())
+
+    def _inputs_sha(self) -> str:
+        """Fingerprint every render input, not just the source pool, so
+        share-nodes.json / exclude.json edits take effect without a restart."""
+        h = hashlib.sha256()
+        self._hash_inputs(h)
+        return h.hexdigest()
+
+    def _node_cred_map(self) -> list:
+        """node-credentials.json: [{node: <pool node name>, key: <credential
+        key>, type: vless|tuic|anytls}] mapping shared pool nodes to the
+        per-user credential keys assigned during rollout. Empty/missing file
+        = per-user rendering has nothing to substitute."""
+        p = self.paths['state'] / 'node-credentials.json'
+        try:
+            data = json.loads(p.read_text(encoding='utf-8'))
+            return data if isinstance(data, list) else []
+        except (OSError, ValueError):
+            return []
+
+    def read_meta(self) -> dict:
+        """Return latest render metadata from memory or meta.json on disk."""
+        with self._render_lock:
+            if self.last_meta:
+                return dict(self.last_meta)
+        try:
+            meta = json.loads(self.paths['meta'].read_text(encoding='utf-8'))
+            if isinstance(meta, dict):
+                with self._render_lock:
+                    if not self.last_meta:
+                        self.last_meta = meta
+                return dict(meta)
+        except (OSError, ValueError):
+            pass
+        return {}
+
+    def landing_regions(self) -> list:
+        """Region summary badges for the landing page, cached by out (mtime_ns, size)."""
+        out_path = self.paths['out']
+        try:
+            st = out_path.stat()
+        except OSError:
+            return []
+        key = (st.st_mtime_ns, st.st_size)
+        with self._regions_lock:
+            if self._regions_cache[0] == key:
+                return list(self._regions_cache[1])
+        try:
+            doc = const.yaml_load(out_path.read_text(encoding='utf-8')) or {}
+            names = [str(p.get('name') or '') for p in (doc.get('proxies') or [])]
+            regions = render_public.node_regions(names)
+        except Exception as e:
+            sys.stderr.write(f'mango-share WARN landing_regions parse failed: {e!r}\n')
+            return []
+        with self._regions_lock:
+            self._regions_cache = (key, regions)
+        return list(regions)
+
+    def ingress_pilot(self, user: Optional[dict]) -> bool:
+        """True only when the feature is on AND this user is allowlisted.
+
+        Cheap (env parse + list membership, no network), so the /sub paths can
+        use it to decide whether a per-user render is worth attempting.
+        """
+        if not user:
+            return False
+        cfg = ingress.load_config()
+        return bool(cfg.share_backbone_ingress and ingress.is_pilot(user, cfg))
+
+    def _ingress_entries(self, user: dict) -> Optional[list]:
+        """Backbone entry nodes for a pilot user, or None.
+
+        None is the safe default (feature off / not a pilot / manifest
+        unavailable) and keeps the per-user render byte-identical to the
+        pre-ingress output. Only the public manifest is consumed; no secrets.
+        """
+        if not self.ingress_pilot(user):
+            return None
+        cfg = ingress.load_config()
+        now = time.time()
+        with self._ingress_memo_lock:
+            expires, memo = self._ingress_memo
+            if now < expires:
+                return memo
+            leader_event = self._ingress_inflight
+            is_leader = leader_event is None
+            if is_leader:
+                leader_event = threading.Event()
+                self._ingress_inflight = leader_event
+        if not is_leader:
+            leader_event.wait(cfg.share_backbone_timeout + 1.0)
+            with self._ingress_memo_lock:
+                return self._ingress_memo[1]
+        entries: list = []
+        status, reason = 'unavailable', 'error:exception'
+        try:
+            cfg.share_backbone_state_dir = self.paths['state'] / 'backbone'
+            entries, status, reason = ingress.fetch_manifest(cfg)
+        finally:
+            now = time.time()
+            with self._ingress_memo_lock:
+                if entries:
+                    self._ingress_memo = (now + cfg.share_backbone_ttl, entries)
+                else:
+                    self._ingress_memo = (
+                        now + min(60, cfg.share_backbone_ttl), None)
+                self._ingress_inflight = None
+            leader_event.set()
+        if entries:
+            return entries
+        print(f'backbone ingress: no entries ({status}: {reason})', flush=True)
+        return None
+
+    def ensure_user_fresh(self, user: dict) -> tuple:
+        """Render (or reuse) the per-user YAML; returns (path, sha256).
+        Fingerprint covers every render input plus the user's own
+        credentials and role (role gates owner-only airports), so a
+        credential rotation or role change re-renders immediately."""
+        uid = str(user['id'])
+        creds = user.get('credentials') or {}
+        cred_map = self._node_cred_map()
+        ingress_entries = self._ingress_entries(user)
+        ingress_digest = ingress.manifest_digest(ingress_entries) if ingress_entries else ''
+        h = hashlib.sha256()
+        self._hash_inputs(h)
+        h.update(hashlib.sha256(
+            json.dumps({'c': creds, 'm': cred_map, 'r': user.get('role'),
+                        'i': ingress_digest},
+                       sort_keys=True,
+                       ensure_ascii=False).encode('utf-8')).digest())
+        sha_in = h.hexdigest()
+        out_path = self.paths['out'].parent / f'users/{uid}.yaml'
+        with self._user_render_lock:
+            memo = self.user_renders.get(uid)
+            if memo and memo[0] == sha_in and out_path.exists():
+                return out_path, memo[1]
+            other_secrets = []
+            for r in users.load_cached(users.users_file()):
+                if str(r.get('id')) == uid:
+                    continue
+                for c in (r.get('credentials') or {}).values():
+                    if isinstance(c, dict) and c.get('uuid'):
+                        other_secrets.append(str(c['uuid']))
+            meta = render_public.render_user(
+                self.paths['source'], self.paths['share_nodes'],
+                self.paths['exclude'], out_path, None,
+                user=user, cred_map=cred_map, other_secrets=other_secrets,
+                pool_dead_path=self.paths['pool_dead'],
+                ingress_entries=ingress_entries)
+            self.user_renders[uid] = (sha_in, meta['sha256'])
+            return out_path, meta['sha256']
+
+    def resolve_user_render(self, user: Optional[dict], *,
+                            per_user_yaml: bool,
+                            require_global: bool = True) -> Tuple[Path, bool]:
+        """Resolve which rendered YAML path to serve for `user`.
+        Returns (path, stale). If `require_global` is True, raises when
+        `ensure_fresh` fails and no last-good global output exists yet."""
+        stale = False
+        try:
+            self.ensure_fresh()
+        except Exception:
+            if require_global and not self.paths['out'].exists():
+                raise
+            stale = True
+        body_path = self.paths['out']
+        if user is not None and (
+                per_user_yaml or render_public.SUBSCRIBER_RELAY or self.ingress_pilot(user)):
+            try:
+                cred_map = self._node_cred_map()
+                user_creds = user.get('credentials') or {}
+                provisioned = (
+                    self.ingress_pilot(user)
+                    or render_public.SUBSCRIBER_RELAY
+                    or (bool(cred_map) and any(
+                        isinstance(m, dict) and str(m.get('key')) in user_creds
+                        for m in cred_map)))
+                if provisioned:
+                    user_path, _ = self.ensure_user_fresh(user)
+                    if user_path.exists():
+                        return user_path, False
+            except ValueError:
+                raise
+            except Exception as e:
+                sys.stderr.write(
+                    f'mango-share WARN per-user render failed for '
+                    f'{user.get("username")}: {e!r}\n')
+        return body_path, stale
+
+    def gateway_nodes(self, *, include_owner_only: bool = True, relay: bool = True) -> tuple:
+        """Node rows for /nodes from the self-maintained pool (verdicts come
+        from our own probes through the gateway, see node_pool):
+        [{name,type,udp,status,alive,delay,checkedAt,fails,since}]. No
+        server/uuid ever leaves. ([], error) while the pool has no verdicts."""
+        snap = self.pool.snapshot()
+        export_list = gateway_probe.export_nodes(self.paths['source'])
+        hidden: set[str] = set()
+        allowed: Optional[set[str]] = None
+        prefixes: tuple[str, ...] = ()
+        if not include_owner_only:
+            prefixes = tuple(p for p in render_public.OWNER_ONLY_PREFIXES if p)
+            if prefixes:
+                hidden.update(
+                    str(n['name']) for n in export_list
+                    if str(n['name']).startswith(prefixes))
+            try:
+                hidden.update(
+                    str(x) for x in render_public.load_json_list(self.paths['exclude']))
+            except Exception:
+                pass
+            if render_public.share_scope() != 'full':
+                try:
+                    allowed = {
+                        str(x) for x in render_public.load_json_list(self.paths['share_nodes'])
+                    }
+                except Exception:
+                    allowed = set()
+            if render_public.SUBSCRIBER_RELAY:
+                try:
+                    doc = const.yaml_load(self.paths['source'].read_text(encoding='utf-8')) or {}
+                    hidden.update(render_public.subscriber_unreachable(
+                        doc.get('proxies') or [], relay=relay))
+                except Exception:
+                    pass
+        info = {n['name']: n for n in export_list}
+        rows = []
+        for name, rec in snap.items():
+            if not include_owner_only and (
+                name in hidden
+                or (prefixes and name.startswith(prefixes))
+                or (allowed is not None and name not in allowed)
+            ):
+                continue
+            status = rec['status']
+            if status != node_pool.UNMANAGED and not rec.get('probed'):
+                status = 'pending'
+            meta = info.get(name, {})
+            last = rec.get('last_probe')
+            rows.append({
+                'name': name,
+                'type': meta.get('type', ''),
+                'udp': bool(meta.get('udp')),
+                'status': status,
+                'alive': status == node_pool.ALIVE,
+                'delay': (rec.get('delay') if status in (node_pool.ALIVE, node_pool.SUSPECT)
+                          and not rec.get('fails') else None),
+                'checkedAt': (time.strftime('%Y-%m-%dT%H:%M:%S%z', time.localtime(last))
+                              if last else None),
+                'fails': int(rec.get('fails') or 0),
+                'since': int(rec.get('since') or 0),
+            })
+        order = {node_pool.ALIVE: 0, node_pool.SUSPECT: 1, 'pending': 2,
+                 node_pool.UNMANAGED: 3, node_pool.DEAD: 4}
+        rows.sort(key=lambda n: (order.get(n['status'], 5),
+                                 n['delay'] if n['delay'] is not None else 1 << 30,
+                                 n['name'].lower()))
+        err = self.pool.last_error
+        if not any(r['status'] != 'pending' for r in rows):
+            return [], err or 'node pool warming up'
+        return rows, err
+
+    def ensure_fresh(self) -> dict:
+        """Re-render when any input changed. Serialized by a lock: concurrent
+        requests must not race two renders. Raises on failure (caller serves
+        last-good)."""
+        with self._render_lock:
+            inputs_sha = self._inputs_sha()
+            if inputs_sha != self.last_inputs_sha or not self.paths['out'].exists():
+                meta = render_public.render(
+                    self.paths['source'], self.paths['share_nodes'],
+                    self.paths['exclude'], self.paths['out'], self.paths['meta'],
+                    pool_dead_path=self.paths['pool_dead'],
+                )
+                self.last_inputs_sha = inputs_sha
+                self.last_meta = meta
+            if not self.last_meta:
+                try:
+                    self.last_meta = json.loads(self.paths['meta'].read_text(encoding='utf-8'))
+                except Exception:
+                    self.last_meta = {}
+            return self.last_meta
