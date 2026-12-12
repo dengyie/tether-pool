@@ -1,0 +1,44 @@
+openapi: 3.0.3
+info:
+  title: Mango Share Traffic Ingest
+  version: 1.0.0
+  description: Node-agent and relay usage reports; share remains the billing authority.
+servers:
+  - url: http://127.0.0.1:2054
+paths:
+  /ingest/traffic:
+    post:
+      operationId: ingestTraffic
+      security: [{bearerAuth: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/TrafficIngestRequest'}
+      responses:
+        '200': {description: Batch accepted or deduplicated}
+        '400': {description: Invalid payload}
+        '401': {description: Invalid ingest token}
+components:
+  securitySchemes:
+    bearerAuth: {type: http, scheme: bearer}
+  schemas:
+    TrafficIngestRequest:
+      type: object
+      additionalProperties: false
+      required: [node, updates]
+      properties:
+        node: {type: string, minLength: 1, maxLength: 128}
+        batch_id: {type: [string, 'null'], maxLength: 128}
+        updates:
+          type: array
+          maxItems: 1000
+          items:
+            type: object
+            additionalProperties: false
+            required: [user, up, down]
+            properties:
+              user: {type: string, minLength: 1}
+              up: {type: integer, minimum: 0}
+              down: {type: integer, minimum: 0}
+      description: up is client-to-entry bytes; down is entry-to-client bytes. batch_id is idempotent.

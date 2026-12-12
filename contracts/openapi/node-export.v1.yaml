@@ -1,0 +1,26 @@
+openapi: 3.0.3
+info:
+  title: Gateway Public Clash Node Export Contract
+  version: 1.0.0
+  description: Phase 1-2 contract for the gateway-owned YAML source; the API is a Phase 3 gateway change.
+paths:
+  /export/public-clash:
+    get:
+      operationId: getPublicClashExport
+      responses:
+        '200':
+          description: Gateway-produced Clash YAML equivalent to airports/mango-clash.yaml.
+          headers:
+            ETag: {schema: {type: string}}
+          content:
+            application/yaml: {schema: {type: string}}
+        '304': {description: Export unchanged}
+        '503': {description: Gateway export unavailable}
+x-source:
+  current:
+    path: /personal/clash/airports/mango-clash.yaml
+    owner: zashboard-gateway
+    consumer: share/src/render_public.py
+    refresh: share/scripts/sync-from-gateway.sh
+  phase_1_2: Keep the file source and document path, permissions, fingerprint, and refresh interval.
+  phase_3: Gateway repository may add this ETag API; do not substitute pool /v1/export/clash.

@@ -1,0 +1,57 @@
+openapi: 3.0.3
+info:
+  title: Tether Pool Backbone Usage Ingest
+  version: 1.0.0
+  description: Existing pool endpoint used by the bridge and the Phase 2 share outbox.
+servers:
+  - url: http://127.0.0.1:9100
+paths:
+  /v1/backbone/usage/ingest:
+    post:
+      operationId: ingestBackboneUsage
+      security: [{bearerAuth: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/UsageIngestRequest'}
+      responses:
+        '200':
+          description: Accepted or duplicate batch
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [batch_id, accepted, duplicate]
+                properties:
+                  batch_id: {type: string}
+                  accepted: {type: integer, minimum: 0}
+                  duplicate: {type: boolean}
+        '401': {description: Invalid token}
+        '503': {description: Authentication is not configured}
+components:
+  securitySchemes:
+    bearerAuth: {type: http, scheme: bearer}
+  schemas:
+    UsageIngestRequest:
+      type: object
+      additionalProperties: false
+      required: [batch_id, records]
+      properties:
+        batch_id: {type: string, minLength: 1, maxLength: 128}
+        date_utc: {type: [string, 'null'], format: date}
+        records:
+          type: array
+          minItems: 1
+          maxItems: 500
+          items:
+            type: object
+            additionalProperties: false
+            required: [exit_node, bytes_in, bytes_out, connections, entry_id]
+            properties:
+              exit_node: {type: string, minLength: 1, maxLength: 128}
+              bytes_in: {type: integer, minimum: 0}
+              bytes_out: {type: integer, minimum: 0}
+              connections: {type: integer, minimum: 0}
+              entry_id: {type: string, minLength: 1, maxLength: 64}
+      description: Share outbox batches reuse pool idempotency; local share quota writes are never rolled back on POST failure.

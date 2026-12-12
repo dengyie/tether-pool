@@ -1,9 +1,21 @@
-name: CI
+name: Share CI
 
 on:
   push:
     branches: [main]
+    paths:
+      - 'share/**'
+      - 'shared/**'
+      - 'contracts/**'
+      - '.github/workflows/share-ci.yml'
+      - '.github/workflows/share-deploy.yml'
   pull_request:
+    paths:
+      - 'share/**'
+      - 'shared/**'
+      - 'contracts/**'
+      - '.github/workflows/share-ci.yml'
+      - '.github/workflows/share-deploy.yml'
   workflow_call:
 
 permissions:
@@ -11,82 +23,69 @@ permissions:
 
 jobs:
   test:
-    name: Tests (Python ${{ matrix.python }})
+    name: Share tests (Python ${{ matrix.python }})
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        # 3.10 is what production runs.
         python: ['3.10', '3.12', '3.13']
+    defaults:
+      run:
+        working-directory: share
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
-
       - uses: actions/setup-node@v4
         with:
-          # tests run `node --check` on the inline page scripts
           node-version: '20'
-
       - name: Install dependencies
         run: python -m pip install -r requirements.txt
-
       - name: Unit tests
         run: python -m unittest discover -s tests -v
 
   frontend:
-    name: Frontend
+    name: Share frontend
     runs-on: ubuntu-latest
     timeout-minutes: 10
     defaults:
       run:
-        working-directory: frontend
+        working-directory: share/frontend
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-node@v4
         with:
           node-version: '20'
-          cache: 'npm'
-          cache-dependency-path: frontend/package-lock.json
-
+          cache: npm
+          cache-dependency-path: share/frontend/package-lock.json
       - name: Install dependencies
         run: npm ci
-
       - name: Typecheck
         run: npm run typecheck
-
       - name: Frontend tests
         run: npm test
-
       - name: Build bundle
         run: npm run build
-
       - name: Verify committed static bundle is up to date
         run: git diff --exit-code ../src/ui/static
 
   lint:
-    name: Lint
+    name: Share lint
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
-
       - name: pyflakes-level ruff
-        run: pipx run ruff check --select F,E9 src
-
+        run: pipx run ruff check --select F,E9 share/src
       - name: Shell syntax
-        run: for f in scripts/*.sh; do bash -n "$f"; done
-
-      - name: No production identifiers in tracked files
-        # The repo is public; production hostnames/paths live in the deploy
-        # secrets and the private runbook only. tests/ may name them as banned
-        # strings.
+        run: for f in share/scripts/*.sh; do bash -n "$f"; done
+      - name: No production identifiers in share tracked files
         run: |
-          if git ls-files -- ':!tests' ':!.github' | xargs grep -nIE 'mangoqwq\.com|/personal/|cfargotunnel' ; then
-            echo "::error::production identifier found in a tracked file"
+          set -euo pipefail
+          if git grep -nIE 'mangoqwq\.com|/personal/|cfargotunnel' -- \
+            'share/**' ':(exclude)share/tests/**' ':(exclude)share/.github/**'; then
+            echo "::error::production identifier found in share tracked files"
             exit 1
           fi
