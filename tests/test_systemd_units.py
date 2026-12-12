@@ -36,6 +36,13 @@ def test_gateway_password_guard_rejects_blank_values(tmp_path):
     assert result.returncode == 0
 
 
+def test_service_keeper_loads_secrets_and_guards_embedded_gateway():
+    keeper = (ROOT / "scripts/service_keeper.sh").read_text()
+    assert "/etc/ip-pool-secrets.env" in keeper
+    assert "GATEWAY_PASSWORD must be set and non-blank" in keeper
+    assert "IP_POOL_EMBED_GATEWAY" in keeper
+
+
 def test_systemd_bridge_units_use_tracked_bridge_keeper():
     for name in ("ip-pool-dynamic-sub-bridge.service", "ip-pool-static-standalone-bridge.service"):
         text = (ROOT / "deploy/systemd" / name).read_text()
