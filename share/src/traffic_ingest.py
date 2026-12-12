@@ -250,4 +250,14 @@ def add_usage(
             mode=user_mode,
             locked_fn=locked_fn,
         )
+        # The local quota write and JSONL append above are authoritative.  The
+        # optional outbox is deliberately best-effort and cannot turn a 200
+        # ingest into a failure when pool is unavailable.
+        if os.environ.get('SHARE_USAGE_OUTBOX') == '1':
+            try:
+                import usage_outbox
+                usage_outbox.enqueue_after_ingest(
+                    path.parent, node, valid_updates, batch_id)
+            except Exception as exc:  # noqa: BLE001 - telemetry must not block ingest
+                sys.stderr.write(f'mango-share WARN usage outbox hook failed: {exc!r}\n')
     return {'accepted': accepted, 'skipped': skipped}

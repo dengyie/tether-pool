@@ -76,11 +76,17 @@ def cleanup_retired_bindings(db_path, retired_nodes):
     return cleanup_dangling_bindings(retired_nodes, db_path)
 
 
-def write_config_pair(cfg_text, nodes_text=None, cfg_path=CFG, nodes_path=NODES):
-    """Atomically snapshot CFG/NODES and replace CFG (plus NODES if provided)."""
+def write_config_pair(cfg_text, nodes_text=None, cfg_path=None, nodes_path=None):
+    """Atomically snapshot CFG/NODES and replace CFG (plus NODES if provided).
+
+    Resolve module paths when called so tests and operators can override the
+    refresh targets without leaving the helper pointed at the production path.
+    """
     from atomic_yaml import atomic_write_text
     from refresh_common import file_snapshot, restore_file_snapshot_bytes
 
+    cfg_path = CFG if cfg_path is None else cfg_path
+    nodes_path = NODES if nodes_path is None else nodes_path
     cfg_path, nodes_path = Path(cfg_path), Path(nodes_path)
     cfg_before = file_snapshot(cfg_path)
     nodes_before = file_snapshot(nodes_path)
@@ -95,9 +101,12 @@ def write_config_pair(cfg_text, nodes_text=None, cfg_path=CFG, nodes_path=NODES)
     return cfg_before, nodes_before
 
 
-def restore_config_pair(cfg_before, nodes_before, cfg_path=CFG, nodes_path=NODES):
-    """2026-11-23 review P3: 回滚自身失败不得吞掉 —— 失败必须上抛落日志。"""
+def restore_config_pair(cfg_before, nodes_before, cfg_path=None, nodes_path=None):
+    """Restore refresh targets and surface rollback failures to the caller."""
     from refresh_common import restore_file_snapshot_bytes
+
+    cfg_path = CFG if cfg_path is None else cfg_path
+    nodes_path = NODES if nodes_path is None else nodes_path
 
     def _to_snap(val):
         return val if isinstance(val, tuple) else (True, bytes(val))

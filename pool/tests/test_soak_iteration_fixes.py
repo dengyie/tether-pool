@@ -43,7 +43,7 @@ hourly_check = _load_script("hourly_conn_check_iter2", "scripts/hourly_conn_chec
 
 
 def test_gitattributes_enforces_lf_and_zero_crlf_in_runtime_scripts():
-    ga = (ROOT / ".gitattributes").read_text(encoding="utf-8")
+    ga = (ROOT.parent / ".gitattributes").read_text(encoding="utf-8")
     assert "*.sh text eol=lf" in ga
     assert "*.py text eol=lf" in ga
     assert "*.service text eol=lf" in ga

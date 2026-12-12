@@ -20,6 +20,7 @@ import clients
 import gateway_probe
 import pages  # noqa: F401 - re-exported for tests & dynamic handler lookup
 import share_constants as const
+import usage_outbox
 from share_state import ShareState
 from web import (
     AdminRoutesMixin,
@@ -68,6 +69,27 @@ def _clients_loop() -> None:
 def start_clients_worker() -> None:
     if CLIENTS.enabled:
         threading.Thread(target=_clients_loop, name='clients-manifest', daemon=True).start()
+
+
+def _usage_outbox_loop() -> None:
+    cfg = usage_outbox.config(const.state_dir())
+    while True:
+        try:
+            result = usage_outbox.flush(cfg)
+            print(
+                'mango-share usage outbox '
+                f'outbox_pending={result.pending} '
+                f'bridge_skipped_duplicate={result.skipped}',
+                flush=True,
+            )
+        except Exception as exc:  # noqa: BLE001 - retry on next interval
+            print(f'mango-share WARN usage outbox worker failed: {exc!r}', flush=True)
+        time.sleep(max(5.0, float(os.environ.get('SHARE_USAGE_OUTBOX_INTERVAL', '30'))))
+
+
+def start_usage_outbox_worker() -> None:
+    if usage_outbox.enabled():
+        threading.Thread(target=_usage_outbox_loop, name='usage-outbox', daemon=True).start()
 
 
 class Handler(SubRoutesMixin, MemberRoutesMixin, AdminRoutesMixin, BaseShareHandler):
@@ -238,6 +260,7 @@ def main() -> int:
     if os.environ.get('SHARE_NODE_POOL', '1') != '0':
         start_pool_worker()
     start_clients_worker()
+    start_usage_outbox_worker()
     max_workers = max(4, int(os.environ.get('SHARE_MAX_WORKERS', '64')))
     app_ctx = AppContext(
         state=STATE,

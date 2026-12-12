@@ -25,3 +25,10 @@ reachable on the main line and its files are now under `pool/`.
 See [CONTRACTS.md](CONTRACTS.md), [pool/README.md](pool/README.md),
 [share/README.md](share/README.md), and the
 [unified architecture](docs/unified-architecture/统一架构开发文档.md).
+
+## Usage migration
+
+Phase 2 adds an opt-in share usage outbox. It is disabled by default, keeps
+failed pool pushes for retry, and never rolls back share quota writes. Keep the
+existing pool JSONL bridge during testing; stop the bridge before enabling the
+outbox in production unless both paths are configured with the same batch IDs.

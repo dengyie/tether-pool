@@ -34,7 +34,23 @@ Differences and unresolved items:
 
 ## Phase 2 — share usage outbox
 
-Status: not started.
+Status: implemented, pending full-suite verification.
+
+Completed:
+
+- Added `share/src/usage_outbox.py` with explicit `SHARE_USAGE_OUTBOX=1` gating, deterministic batch IDs when an upstream batch ID exists, atomic durable files, retry-on-failure, and pool duplicate reporting.
+- Hooked the outbox after successful local usage accounting; quota state remains authoritative in share and is never rolled back by a pool failure.
+- Added a background worker with `outbox_pending` and `bridge_skipped_duplicate` logs.
+- Kept `pool/scripts/backbone/ingress_usage_bridge.py` and added a deprecation warning describing the safe handoff sequence.
+- Added regression coverage for default-off behavior, deterministic IDs, retries, duplicate delivery, byte direction, and local quota semantics.
+
+Commands and results:
+
+- `PYTHONPATH=src python3 -m unittest discover -s tests -p test_usage_outbox.py -v`: **PASS, 5 tests**.
+- `PYTHONPATH=src python3 -m unittest discover -s tests -p test_backbone_wiring.py -v`: **PASS, 5 tests**.
+- Pool usage/regression selection: **PASS, 6 tests**.
+
+Safety note: the current pool ledger deduplicates by `batch_id`. Independently generated bridge and outbox IDs would double count the same JSONL slice, so production rollout must verify outbox delivery and stop the bridge before enabling outbox writes.
 
 ## Phase 3 — shared imports and manifest versioning
 
