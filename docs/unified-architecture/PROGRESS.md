@@ -276,3 +276,54 @@ Verification after the port:
 has no newer public commits; such a deployment would overwrite the production
 owner-feed feature.** No production connection, deployment, secret or workflow
 change was made.
+
+## Port owner-feed cache hardening from mango-connect — 2026-12-14
+
+- Fetched `origin` and `mango-connect` before updating the existing PR. PR #2
+  remained open on `codex/port-mango-connect-followups` at `e6c78a4` before
+  this update. `mango-connect/main` is now
+  `556adee6b3f85252a7b4f8d96ddc8a450f4b5f9b`; no public commits follow it.
+- Cherry-picked `556adee6b3f85252a7b4f8d96ddc8a450f4b5f9b` with
+  `git cherry-pick -x -Xsubtree=share`. It applied without conflicts as
+  `e3169b1`. The five upstream files were preserved under `share/` with the
+  original subject and source trailer.
+- Compared every one of the 174 files present in both `share/` and
+  `mango-connect/main`: 166 are byte-for-byte identical. The eight remaining
+  differences are the previously recorded monorepo changes in
+  `frontend/src/__tests__/setup.ts`, `frontend/vitest.config.ts`,
+  `scripts/ci-deploy.sh`, `src/ingress.py`, `src/server.py`,
+  `src/traffic_ingest.py`, `tests/test_backbone_wiring.py`, and
+  `tests/test_ingress.py`. All eight required parity files match upstream:
+  `share/scripts/bootstrap.sh`, `share/src/owner_feed.py`,
+  `share/src/render_public.py`, `share/src/share_state.py`,
+  `share/tests/test_owner_feed.py`, `share/src/render_rules.py`,
+  `share/src/clients.py`, and `share/tests/test_share.py`.
+- The deployment import list still contains both `mango_shared` and
+  `owner_feed`; root `pool-ci.yml`, `share-ci.yml`, and `share-deploy.yml` are
+  unchanged, and Share Deploy remains `workflow_dispatch` only. The two
+  source-repository workflows remain intentionally absent from the monorepo.
+
+Fresh serial verification after the frontend build completed:
+
+- `cd pool && python3 -m pytest -q` — **PASS, 998 tests** using the repository
+  Python 3.13 environment (`/Users/mango/project/ip-pool/.venv/bin/python`);
+  the default Python 3.14 shell lacked `httpx` before collection.
+- `cd share && python3 -m unittest discover -s tests -v` — **PASS, 354 tests**,
+  including the updated owner-feed tests.
+- `cd share && python3 tests/test_usage_outbox.py` — **PASS, 5 tests**.
+- `cd share/frontend && npm run typecheck` — **PASS**.
+- `cd share/frontend && npm test -- --run` — **PASS, 28 tests**.
+- `cd share/frontend && npm run build` — **PASS**; build completed before the
+  final share suite was rerun.
+- `PYTHONPATH=shared python3 -m unittest discover -s shared/tests -v` —
+  **PASS, 10 tests**.
+- `python3 -m compileall -q pool share shared` — **PASS**.
+- `bash -n share/scripts/bootstrap.sh` and
+  `bash -n share/scripts/ci-deploy.sh` — **PASS**.
+- `git diff --check` — **PASS**.
+
+No source tests were removed or skipped. No production connection, deployment,
+secret or workflow setting change was made. Do not deploy share from
+`tether-pool` before this PR merges and `mango-connect/main` has no newer
+public commits; deployment before then would overwrite the owner-feed fixes
+already running in production.
