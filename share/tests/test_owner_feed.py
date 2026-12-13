@@ -4,12 +4,15 @@ direct-mode DNS/rules wiring, and end-to-end AccountHarness delivery."""
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import re
 import stat
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from urllib.error import URLError
@@ -122,6 +125,22 @@ class OwnerFeedConfigAndParseTests(unittest.TestCase):
         prefixed = owner_feed.load_config({'SHARE_OWNER_FEED_NAME': '[owner]tight'})
         self.assertEqual(prefixed.exposed_name, '[owner] tight')
 
+    def test_parent_domain_handles_multi_label_suffixes(self):
+        self.assertEqual(owner_feed.parent_domain('a.b.co.uk'), 'b.co.uk')
+        self.assertEqual(owner_feed.parent_domain('x.y.com.cn'), 'y.com.cn')
+        self.assertEqual(owner_feed.parent_domain('sub.example.net'), 'example.net')
+        self.assertIsNone(owner_feed.parent_domain('1.2.3.4'))
+
+    def test_multi_node_build_overlay_skips_if_target_exists(self):
+        feed = owner_feed.parse_feed_yaml(MULTI_PROXY_YAML)
+        cfg = owner_feed.load_config({'SHARE_OWNER_FEED_NAME': '[owner] 🏠UR-家宽'})
+        proxies, grp, target = owner_feed.build_overlay(
+            feed, cfg, existing_names={'[owner] 🏠UR-家宽'},
+        )
+        self.assertEqual(proxies, [])
+        self.assertIsNone(grp)
+        self.assertEqual(target, '[owner] 🏠UR-家宽')
+
     def test_malformed_numbers_fall_back_safely(self):
         for bad in ('abc', '', 'NaN', 'inf', '-inf'):
             cfg = owner_feed.load_config({
@@ -226,13 +245,19 @@ class FetchFeedCacheTests(unittest.TestCase):
         cfg = self._cfg()
         url = cfg.urls[0]
         cache_path = cfg.state_dir / 'owner-feed.json'
-        owner_feed._write_cache(cache_path, owner_feed.parse_feed_yaml(SINGLE_PROXY_YAML), 1000.0)
+        owner_feed._write_cache(
+            cache_path,
+            owner_feed.parse_feed_yaml(SINGLE_PROXY_YAML),
+            1000.0,
+            urls_sha256=owner_feed.urls_digest(cfg.urls),
+        )
 
         err = URLError(f'failed fetching {url}')
         # Expired TTL (1800), still within stale_max (86400)
         proxies, status, reason = owner_feed.fetch_feed(
             cfg, now=3000.0, urlopen=_make_urlopen({url: err}, []))
         self.assertEqual(status, 'stale')
+        self.assertEqual(reason, 'stale:error:URLError')
         self.assertEqual(len(proxies), 1)
         self.assertNotIn('secret-token-xyz', reason)
 
@@ -243,6 +268,60 @@ class FetchFeedCacheTests(unittest.TestCase):
         self.assertEqual(proxies2, [])
         self.assertEqual(reason2, 'error:URLError')
         self.assertNotIn('secret-token-xyz', reason2)
+
+    def test_url_rotation_invalidates_disk_cache_for_fresh_and_stale(self):
+        url_a = 'https://feed.example.test/secret-a/sub.yaml'
+        url_b = 'https://feed.example.test/secret-b/sub.yaml'
+        url_c = 'https://feed.example.test/secret-c/sub.yaml'
+        calls = []
+
+        cfg_a = self._cfg(urls=[url_a])
+        proxies_a, status_a, reason_a = owner_feed.fetch_feed(
+            cfg_a, now=1000.0, urlopen=_make_urlopen({url_a: SINGLE_PROXY_YAML}, calls),
+        )
+        self.assertEqual((status_a, reason_a), ('fresh', 'fetched'))
+        self.assertEqual(proxies_a[0]['server'], 'edge1.res.example.net')
+
+        # Rotating to URL B within TTL must miss URL A's cache and fetch URL B
+        yaml_b = yaml.safe_dump({
+            'proxies': [{
+                'name': 'Res-B', 'type': 'http', 'server': 'edge2.res.example.net',
+                'port': 7132, 'tls': True, 'skip-cert-verify': False,
+            }],
+        })
+        cfg_b = self._cfg(urls=[url_b])
+        proxies_b, status_b, reason_b = owner_feed.fetch_feed(
+            cfg_b, now=1100.0, urlopen=_make_urlopen({url_b: yaml_b}, calls),
+        )
+        self.assertEqual((status_b, reason_b), ('fresh', 'fetched'))
+        self.assertEqual(proxies_b[0]['server'], 'edge2.res.example.net')
+        self.assertEqual([c['url'] for c in calls], [url_a, url_b])
+
+        raw_cache = (cfg_b.state_dir / 'owner-feed.json').read_text(encoding='utf-8')
+        self.assertNotIn('secret-b', raw_cache)
+        self.assertEqual(json.loads(raw_cache)['urls_sha256'], owner_feed.urls_digest([url_b]))
+
+        # Rotating to failing URL C must NOT stale-fallback onto URL B's cache
+        cfg_c = self._cfg(urls=[url_c])
+        proxies_c, status_c, reason_c = owner_feed.fetch_feed(
+            cfg_c, now=1200.0, urlopen=_make_urlopen({url_c: URLError(f'down {url_c}')}, calls),
+        )
+        self.assertEqual(status_c, 'unavailable')
+        self.assertEqual(proxies_c, [])
+        self.assertEqual(reason_c, 'error:URLError')
+
+    def test_multi_url_partial_failure_returns_healthy_source(self):
+        url_bad = 'https://feed.example.test/down/sub.yaml'
+        url_ok = 'https://feed.example.test/up/sub.yaml'
+        cfg = self._cfg(urls=[url_bad, url_ok])
+        calls = []
+        proxies, status, reason = owner_feed.fetch_feed(
+            cfg, now=2000.0,
+            urlopen=_make_urlopen({url_bad: URLError('timeout'), url_ok: SINGLE_PROXY_YAML}, calls),
+        )
+        self.assertEqual((status, reason), ('fresh', 'fetched'))
+        self.assertEqual(len(proxies), 1)
+        self.assertEqual(proxies[0]['server'], 'edge1.res.example.net')
 
 
 class RenderIsolationAndWiringTests(unittest.TestCase):
@@ -413,6 +492,38 @@ class RenderIsolationAndWiringTests(unittest.TestCase):
                 config=rp.RenderConfig(scope='whitelist'),
             )
 
+    def test_unified_owner_prefix_stripped_across_mirror_and_non_admin_even_with_default_prefixes(self):
+        doc = dict(self.base_doc)
+        doc['proxies'] = list(self.base_doc['proxies']) + [{
+            'name': '[owner] legacy-ur', 'type': 'http', 'server': 'legacy.res.example.net',
+            'port': 7125, 'tls': True,
+        }]
+        doc['proxy-groups'] = [dict(g, proxies=list(g['proxies'])) for g in self.base_doc['proxy-groups']]
+        doc['proxy-groups'][0]['proxies'].append('[owner] legacy-ur')
+        self.src.write_text(yaml.safe_dump(doc, allow_unicode=True), encoding='utf-8')
+
+        default_full = rp.RenderConfig(scope='full', owner_only_prefixes=('[hutao]', '[pokemon]'))
+        out_pub = self.root / 'pub-default.yaml'
+        meta_pub = self.root / 'pub-default.meta.json'
+        rp.render(self.src, self.wl, self.ex, out_pub, meta_pub, config=default_full)
+        self.assertNotIn('[owner]', out_pub.read_text(encoding='utf-8'))
+
+        out_user = self.root / 'user-default.yaml'
+        rp.render_user(
+            self.src, self.wl, self.ex, out_user, None,
+            user={'id': 'u-nonadm', 'username': 'member1', 'role': 'user', 'credentials': {}},
+            cred_map=[], other_secrets=[], config=default_full,
+        )
+        self.assertNotIn('[owner]', out_user.read_text(encoding='utf-8'))
+
+        out_adm = self.root / 'adm-default.yaml'
+        rp.render_user(
+            self.src, self.wl, self.ex, out_adm, None,
+            user={'id': 'u-adm', 'username': 'adm1', 'role': 'admin', 'credentials': {}},
+            cred_map=[], other_secrets=[], config=default_full,
+        )
+        self.assertIn('[owner] legacy-ur', out_adm.read_text(encoding='utf-8'))
+
 
 class ShareStateRotationTests(unittest.TestCase):
     def setUp(self):
@@ -481,6 +592,87 @@ class ShareStateRotationTests(unittest.TestCase):
         self.assertEqual(n2['server'], 'edge2.res.example.net')
         self.assertEqual(n2['port'], 7199)
 
+    def test_single_flight_waiter_timeout_does_not_reenter_leader_or_corrupt_inflight(self):
+        orig_fetch = owner_feed.fetch_feed
+        orig_load = owner_feed.load_config
+        entered = threading.Event()
+        release = threading.Event()
+        fetch_calls = []
+
+        def _slow_fetch(cfg, **kw):
+            fetch_calls.append(cfg.urls)
+            entered.set()
+            release.wait(timeout=5.0)
+            return owner_feed.parse_feed_yaml(SINGLE_PROXY_YAML), 'fresh', 'fetched'
+
+        def _fast_cfg(env=None):
+            c = orig_load(env)
+            c.timeout = 0.05
+            return c
+
+        owner_feed.fetch_feed = _slow_fetch
+        owner_feed.load_config = _fast_cfg
+        self.addCleanup(setattr, owner_feed, 'fetch_feed', orig_fetch)
+        self.addCleanup(setattr, owner_feed, 'load_config', orig_load)
+
+        state = ss.ShareState()
+        admin = {'id': 'adm-1', 'username': 'mango', 'role': 'admin', 'credentials': {}}
+        leader_out = []
+        waiter_out = []
+
+        t_leader = threading.Thread(target=lambda: leader_out.append(state._owner_feed_proxies(admin)))
+        t_leader.start()
+        self.assertTrue(entered.wait(2.0))
+        leader_evt = state._owner_feed_inflight
+        self.assertIsNotNone(leader_evt)
+
+        t_waiter = threading.Thread(target=lambda: waiter_out.append(state._owner_feed_proxies(admin)))
+        t_waiter.start()
+        t_waiter.join(timeout=3.0)
+        self.assertFalse(t_waiter.is_alive())
+        self.assertIsNone(waiter_out[0][0])
+        self.assertEqual(len(fetch_calls), 1)
+        self.assertIs(state._owner_feed_inflight, leader_evt)
+        self.assertFalse(leader_evt.is_set())
+
+        release.set()
+        t_leader.join(timeout=3.0)
+        self.assertFalse(t_leader.is_alive())
+        self.assertEqual(len(fetch_calls), 1)
+        self.assertIsNotNone(leader_out[0][0])
+        self.assertEqual(leader_out[0][0][0]['server'], 'edge1.res.example.net')
+
+    def test_stale_status_logs_sanitized_reason_and_honors_state_dir(self):
+        custom_dir = self.root / 'custom-feed-dir'
+        old_sdir = os.environ.get('SHARE_OWNER_FEED_STATE_DIR')
+        os.environ['SHARE_OWNER_FEED_STATE_DIR'] = str(custom_dir)
+        self.addCleanup(
+            lambda: os.environ.pop('SHARE_OWNER_FEED_STATE_DIR', None)
+            if old_sdir is None else os.environ.__setitem__('SHARE_OWNER_FEED_STATE_DIR', old_sdir)
+        )
+
+        seen_dirs = []
+        orig_fetch = owner_feed.fetch_feed
+
+        def _stale_fetch(cfg, **kw):
+            seen_dirs.append(cfg.state_dir)
+            return owner_feed.parse_feed_yaml(SINGLE_PROXY_YAML), 'stale', 'stale:error:URLError'
+
+        owner_feed.fetch_feed = _stale_fetch
+        self.addCleanup(setattr, owner_feed, 'fetch_feed', orig_fetch)
+
+        state = ss.ShareState()
+        admin = {'id': 'adm-1', 'username': 'mango', 'role': 'admin', 'credentials': {}}
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            proxies, cfg = state._owner_feed_proxies(admin)
+        self.assertEqual(seen_dirs, [custom_dir])
+        self.assertIsNotNone(proxies)
+        self.assertEqual(cfg.state_dir, custom_dir)
+        out = buf.getvalue()
+        self.assertIn('owner feed: serving stale cache (stale:error:URLError)', out)
+        self.assertNotIn('feed.example.test', out)
+
 
 class OwnerFeedHttpHarnessTests(AccountHarness):
     def setUp(self):
@@ -535,6 +727,95 @@ class OwnerFeedHttpHarnessTests(AccountHarness):
         self.assertNotIn('[owner]', text_u)
         self.assertNotIn('edge1.res.example.net', text_u)
         self.assertNotIn('p-res-secret', text_u)
+
+    def test_production_parity_full_scope_relay_and_etag_rotation(self):
+        import server as srv_mod
+        import yaml as _yaml
+
+        old_scope = os.environ.get('SHARE_SCOPE')
+        old_relay_host = os.environ.get('SHARE_RELAY_HOST')
+        old_mod_relay = rp.SUBSCRIBER_RELAY
+        os.environ['SHARE_SCOPE'] = 'full'
+        os.environ['SHARE_RELAY_HOST'] = '8.8.4.4'
+        rp.SUBSCRIBER_RELAY = True
+        self.addCleanup(setattr, rp, 'SUBSCRIBER_RELAY', old_mod_relay)
+        self.addCleanup(
+            lambda: os.environ.pop('SHARE_SCOPE', None)
+            if old_scope is None else os.environ.__setitem__('SHARE_SCOPE', old_scope)
+        )
+        self.addCleanup(
+            lambda: os.environ.pop('SHARE_RELAY_HOST', None)
+            if old_relay_host is None else os.environ.__setitem__('SHARE_RELAY_HOST', old_relay_host)
+        )
+
+        clash_yaml = Path(self.tmp.name) / 'airports' / 'mango-clash.yaml'
+        clash_yaml.write_text(_yaml.safe_dump({
+            'proxies': [
+                {'name': '[自建] demo-reality', 'type': 'vless', 'server': '1.2.3.4',
+                 'port': 443, 'uuid': 'DEMO-UUID-1234', 'tls': True},
+                {'name': '[x052131] third-us', 'type': 'vless', 'server': '5.5.5.5',
+                 'port': 443, 'uuid': 'THIRD-UUID'},
+            ],
+            'proxy-groups': [
+                {'name': 'PROXY', 'type': 'select', 'proxies': ['AUTO', '[自建] demo-reality', '[x052131] third-us', 'DIRECT']},
+                {'name': 'AUTO', 'type': 'url-test', 'proxies': ['[自建] demo-reality', '[x052131] third-us']},
+                {'name': '🎯Google', 'type': 'fallback', 'proxies': ['[自建] demo-reality']},
+                {'name': 'gpt', 'type': 'fallback', 'proxies': ['[自建] demo-reality']},
+            ],
+            'rules': ['MATCH,PROXY'],
+        }, allow_unicode=True), encoding='utf-8')
+
+        ck, csrf = self._login()
+        status, _, rev_body = self._req(
+            '/dashboard/regen-token', data=f'csrf={csrf}'.encode(), headers=self._auth(ck),
+        )
+        self.assertEqual(status, 200)
+        admin_tok = re.search(rb'/sub/([A-Za-z0-9_-]+)', rev_body).group(1).decode()
+        user_tok = self._create_demo_user(ck, csrf, quota_gb='5')
+
+        for uname, ruuid in (('admin1', 'relay-adm-uuid'), ('demo1', 'relay-usr-uuid')):
+            rec = self.us.find_by_username(self.us.load(self.us.users_file()), uname)
+            self.us.update_user(
+                self.us.users_file(), rec['id'],
+                lambda r, val=ruuid: r.setdefault('credentials', {}).__setitem__('MANGO-RELAY', {'uuid': val}),
+            )
+
+        st_a, h_a, body_a = self._req(f'/sub/{admin_tok}')
+        self.assertEqual(st_a, 200)
+        etag1 = h_a.get('ETag')
+        doc_a = yaml.safe_load(body_a.decode('utf-8'))
+        by_name = {p['name']: p for p in doc_a['proxies']}
+        self.assertEqual(by_name['[owner] 🏠UR-家宽']['dialer-proxy'], 'mango-relay-pool')
+        self.assertEqual(by_name['[owner] 🏠UR-家宽']['server'], 'edge1.res.example.net')
+        groups = {g['name']: g for g in doc_a['proxy-groups']}
+        self.assertEqual(groups['PROXY']['proxies'].count('[owner] 🏠UR-家宽'), 1)
+        for grp_name in ('AUTO', '🎯Google', 'gpt'):
+            self.assertNotIn('[owner] 🏠UR-家宽', groups[grp_name]['proxies'])
+
+        st_304, _, _ = self._req(f'/sub/{admin_tok}', headers={'If-None-Match': etag1})
+        self.assertEqual(st_304, 304)
+
+        rotated_yaml = yaml.safe_dump({
+            'proxies': [{
+                'name': 'Remote-Res-Rotated', 'type': 'http', 'server': 'edge2.res.example.net',
+                'port': 7199, 'tls': True, 'skip-cert-verify': False,
+            }],
+        })
+        owner_feed.fetch_feed = lambda cfg, **kw: (owner_feed.parse_feed_yaml(rotated_yaml), 'fresh', 'test')
+        srv_mod.STATE._owner_feed_memo = (0.0, None)
+        st_a2, h_a2, body_a2 = self._req(f'/sub/{admin_tok}', headers={'If-None-Match': etag1})
+        self.assertEqual(st_a2, 200)
+        self.assertNotEqual(h_a2.get('ETag'), etag1)
+        doc_a2 = yaml.safe_load(body_a2.decode('utf-8'))
+        n2 = next(p for p in doc_a2['proxies'] if p['name'] == '[owner] 🏠UR-家宽')
+        self.assertEqual(n2['server'], 'edge2.res.example.net')
+
+        st_u, _, body_u = self._req(f'/sub/{user_tok}')
+        self.assertEqual(st_u, 200)
+        text_u = body_u.decode('utf-8')
+        self.assertNotIn('[owner]', text_u)
+        self.assertNotIn('edge1.res.example.net', text_u)
+        self.assertNotIn('edge2.res.example.net', text_u)
 
 
 if __name__ == '__main__':

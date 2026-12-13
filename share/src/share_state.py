@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sys
 import threading
 import time
@@ -198,10 +199,12 @@ class ShareState:
             with self._owner_feed_memo_lock:
                 if self._owner_feed_memo_key == memo_key:
                     return self._owner_feed_memo[1], cfg
+            return None, cfg
         proxies: list = []
         status, reason = 'unavailable', 'error:exception'
         try:
-            cfg.state_dir = self.paths['state'] / 'owner-feed'
+            if not os.environ.get('SHARE_OWNER_FEED_STATE_DIR'):
+                cfg.state_dir = self.paths['state'] / 'owner-feed'
             proxies, status, reason = owner_feed.fetch_feed(cfg)
         finally:
             now = time.time()
@@ -212,6 +215,8 @@ class ShareState:
                 self._owner_feed_inflight = None
             leader_event.set()
         if proxies:
+            if status == 'stale':
+                print(f'owner feed: serving stale cache ({reason})', flush=True)
             return proxies, cfg
         print(f'owner feed: no proxies ({status}: {reason})', flush=True)
         return None, cfg

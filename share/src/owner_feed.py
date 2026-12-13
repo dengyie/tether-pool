@@ -39,6 +39,10 @@ VALID_TYPES = frozenset({
     'ss', 'hysteria2', 'tuic', 'anytls',
 })
 _HOST_RE = re.compile(r'^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?\Z')
+_TWO_LABEL_SUFFIXES = frozenset({
+    'co.uk', 'org.uk', 'ac.uk', 'com.cn', 'net.cn', 'org.cn', 'gov.cn', 'edu.cn',
+    'com.hk', 'com.tw', 'com.au', 'co.jp', 'ne.jp', 'or.jp', 'com.sg', 'com.br',
+})
 
 
 @dataclass
@@ -119,6 +123,12 @@ def load_config(env: Optional[Dict[str, str]] = None) -> OwnerFeedConfig:
 def feed_digest(proxies: List[Dict[str, Any]]) -> str:
     """Canonical sha256 over sanitized feed proxies."""
     canonical = json.dumps(proxies, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(canonical.encode('utf-8')).hexdigest()
+
+
+def urls_digest(urls: List[str]) -> str:
+    """Canonical sha256 over configured feed URLs (never storing URLs themselves)."""
+    canonical = '\n'.join(urls)
     return hashlib.sha256(canonical.encode('utf-8')).hexdigest()
 
 
@@ -208,11 +218,16 @@ def parse_feed_yaml(raw: bytes | str) -> List[Dict[str, Any]]:
     return out
 
 
-def _read_cache(state_path: Path) -> Optional[Tuple[List[Dict[str, Any]], float]]:
+def _read_cache(
+    state_path: Path,
+    expected_urls_sha256: Optional[str] = None,
+) -> Optional[Tuple[List[Dict[str, Any]], float]]:
     """Return (proxies, fetched_at_epoch) from a valid cache file, else None."""
     try:
         with open(state_path, 'r', encoding='utf-8') as f:
             data = json.load(f)
+        if expected_urls_sha256 is not None and data.get('urls_sha256') != expected_urls_sha256:
+            return None
         fetched_at = data.get('fetched_at')
         raw_proxies = data.get('proxies')
         if not isinstance(raw_proxies, list) or not fetched_at:
@@ -226,7 +241,12 @@ def _read_cache(state_path: Path) -> Optional[Tuple[List[Dict[str, Any]], float]
         return None
 
 
-def _write_cache(state_path: Path, proxies: List[Dict[str, Any]], now_epoch: float) -> None:
+def _write_cache(
+    state_path: Path,
+    proxies: List[Dict[str, Any]],
+    now_epoch: float,
+    urls_sha256: str = '',
+) -> None:
     """Atomically write owner-feed cache (0600, never storing URLs)."""
     try:
         state_path.parent.mkdir(parents=True, exist_ok=True)
@@ -236,6 +256,7 @@ def _write_cache(state_path: Path, proxies: List[Dict[str, Any]], now_epoch: flo
     payload = {
         'fetched_at': datetime.fromtimestamp(
             now_epoch, timezone.utc).isoformat().replace('+00:00', 'Z'),
+        'urls_sha256': urls_sha256,
         'proxies': proxies,
         'digest': feed_digest(proxies),
     }
@@ -260,8 +281,9 @@ def fetch_feed(
 
     current = time.time() if now is None else float(now)
     state_path = cfg.state_dir / 'owner-feed.json'
+    u_sha = urls_digest(cfg.urls)
 
-    cache = _read_cache(state_path)
+    cache = _read_cache(state_path, expected_urls_sha256=u_sha)
     if cache is not None and current - cache[1] < cfg.ttl:
         return cache[0], 'fresh', 'cache_hit'
 
@@ -312,13 +334,13 @@ def fetch_feed(
 
     if merged:
         try:
-            _write_cache(state_path, merged, current)
+            _write_cache(state_path, merged, current, urls_sha256=u_sha)
         except OSError:
             pass
         return merged, 'fresh', 'fetched'
 
     if cache is not None and current - cache[1] <= cfg.stale_max:
-        return cache[0], 'stale', 'refresh_failed_using_stale_cache'
+        return cache[0], 'stale', f'stale:{last_reason}'
     return [], 'unavailable', last_reason
 
 
@@ -346,6 +368,9 @@ def build_overlay(
         else:
             p.pop('dialer-proxy', None)
         return [p], None, target_name
+
+    if target_name in existing:
+        return [], None, target_name
 
     used = existing | {target_name}
     out_proxies: List[Dict[str, Any]] = []
@@ -390,4 +415,6 @@ def parent_domain(server: str) -> Optional[str]:
     labels = [x for x in host.split('.') if x]
     if len(labels) < 2:
         return None
+    if len(labels) >= 3 and '.'.join(labels[-2:]) in _TWO_LABEL_SUFFIXES:
+        return '.'.join(labels[-3:])
     return '.'.join(labels[-2:])

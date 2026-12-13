@@ -77,7 +77,7 @@ open(p, 'w', encoding='utf-8').write(s2)
 PYEOF
   fi
 fi
-run cp "$CONF_SRC" "$CONF_DST"
+run install -m 0600 "$CONF_SRC" "$CONF_DST"
 run supervisorctl reread
 run supervisorctl update
 

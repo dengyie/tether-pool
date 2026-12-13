@@ -65,6 +65,12 @@ SUBSCRIBER_RELAY = os.environ.get('SHARE_SUBSCRIBER_RELAY', '') == '1'
 OWNER_ONLY_PREFIXES = tuple(
     x.strip() for x in os.environ.get(
         'SHARE_OWNER_ONLY_PREFIXES', '[hutao],[pokemon]').split(',') if x.strip())
+RESERVED_OWNER_PREFIXES: Tuple[str, ...] = ('[owner]',)
+
+
+def _effective_owner_prefixes(prefixes: Tuple[str, ...]) -> Tuple[str, ...]:
+    """Always reserve ``[owner]`` alongside configured owner-only prefixes."""
+    return tuple(dict.fromkeys(tuple(prefixes) + RESERVED_OWNER_PREFIXES))
 
 
 def current_config(env: Optional[Dict[str, str]] = None,
@@ -234,11 +240,12 @@ def _render_full_mirror(source_path: Path, out_path: Path,
     out_bytes = source_bytes
     source_count = node_count
     exclude = list(exclude or [])
-    if not include_owner_only and cfg.owner_only_prefixes:
+    eff_prefixes = _effective_owner_prefixes(cfg.owner_only_prefixes)
+    if not include_owner_only and eff_prefixes:
         if not isinstance(doc, dict):
             raise ValueError(f'{source_path}: unparseable; refusing a verbatim '
                              'mirror that may carry owner-only nodes')
-        exclude += _rules.owner_only_names(doc.get('proxies') or [], cfg.owner_only_prefixes)
+        exclude += _rules.owner_only_names(doc.get('proxies') or [], eff_prefixes)
     if isinstance(doc, dict):
         proxies = doc.get('proxies') or []
         drop: set = set()
@@ -248,7 +255,7 @@ def _render_full_mirror(source_path: Path, out_path: Path,
             _rules.assert_no_owner_only(
                 [p for p in proxies if isinstance(p, dict) and p.get('name') not in drop],
                 include_owner_only,
-                cfg.owner_only_prefixes)
+                eff_prefixes)
         kept = [p for p in proxies if not (isinstance(p, dict) and p.get('name') in drop)]
         groups_src = doc.get('proxy-groups') or []
         groups = [dict(g, proxies=list(g['proxies']))
@@ -517,7 +524,7 @@ def _render(source_path: Path, share_nodes_path: Path, exclude_path: Path,
     picked, public_groups, public_rules = _select_and_prune_stage(
         doc, proxies, whitelist, exclude, pool_dead,
         scope=cfg.scope, include_owner_only=include_owner_only,
-        prefixes=cfg.owner_only_prefixes,
+        prefixes=_effective_owner_prefixes(cfg.owner_only_prefixes),
     )
     (
         picked, final_groups, final_rules, relay_dropped, relay_added,
