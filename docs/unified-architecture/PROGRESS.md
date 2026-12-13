@@ -159,3 +159,61 @@ in the gateway repository.
 - Shared region import failures in `share/src/ingress.py` now emit an explicit
   warning before using the legacy fallback. A release-layout test confirms
   archives containing `src/mango_shared` import `mango_shared.region`.
+
+
+## Port public mango-connect follow-ups — 2026-12-13
+
+Base: tether-pool `origin/main` at `759f8589551cdbcba861f76636ebc153ec7a646c`
+(PR #1 merge). Work is on `codex/port-mango-connect-followups`; the primary
+`main` worktree was not changed.
+
+Both the initial fetch and completion-time fetch found mango-connect `main` at
+`4867ec1e4a13c7cb7c25dc4058351a32bf5eb2b0`. Its ancestor
+`3f9949c` is the monorepo import boundary. All three public commits after that
+boundary were cherry-picked in chronological order with `-x -Xsubtree=share`,
+without conflicts or manual code edits:
+
+| Public source commit | Ported commit | Original subject |
+| --- | --- | --- |
+| `a8453ff00495b03cbf84d5f8beb8904dc71c88a0` | `71da0ce` | fix(sub): list every received node in PROXY (full-scope gradient leak) |
+| `a0877f7ceb77fcd0fce9bc0d0aae6ea262708810` | `023b84f` | fix(sub): complete PROXY in the public full-scope mirror |
+| `4867ec1e4a13c7cb7c25dc4058351a32bf5eb2b0` | `b60b5a9` | fix(clients): follow FlClash upstream move to concord-net and new asset names |
+
+Verification against the fetched source tip used byte-for-byte comparisons and
+SHA-256 hashes. Each of the following is identical to its corresponding file in
+mango-connect `main` at `4867ec1`:
+
+- `share/src/clients.py` matches `src/clients.py`.
+- `share/src/render_public.py` matches `src/render_public.py`.
+- `share/tests/test_share.py` matches `tests/test_share.py`.
+
+The diff against the merge base contains only these three files and this
+progress section. The existing usage outbox, shared aliases, manifest version
+handling, `src/mango_shared` packaging, and root workflows are preserved.
+`share-deploy.yml` remains `workflow_dispatch` only. The public source history
+was fetched from GitHub; no local sub-share private history or second subtree
+import was used.
+
+Commands and results (fresh verification after all three cherry-picks):
+
+- `cd pool && python3 -m pytest -q`: **PASS, 998 tests** (Python 3.13.7).
+- `cd share && python3 -m unittest discover -s tests -v`: **PASS, 334 tests**.
+- `cd share && python3 tests/test_usage_outbox.py`: **PASS, 5 tests**.
+- `cd share/frontend && npm run typecheck`: **PASS**.
+- `cd share/frontend && npm test -- --run`: **PASS, 28 tests**.
+- `cd share/frontend && npm run build`: **PASS**; tracked static bundles unchanged.
+- `PYTHONPATH=shared python3 -m unittest discover -s shared/tests -v`:
+  **PASS, 10 tests**.
+- `python3 -m compileall -q pool share shared`: **PASS**.
+- `git diff --check origin/main...HEAD` and working-tree whitespace checks:
+  **PASS**.
+
+Local environment note: the default Python 3.14 interpreter lacked `httpx`, so
+its initial pool test command stopped during conftest imports before collecting
+tests. Re-running the full pool suite with the already installed Python 3.13.7
+environment passed; no dependencies or application behavior were changed.
+
+**Before this PR merges, do not deploy share from tether-pool: doing so would
+overwrite the fixes already running in production.** This task performs no
+production connection, deployment, workflow enablement, outbox activation, or
+log-bridge shutdown.
