@@ -13,4 +13,5 @@ logs/
 backups/
 public/
 rollback/
+owner-feed/
 .DS_Store

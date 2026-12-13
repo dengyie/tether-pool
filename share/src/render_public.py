@@ -20,6 +20,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ingress as _ingress
+import owner_feed as _owner_feed
 import render_rules as _rules
 import share_constants as _sh
 import store_io
@@ -156,10 +157,13 @@ def render_user(source_path: Path, share_nodes_path: Path, exclude_path: Path,
                 other_secrets: List[str],
                 pool_dead_path: Optional[Path] = None,
                 ingress_entries: Optional[List[Dict[str, Any]]] = None,
+                owner_feed_proxies: Optional[List[Dict[str, Any]]] = None,
+                owner_feed_config: Optional[_owner_feed.OwnerFeedConfig] = None,
                 config: Optional[RenderConfig] = None,
                 ) -> Dict[str, Any]:
     """Per-user render: substitute user credentials and enforce per-user leak gate."""
     cfg = config or current_config()
+    include_owner_only = (user.get('role') == 'admin')
     return _render(source_path, share_nodes_path, exclude_path, out_path,
                    meta_path,
                    user_credentials=user.get('credentials') or {},
@@ -168,9 +172,11 @@ def render_user(source_path: Path, share_nodes_path: Path, exclude_path: Path,
                    pool_dead_path=pool_dead_path,
                    user_name=str(user.get('username') or ''),
                    user_id=str(user.get('id') or ''),
-                   include_owner_only=(user.get('role') == 'admin'),
+                   include_owner_only=include_owner_only,
                    scope=cfg.scope,
                    ingress_entries=ingress_entries,
+                   owner_feed_proxies=(owner_feed_proxies if include_owner_only else None),
+                   owner_feed_config=(owner_feed_config if include_owner_only else None),
                    config=cfg)
 
 
@@ -181,7 +187,8 @@ def ensure_all_nodes_in_match_target(groups: List[Any], rules: List[Any],
 
     A node must not be "missing from PROXY" just because the source grouped it
     inside a gradient. Hidden names (synthetic relay hops = transport, not
-    user-selectable endpoints) stay out. Returns True when any group changed.
+    user-selectable endpoints; owner-feed nodes behind their dedicated hidden
+    group) stay out. Returns True when any group changed.
     """
     target = _match_target(rules or [])
     changed = False
@@ -326,9 +333,12 @@ def _apply_user_overlays_stage(
     cred_map: List[Dict[str, Any]],
     user_name: str,
     user_id: str,
+    include_owner_only: bool,
     ingress_entries: Optional[List[Dict[str, Any]]],
+    owner_feed_proxies: Optional[List[Dict[str, Any]]],
+    owner_feed_config: Optional[_owner_feed.OwnerFeedConfig],
     config: RenderConfig,
-) -> Tuple[List[Dict[str, Any]], Optional[List[Any]], Optional[List[Any]], int, bool, Optional[Dict[str, Any]]]:
+) -> Tuple[List[Dict[str, Any]], Optional[List[Any]], Optional[List[Any]], int, bool, Optional[Dict[str, Any]], set, Optional[Dict[str, Any]], Optional[str]]:
     if user_credentials is not None:
         _rules.substitute_credentials(picked, user_credentials, cred_map)
 
@@ -359,7 +369,43 @@ def _apply_user_overlays_stage(
         picked.extend(ingress_proxies.values())
         ingress_group = _ingress.build_group(list(ingress_proxies.keys()))
 
-    return picked, final_groups, final_rules, relay_dropped, relay_added, ingress_group
+    owner_feed_names: set = set()
+    owner_feed_group: Optional[Dict[str, Any]] = None
+    owner_feed_target: Optional[str] = None
+    if include_owner_only and user_credentials is not None and owner_feed_proxies:
+        eff_cfg = owner_feed_config or _owner_feed.load_config()
+        relay_group = SUBSCRIBER_RELAY_MESH_GROUP if (relay_added and not eff_cfg.direct) else None
+        existing_names = (
+            {p.get('name') for p in picked if isinstance(p, dict)}
+            | {g.get('name') for g in (final_groups or []) if isinstance(g, dict)}
+        )
+        added_proxies, owner_feed_group, owner_feed_target = _owner_feed.build_overlay(
+            owner_feed_proxies,
+            eff_cfg,
+            relay_group=relay_group,
+            existing_names=existing_names,
+        )
+        picked.extend(added_proxies)
+        owner_feed_names = {p['name'] for p in added_proxies}
+
+    if not include_owner_only:
+        blocked_servers = {
+            str(p.get('server') or '').strip()
+            for p in (owner_feed_proxies or [])
+            if isinstance(p, dict) and p.get('server')
+        }
+        for p in picked:
+            pname = str(p.get('name') or '')
+            if _rules._strip_prefix(pname).startswith('[owner]'):
+                raise ValueError('owner-only node survived render for non-admin recipient')
+            srv = str(p.get('server') or '').strip()
+            if srv and srv in blocked_servers:
+                raise ValueError('owner-feed server survived render for non-admin recipient')
+
+    return (
+        picked, final_groups, final_rules, relay_dropped, relay_added,
+        ingress_group, owner_feed_names, owner_feed_group, owner_feed_target,
+    )
 
 
 def _assemble_groups_and_rules_stage(
@@ -370,13 +416,19 @@ def _assemble_groups_and_rules_stage(
     scope: str,
     relay_added: bool,
     ingress_group: Optional[Dict[str, Any]],
+    owner_feed_names: set,
+    owner_feed_group: Optional[Dict[str, Any]],
+    owner_feed_target: Optional[str],
     has_user_creds: bool,
 ) -> Tuple[Optional[List[Any]], Optional[List[Any]]]:
     names = [p['name'] for p in picked]
     relay_hops = {SUBSCRIBER_RELAY_GROUP, SUBSCRIBER_RELAY_MESH_NAME}
     if scope != 'full':
         auto = dict(PUBLIC_GROUPS[1])
-        auto['proxies'] = [n for n in names if n not in relay_hops]
+        auto['proxies'] = [
+            n for n in names
+            if n not in relay_hops and n not in owner_feed_names
+        ]
         proxy_grp = dict(PUBLIC_GROUPS[0])
         proxy_grp['proxies'] = ['AUTO', 'DIRECT']
         final_groups = [proxy_grp, auto]
@@ -400,8 +452,13 @@ def _assemble_groups_and_rules_stage(
         _wire_group(relay_pool_group_for())
     if ingress_group is not None:
         _wire_group(ingress_group)
+    if owner_feed_group is not None:
+        _wire_group(owner_feed_group)
+    elif owner_feed_target:
+        _wire_target(owner_feed_target)
     ensure_all_nodes_in_match_target(
-        final_groups or [], final_rules or [], names, tuple(relay_hops))
+        final_groups or [], final_rules or [], names,
+        tuple(relay_hops | set(owner_feed_names)))
     if has_user_creds:
         final_rules = with_server_direct_rules(final_rules or [], picked)
     return final_groups, final_rules
@@ -437,6 +494,8 @@ def _render(source_path: Path, share_nodes_path: Path, exclude_path: Path,
             include_owner_only: bool = False,
             scope: str = 'whitelist',
             ingress_entries: Optional[List[Dict[str, Any]]] = None,
+            owner_feed_proxies: Optional[List[Dict[str, Any]]] = None,
+            owner_feed_config: Optional[_owner_feed.OwnerFeedConfig] = None,
             config: Optional[RenderConfig] = None,
             ) -> Dict[str, Any]:
     cfg = config or current_config(scope=scope)
@@ -460,13 +519,19 @@ def _render(source_path: Path, share_nodes_path: Path, exclude_path: Path,
         scope=cfg.scope, include_owner_only=include_owner_only,
         prefixes=cfg.owner_only_prefixes,
     )
-    picked, final_groups, final_rules, relay_dropped, relay_added, ingress_group = _apply_user_overlays_stage(
+    (
+        picked, final_groups, final_rules, relay_dropped, relay_added,
+        ingress_group, owner_feed_names, owner_feed_group, owner_feed_target,
+    ) = _apply_user_overlays_stage(
         picked, public_groups, public_rules,
         user_credentials=user_credentials,
         cred_map=cred_map or [],
         user_name=user_name,
         user_id=user_id,
+        include_owner_only=include_owner_only,
         ingress_entries=ingress_entries,
+        owner_feed_proxies=owner_feed_proxies,
+        owner_feed_config=owner_feed_config,
         config=cfg,
     )
     final_groups, final_rules = _assemble_groups_and_rules_stage(
@@ -474,6 +539,9 @@ def _render(source_path: Path, share_nodes_path: Path, exclude_path: Path,
         scope=cfg.scope,
         relay_added=relay_added,
         ingress_group=ingress_group,
+        owner_feed_names=owner_feed_names,
+        owner_feed_group=owner_feed_group,
+        owner_feed_target=owner_feed_target,
         has_user_creds=(user_credentials is not None),
     )
     body = _serialize_and_gate_stage(picked, final_groups, final_rules, other_secrets=other_secrets)
