@@ -78,8 +78,8 @@ tests/                 unittest suite
 ## Quick start
 
 ```bash
-git clone https://github.com/dengyie/mango-connect.git
-cd mango-connect
+git clone https://github.com/dengyie/tether-pool.git
+cd tether-pool/share
 
 export SHARE_STATE_DIR=$PWD            # tokens/users/logs live here
 export SHARE_CLASH_DIR=/path/to/clash  # expects airports/mango-clash.yaml
@@ -90,6 +90,10 @@ python3 src/server.py --listen 127.0.0.1 --port 2054
 # sign in at /login, then create users (and their tokens) from /admin;
 # standalone tokens: python3 src/tokens.py add <name>  (shown once)
 ```
+
+This service was originally published from `dengyie/mango-connect`; the current
+development and release entry point is the `share/` directory in the
+`dengyie/tether-pool` monorepo.
 
 Put it behind a TLS reverse proxy or a tunnel. The server only binds to
 loopback by default.

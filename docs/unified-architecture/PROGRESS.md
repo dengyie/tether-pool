@@ -356,8 +356,8 @@ already running in production.
   `.pyc`. macOS BSD tar does not implement the workflow's GNU `--sort=name`
   flag, so the local check used Python `tarfile` with the same source tree,
   exclusions, sorted paths, and root ownership; Ubuntu CI continues to use the
-  workflow's original GNU tar command. The staged tree imported all 26 modules
-  listed by `share/scripts/ci-deploy.sh`.
+  workflow's original GNU tar command. The staged tree imported all 25 modules
+  listed by `share/scripts/ci-deploy.sh` (corrected from the earlier record of 26).
 - Checked default behavior without changing runtime code: `SHARE_USAGE_OUTBOX`
   is disabled unless explicitly set to `1`; the renderer source is gateway
   `airports/mango-clash.yaml` and contains no pool `/v1/export/clash` source;
@@ -369,3 +369,60 @@ already running in production.
 - Added [SHARE_CUTOVER.md](SHARE_CUTOVER.md) with operator-only steps. It does
   not contain secret values and does not perform or authorize a deployment,
   workflow change, secret change, production connection, or repository archive.
+
+## Finish monorepo documentation closeout — 2026-12-14
+
+- Fetched `origin/main` at
+  `4b04b2e79ef9ae7f0ce24b798b794e773307b36d` and fetched
+  `mango-connect/main` at
+  `556adee6b3f85252a7b4f8d96ddc8a450f4b5f9b`. The upstream tip has no public
+  commits after the imported production version, so no additional cherry-picks
+  were needed.
+- Corrected the earlier release-package record: the staged import check in
+  `share/scripts/ci-deploy.sh` lists **25 modules**, not 26. This is a correction
+  to the previous progress entry; the deployment script itself was not changed.
+- Clarified `SHARE_CUTOVER.md`: one `workflow_dispatch` starts verification and
+  deployment, with deploy waiting on `needs: verify`; rollback now explicitly
+  re-enables mango-connect Deploy and manually dispatches Deploy on its `main`
+  (unarchive first if necessary). The document also records that the production
+  receiver `/personal/sub-share/ci/ci-deploy.sh` is outside the release package
+  and that the monorepo `share/scripts/ci-deploy.sh` must not be installed by
+  hand without separate review.
+- Updated `share/README.md` Quick start to clone `dengyie/tether-pool` and run
+  from `share/`, while retaining the historical `dengyie/mango-connect` note.
+  Added `OBSIDIAN_统一仓库章节草稿.md` for user review; the Obsidian vault was
+  not modified.
+
+The following work remains with the operator or another repository and is not
+performed by Codex in this repository:
+
+- Configure the `production` secrets for tether-pool.
+- Disable mango-connect Deploy first, then manually dispatch share deployment
+  from tether-pool, check service status and public `/login`, and archive
+  mango-connect only after the new service is healthy.
+- Keep `SHARE_USAGE_OUTBOX` disabled by default. Before disabling the existing
+  log bridge, production must show 48 consecutive hours of successful
+  reconciliation; that operational check is outside this task.
+- Implement the Gateway NodeExport API in the gateway repository; it is not
+  implemented here.
+- Pool automatic deployment remains out of scope for this D8 round.
+- Grafana dashboards remain outside Phase 4 and are not added here.
+- Have the user review the Obsidian chapter draft before updating the Obsidian
+  source note.
+
+Verification for this documentation-only closeout:
+
+- `cd pool && python3 -m pytest -q` — **PASS, 998 tests**.
+- `cd share && python3 -m unittest discover -s tests -v` — **PASS, 354 tests**.
+- `cd share && python3 tests/test_usage_outbox.py` — **PASS, 5 tests**.
+- `cd share/frontend && npm run typecheck` — **PASS**.
+- `cd share/frontend && npm test -- --run` — **PASS, 28 tests**.
+- `cd share/frontend && npm run build` — **PASS**; run separately from the
+  share unittest suite.
+- `PYTHONPATH=shared python3 -m unittest discover -s shared/tests -v` —
+  **PASS, 10 tests**.
+- `python3 -m compileall -q pool share shared` — **PASS**.
+- `git diff --check` — **PASS**.
+
+No runtime code, tests, workflows, secrets, production state, deployment, or
+Obsidian note was changed by this closeout.
