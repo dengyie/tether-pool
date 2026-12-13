@@ -12,7 +12,7 @@ Updated: 2026-12-13 (Asia/Singapore)
 
 ## Phase 1 — monorepo physical merge and contracts
 
-Status: in progress.
+Status: implemented and verified.
 
 Completed:
 
@@ -24,17 +24,20 @@ Completed:
 Commands and results:
 
 - `python3 -m unittest discover -s share/tests -v` from `share/`: **PASS, 320 tests**.
-- `pytest -q` from `pool/`: **blocked before collection** because the current Python environment lacks `pydantic`; pool dependencies are listed in `pool/requirements.txt` and will be installed for the next verification run.
-- Contract YAML parsing and workflow checks: pending until workflow files are added.
+- `pytest -q` from `pool/`: **PASS, 995 tests**.
+- `python3 -m unittest discover -s tests -v` from `share/`: **PASS, 328 tests**.
+- `npm run typecheck`, `npm test -- --run`, and `npm run build` from `share/frontend/`: **PASS**; frontend tests: 28 passed.
+- Contract/workflow YAML parsing and release-layout checks: **PASS**.
 
 Differences and unresolved items:
 
 - The source architecture document's Phase 1 move and public-history import are separate commits so the subtree command has a clean working tree.
 - The root plan file is tracked in the first structural commit; it is process documentation and does not alter runtime behavior.
+- The frontend test harness adds a jsdom origin/storage fallback for Node 26; production browser code is unchanged.
 
 ## Phase 2 — share usage outbox
 
-Status: implemented, pending full-suite verification.
+Status: implemented and verified.
 
 Completed:
 
@@ -57,7 +60,7 @@ period. Legacy lines without an identity keep the existing bridge behavior.
 
 ## Phase 3 — shared imports and manifest versioning
 
-Status: implemented, pending full-suite verification.
+Status: implemented and verified.
 
 Completed:
 
@@ -78,6 +81,7 @@ Commands and results:
 - `PYTHONPATH=src python3 -m unittest discover -s tests -p test_ingress.py -v`: **PASS, 29 tests**.
 - `PYTHONPATH=src python3 -m unittest discover -s tests -p test_backbone_wiring.py -v`: **PASS, 6 tests**.
 - Cross-service alias comparison script: **PASS**.
+- Full pool/share/frontend verification is recorded under Phase 1 and Phase 4 below.
 
 Differences and unresolved items:
 
@@ -87,7 +91,7 @@ Differences and unresolved items:
 
 ## Phase 4 — health vocabulary
 
-Status: implemented, pending final verification. Scope is limited to
+Status: implemented and verified. Scope is limited to
 `shared/mango_shared/health_map.py` and documentation; no Grafana dashboard or
 runtime state-machine wiring is planned.
 
@@ -99,6 +103,16 @@ Completed:
   display paths.
 - Added pure unit coverage for every documented state and unknown-state
   behavior. The map is not imported by either service runtime state machine.
+
+Final verification:
+
+- `python3 -m pytest -q` from `pool/`: **PASS, 995 tests**.
+- `python3 -m unittest discover -s tests -v` from `share/`: **PASS, 328 tests**.
+- `npm run typecheck` from `share/frontend/`: **PASS**.
+- `npm test -- --run` from `share/frontend/`: **PASS, 28 tests**.
+- `npm run build` from `share/frontend/`: **PASS**; committed static output unchanged.
+- `PYTHONPATH=shared python3 -m unittest discover -s shared/tests -v`: **PASS, 10 tests**.
+- `python3 -m compileall -q pool share shared`: **PASS**.
 
 ## Human release steps after review
 
