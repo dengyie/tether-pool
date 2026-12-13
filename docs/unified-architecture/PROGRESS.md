@@ -57,7 +57,33 @@ period. Legacy lines without an identity keep the existing bridge behavior.
 
 ## Phase 3 — shared imports and manifest versioning
 
-Status: not started.
+Status: implemented, pending full-suite verification.
+
+Completed:
+
+- Pool compatibility exports now use `mango_shared.region` when the monorepo
+  package is present; existing `core.storage_base` imports remain stable.
+- Share ingress uses the same shared region vocabulary and records the optional
+  `X-Contract-Version` response header.
+- Pool emits `X-Contract-Version: ingress-manifest.v1` on the public manifest.
+- Share performs one best-effort manifest probe at startup when ingress is
+  enabled. Failures are logged and do not prevent the HTTP server from starting.
+- The guarded share packaging workflow places `mango_shared` under deployed
+  `src/` without changing the archive's top-level layout. Gateway NodeExport
+  API work remains outside this repository.
+
+Commands and results:
+
+- `python3 -m pytest -q tests/test_backbone_entries.py tests/test_api_split_modules.py`: **PASS, 20 tests**.
+- `PYTHONPATH=src python3 -m unittest discover -s tests -p test_ingress.py -v`: **PASS, 29 tests**.
+- `PYTHONPATH=src python3 -m unittest discover -s tests -p test_backbone_wiring.py -v`: **PASS, 6 tests**.
+- Cross-service alias comparison script: **PASS**.
+
+Differences and unresolved items:
+
+- Existing share deploy archives do not contain a top-level `shared/` directory;
+  the workflow transforms the pure package into `src/mango_shared` for the
+  receiver's stable import path. No gateway export API is implemented here.
 
 ## Phase 4 — health vocabulary
 

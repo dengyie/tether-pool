@@ -99,7 +99,7 @@ for p in sorted(pathlib.Path(sys.argv[1]).rglob("*.py")):
   # Import the whole module graph from the STAGED tree with production env.
   ( cd "$work/new/src" && SHARE_STATE_DIR="$STATE" PYTHONDONTWRITEBYTECODE=1 "$PYTHON" -c '
 import sys; sys.path.insert(0, ".")
-for m in ("share_constants", "store_io", "state_backup", "auth", "traffic_ingest",
+for m in ("mango_shared", "share_constants", "store_io", "state_backup", "auth", "traffic_ingest",
           "users_cli", "users", "tokens", "notify", "usage_stats", "relay_usage",
           "format_converters", "converters", "render_rules", "render_public",
           "ingress", "node_pool", "clients", "sync_exclude", "gateway_probe",

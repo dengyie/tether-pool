@@ -18,6 +18,7 @@ from urllib.parse import parse_qs, urlsplit
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import clients
 import gateway_probe
+import ingress
 import pages  # noqa: F401 - re-exported for tests & dynamic handler lookup
 import share_constants as const
 import usage_outbox
@@ -90,6 +91,31 @@ def _usage_outbox_loop() -> None:
 def start_usage_outbox_worker() -> None:
     if usage_outbox.enabled():
         threading.Thread(target=_usage_outbox_loop, name='usage-outbox', daemon=True).start()
+
+
+def probe_manifest_at_startup() -> None:
+    """Best-effort one-time manifest probe; never blocks service startup."""
+    cfg = ingress.load_config()
+    if not cfg.share_backbone_ingress:
+        return
+    try:
+        cfg.share_backbone_state_dir = STATE.paths['state'] / 'backbone'
+        entries, status, reason = ingress.fetch_manifest(cfg)
+        version = cfg.last_contract_version or 'missing'
+        if status == 'unavailable':
+            print(
+                f'mango-share WARN backbone manifest startup probe failed '
+                f'({reason}); continuing without ingress entries',
+                flush=True,
+            )
+        else:
+            print(
+                f'mango-share backbone manifest startup probe: '
+                f'{len(entries)} entries status={status} contract={version}',
+                flush=True,
+            )
+    except Exception as exc:  # noqa: BLE001 - startup must remain available
+        print(f'mango-share WARN backbone manifest startup probe error: {exc!r}', flush=True)
 
 
 class Handler(SubRoutesMixin, MemberRoutesMixin, AdminRoutesMixin, BaseShareHandler):
@@ -256,6 +282,8 @@ def main() -> int:
         print(f'mango-share ready: {meta.get("node_count")} nodes sha={meta.get("sha256", "")[:12]}', flush=True)
     except Exception as e:
         print(f'mango-share WARN initial render failed: {e}', flush=True)
+
+    probe_manifest_at_startup()
 
     if os.environ.get('SHARE_NODE_POOL', '1') != '0':
         start_pool_worker()

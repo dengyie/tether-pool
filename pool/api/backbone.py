@@ -17,7 +17,7 @@ Auth contract (deliberately stricter than the legacy read fail-open):
 
 from typing import Callable, Dict
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
 
 from core.auth_utils import secret_eq
 from core.backbone_models import (
@@ -180,7 +180,11 @@ def build_router(
         response_model=list[PublicBackboneEntry],
         dependencies=[Depends(require_manifest)],
     )
-    def public_entries(limit: int = Query(100, ge=1, le=MAX_ENTRY_LIST_LIMIT)):
+    def public_entries(
+        response: Response,
+        limit: int = Query(100, ge=1, le=MAX_ENTRY_LIST_LIMIT),
+    ):
+        response.headers["X-Contract-Version"] = "ingress-manifest.v1"
         return get_storage().list_public_entries(limit=limit)
 
     return router

@@ -10,8 +10,10 @@ import base64
 import binascii
 import hashlib
 import json
+import logging
 import os
 import re
+import sys
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -20,6 +22,18 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from share_constants import state_dir
 import store_io
+
+_SHARED_ROOT = Path(__file__).resolve().parents[2] / "shared"
+if _SHARED_ROOT.is_dir() and str(_SHARED_ROOT) not in sys.path:
+    sys.path.insert(0, str(_SHARED_ROOT))
+try:
+    from mango_shared.region import canonical_region
+except ImportError:  # deployed legacy share tarballs have no monorepo sibling
+    def canonical_region(value: Optional[str]) -> str:
+        return (value or "").strip().lower()
+
+
+LOGGER = logging.getLogger("mango-share.ingress")
 
 try:  # imported as package (src.ingress) during tests
     from .users import _node_uuid
@@ -46,6 +60,7 @@ class BackboneConfig:
     share_backbone_state_dir: Path = Path("backbone")
     share_backbone_ttl: int = 300
     share_backbone_timeout: float = 5.0
+    last_contract_version: str = ""
 
 
 def _env_number(env: Dict[str, str], key: str, default, cast, low, high):
@@ -180,6 +195,26 @@ def _write_cache(state_path: Path, entries: List[Dict[str, Any]], now_epoch: flo
         mode=0o640, preserve_owner=True, fsync=False, prefix=".ingress-")
 
 
+def _record_contract_version(response: Any, cfg: BackboneConfig) -> None:
+    """Inspect the optional response header without coupling to urllib types."""
+    response_headers = getattr(response, "headers", None)
+    contract_version = ""
+    if response_headers is not None:
+        getter = getattr(response_headers, "get", None)
+        if callable(getter):
+            contract_version = str(getter("X-Contract-Version", "") or "").strip()
+    if not contract_version:
+        getheader = getattr(response, "getheader", None)
+        if callable(getheader):
+            contract_version = str(getheader("X-Contract-Version", "") or "").strip()
+    if contract_version:
+        cfg.last_contract_version = contract_version
+        if contract_version != "ingress-manifest.v1":
+            LOGGER.warning("backbone manifest has unknown contract version %r", contract_version)
+        else:
+            LOGGER.info("backbone manifest contract=%s", contract_version)
+
+
 def fetch_manifest(
     cfg: BackboneConfig,
     now: Optional[float] = None,
@@ -216,6 +251,7 @@ def fetch_manifest(
             request = urllib.request.Request(url, headers=headers)
             with urllib.request.urlopen(request, timeout=cfg.share_backbone_timeout) as response:
                 raw = response.read(_MAX_MANIFEST_BYTES + 1)
+                _record_contract_version(response, cfg)
         else:
             response = urlopen(url, headers=headers, timeout=cfg.share_backbone_timeout)
             try:
@@ -223,6 +259,7 @@ def fetch_manifest(
                     raw = response.read(_MAX_MANIFEST_BYTES + 1)
                 except TypeError:
                     raw = response.read()
+                _record_contract_version(response, cfg)
             finally:
                 close_fn = getattr(response, "close", None)
                 if callable(close_fn):
@@ -275,7 +312,9 @@ def build_proxies(
 
     for entry in entries:
         entry_id = entry["entry_id"]
-        region = entry.get("region") or entry_id
+        # Keep the display label supplied by pool, but run the fallback through
+        # the shared vocabulary so both services agree on alias semantics.
+        region = entry.get("region") or canonical_region(entry_id)
         protocol = entry["protocol"]
         server = entry["server"]
         port = entry["port"]

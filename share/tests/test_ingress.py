@@ -35,8 +35,9 @@ def _write_cache(path: Path, entries, fetched_epoch: float) -> None:
 
 
 class _FakeResponse:
-    def __init__(self, payload):
+    def __init__(self, payload, headers=None):
         self._payload = payload
+        self.headers = headers or {}
 
     def read(self):
         if isinstance(self._payload, bytes):
@@ -44,12 +45,12 @@ class _FakeResponse:
         return json.dumps(self._payload).encode('utf-8')
 
 
-def _make_urlopen(payload, calls):
+def _make_urlopen(payload, calls, response_headers=None):
     def _open(url, headers=None, timeout=None):
         calls.append({'url': url, 'headers': headers, 'timeout': timeout})
         if isinstance(payload, Exception):
             raise payload
-        return _FakeResponse(payload)
+        return _FakeResponse(payload, headers=response_headers)
 
     return _open
 
@@ -106,6 +107,22 @@ class FetchManifestTests(unittest.TestCase):
         self.assertIn('Bearer tok', calls[0]['headers']['Authorization'])
         self.assertEqual(calls[0]['timeout'], 5.0)
         self.assertIn('/v1/backbone/entries', calls[0]['url'])
+
+    def test_contract_version_header_is_recorded_without_changing_payload(self):
+        cfg = _cfg(self.dir)
+        entries, status, _ = ingress.fetch_manifest(
+            cfg, now=1000.0,
+            urlopen=_make_urlopen([VLESS], [], response_headers={'X-Contract-Version': 'ingress-manifest.v1'}),
+        )
+        self.assertEqual(status, 'fresh')
+        self.assertEqual(entries, [VLESS])
+        self.assertEqual(cfg.last_contract_version, 'ingress-manifest.v1')
+
+    def test_shared_region_aliases_are_used_for_entry_id_fallback(self):
+        self.assertEqual(ingress.canonical_region('USA'), 'us')
+        self.assertEqual(ingress.canonical_region('Hong_Kong'), 'hk')
+        proxies = ingress.build_proxies([dict(HY2, region='', entry_id='Hong_Kong')], {'id': 'u-1'})
+        self.assertIn('[入口] hk-Hong_Kong', proxies)
 
     def test_invalid_entries_dropped(self):
         bad = [

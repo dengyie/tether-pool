@@ -6,8 +6,10 @@ import sqlite3
 import json
 import os
 import logging
+import sys
 import threading
 import time
+from pathlib import Path
 from typing import List, Optional, Dict, Tuple, Any
 from datetime import datetime, timedelta
 from contextlib import contextmanager
@@ -125,6 +127,29 @@ def regions_match(requested: Optional[str], actual: Optional[str]) -> bool:
     if req == "us" and act in _US_SUBREGIONS:
         return True
     return False
+
+
+# The monorepo test and development paths expose ``shared/`` directly.  A
+# deployed pool release still contains only the historical ``pool/`` tree, so
+# retain these definitions as a compatibility fallback until the deploy
+# receiver ships the shared package alongside the service.  When the shared
+# package is available it is authoritative, and these names remain exported
+# from ``core.storage_base`` for existing pool callers.
+_shared_root = Path(__file__).resolve().parents[2] / "shared"
+if _shared_root.is_dir() and str(_shared_root) not in sys.path:
+    sys.path.insert(0, str(_shared_root))
+try:
+    from mango_shared.region import (  # type: ignore[no-redef]
+        REGION_ALIASES as _SHARED_REGION_ALIASES,
+        canonical_region as _shared_canonical_region,
+        regions_match as _shared_regions_match,
+    )
+except ImportError:
+    pass
+else:
+    REGION_ALIASES = _SHARED_REGION_ALIASES
+    canonical_region = _shared_canonical_region
+    regions_match = _shared_regions_match
 
 class StorageBase:
     """存储基座: 连接管理 / IMMEDIATE 事务 / 建表迁移 / 行映射。"""

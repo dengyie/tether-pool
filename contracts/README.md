@@ -4,6 +4,12 @@ These schemas record the interfaces that already exist between the independently
 running pool and share services. They are descriptive in Phase 1; they do not
 change runtime behavior.
 
+The pool manifest response includes `X-Contract-Version:
+ingress-manifest.v1`. Share records and logs that header during its one-time
+startup probe when Backbone ingress is enabled. A missing or unknown header is
+diagnostic; the probe does not block startup and the existing stale-cache
+behavior remains in force.
+
 - `ingress-manifest.v1.yaml`: pool public entry list consumed by share.
 - `traffic-ingest.v1.yaml`: node-agent and relay reports consumed by share.
 - `usage-push.v1.yaml`: pool usage ledger endpoint used by the existing bridge

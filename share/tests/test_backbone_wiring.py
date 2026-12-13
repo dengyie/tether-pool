@@ -10,9 +10,12 @@ Reuses AccountHarness (real HTTP server, isolated SHARE_STATE_DIR).
 """
 
 import json
+import io
 import os
 import re
 import unittest
+from contextlib import redirect_stdout
+from unittest.mock import patch
 
 from test_share import AccountHarness
 
@@ -97,6 +100,19 @@ class BackboneIngressPilotTests(AccountHarness):
         self._orig = ingress.fetch_manifest
         ingress.fetch_manifest = lambda cfg, **kw: ([dict(self.ENTRY)], 'fresh', 'test')
         self.addCleanup(lambda: setattr(ingress, 'fetch_manifest', self._orig))
+
+    def test_startup_manifest_probe_failure_is_non_blocking(self):
+        import ingress
+        import server as srv
+
+        os.environ['SHARE_BACKBONE_INGRESS'] = '1'
+        os.environ['SHARE_BACKBONE_API_BASE'] = 'http://127.0.0.1:1'
+        output = io.StringIO()
+        with patch.object(ingress, 'fetch_manifest', return_value=([], 'unavailable', 'error:timeout')):
+            with redirect_stdout(output):
+                srv.probe_manifest_at_startup()
+        self.assertIn('startup probe failed', output.getvalue())
+        self.assertIn('continuing without ingress entries', output.getvalue())
 
     def test_pilot_user_gets_entry_nodes_and_others_do_not(self):
         self._patch_manifest()

@@ -32,9 +32,12 @@ jobs:
       - name: Package release
         run: |
           set -euo pipefail
+          # Include the pure shared package inside src/ for the deployed
+          # service while preserving the historical archive layout.
           tar -czf release.tar.gz --owner=0 --group=0 --sort=name \
             --exclude='__pycache__' --exclude='*.pyc' \
-            -C share src scripts assets/brand
+            -C share src scripts assets/brand \
+            -C shared --transform='s,^mango_shared,src/mango_shared,' mango_shared
           echo "release $(stat -c %s release.tar.gz) bytes, $(tar -tzf release.tar.gz | wc -l) entries"
       - name: Configure SSH
         env:

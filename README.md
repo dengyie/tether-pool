@@ -11,6 +11,10 @@ independently deployed services that share documented contracts:
   gateway interfaces.
 - `shared/` contains small, pure Python helpers. It is not a third service.
 
+The share release workflow packages `shared/mango_shared` inside the deployed
+`src/` tree, while the archive keeps the historical top-level `assets/`,
+`scripts/`, and `src/` directories.
+
 The two processes keep separate credentials, state, release cadence, and
 failure domains. Share continues to read the gateway export at
 `/personal/clash/airports/mango-clash.yaml`; it does not use pool's

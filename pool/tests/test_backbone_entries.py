@@ -171,6 +171,7 @@ def test_health_report_does_not_enable_disabled_entry(monkeypatch):
     # manifest excludes disabled entries even when healthy
     r = c.get("/v1/backbone/entries", headers=headers)
     assert r.status_code == 200
+    assert r.headers["X-Contract-Version"] == "ingress-manifest.v1"
     assert r.json() == []
 
     # enable via full PUT preserves health (same config)
