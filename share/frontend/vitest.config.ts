@@ -6,5 +6,13 @@ export default defineConfig({
   test: {
     environment: 'jsdom',
     globals: true,
+    environmentOptions: {
+      jsdom: {
+        // jsdom disables origin-scoped storage for its default opaque origin.
+        // A stable local origin keeps ThemeToggle and the test cleanup hook
+        // compatible across supported Node versions.
+        url: 'http://localhost:4173/',
+      },
+    },
   },
 });

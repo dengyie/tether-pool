@@ -6,6 +6,33 @@ const noop = () => undefined;
 
 function installPolyfills(): void {
   if (typeof window !== "undefined") {
+    // Node 26 can expose jsdom's opaque-origin storage as an absent global
+    // even when the environment URL is configured. Keep the test harness
+    // usable on that runtime while leaving browser production code untouched.
+    if (typeof window.localStorage === "undefined") {
+      const values = new Map<string, string>();
+      const storage: Storage = {
+        get length() {
+          return values.size;
+        },
+        clear: () => values.clear(),
+        getItem: (key: string) => values.get(key) ?? null,
+        key: (index: number) => Array.from(values.keys())[index] ?? null,
+        removeItem: (key: string) => values.delete(key),
+        setItem: (key: string, value: string) => values.set(key, String(value)),
+      };
+      Object.defineProperty(window, "localStorage", {
+        configurable: true,
+        value: storage,
+      });
+    }
+    if (typeof globalThis.localStorage === "undefined") {
+      Object.defineProperty(globalThis, "localStorage", {
+        configurable: true,
+        value: window.localStorage,
+      });
+    }
+
     if (typeof window.matchMedia !== "function") {
       Object.defineProperty(window, "matchMedia", {
         writable: true,
