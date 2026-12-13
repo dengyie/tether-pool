@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sys
 import threading
 import time
@@ -13,6 +14,7 @@ from typing import Dict, Optional, Tuple
 import gateway_probe
 import ingress
 import node_pool
+import owner_feed
 import render_public
 import share_constants as const
 import users
@@ -34,6 +36,10 @@ class ShareState:
         self._ingress_memo_lock = threading.Lock()
         self._ingress_memo: tuple = (0.0, None)  # (expires_at, entries|None)
         self._ingress_inflight: Optional[threading.Event] = None
+        self._owner_feed_memo_lock = threading.Lock()
+        self._owner_feed_memo: tuple = (0.0, None)  # (expires_at, proxies|None)
+        self._owner_feed_memo_key: tuple = ()
+        self._owner_feed_inflight: Optional[threading.Event] = None
         # Landing-page region badges cached by out (mtime_ns, size).
         self._regions_lock = threading.Lock()
         self._regions_cache: Tuple[Optional[tuple], list] = (None, [])
@@ -164,6 +170,57 @@ class ShareState:
         print(f'backbone ingress: no entries ({status}: {reason})', flush=True)
         return None
 
+    def owner_feed_enabled_for(self, user: Optional[dict]) -> bool:
+        """True only for active admins when SHARE_OWNER_FEED_URLS is set."""
+        if not user or user.get('role') != 'admin':
+            return False
+        return bool(owner_feed.load_config().urls)
+
+    def _owner_feed_proxies(
+        self, user: dict,
+    ) -> Tuple[Optional[list], Optional[owner_feed.OwnerFeedConfig]]:
+        """Remote owner-only feed proxies for an admin user, or (None, None)."""
+        if not self.owner_feed_enabled_for(user):
+            return None, None
+        cfg = owner_feed.load_config()
+        memo_key = (tuple(cfg.urls), cfg.exposed_name, cfg.direct, cfg.ttl, cfg.stale_max)
+        now = time.time()
+        with self._owner_feed_memo_lock:
+            expires, memo = self._owner_feed_memo
+            if now < expires and self._owner_feed_memo_key == memo_key:
+                return memo, cfg
+            leader_event = self._owner_feed_inflight
+            is_leader = leader_event is None
+            if is_leader:
+                leader_event = threading.Event()
+                self._owner_feed_inflight = leader_event
+        if not is_leader:
+            leader_event.wait(min(cfg.timeout * max(1, len(cfg.urls)) + 1.0, 35.0))
+            with self._owner_feed_memo_lock:
+                if self._owner_feed_memo_key == memo_key:
+                    return self._owner_feed_memo[1], cfg
+            return None, cfg
+        proxies: list = []
+        status, reason = 'unavailable', 'error:exception'
+        try:
+            if not os.environ.get('SHARE_OWNER_FEED_STATE_DIR'):
+                cfg.state_dir = self.paths['state'] / 'owner-feed'
+            proxies, status, reason = owner_feed.fetch_feed(cfg)
+        finally:
+            now = time.time()
+            with self._owner_feed_memo_lock:
+                ttl_wait = cfg.ttl if (proxies and status == 'fresh') else min(120, cfg.ttl)
+                self._owner_feed_memo = (now + ttl_wait, proxies or None)
+                self._owner_feed_memo_key = memo_key
+                self._owner_feed_inflight = None
+            leader_event.set()
+        if proxies:
+            if status == 'stale':
+                print(f'owner feed: serving stale cache ({reason})', flush=True)
+            return proxies, cfg
+        print(f'owner feed: no proxies ({status}: {reason})', flush=True)
+        return None, cfg
+
     def ensure_user_fresh(self, user: dict) -> tuple:
         """Render (or reuse) the per-user YAML; returns (path, sha256).
         Fingerprint covers every render input plus the user's own
@@ -174,11 +231,14 @@ class ShareState:
         cred_map = self._node_cred_map()
         ingress_entries = self._ingress_entries(user)
         ingress_digest = ingress.manifest_digest(ingress_entries) if ingress_entries else ''
+        owner_proxies, owner_cfg = self._owner_feed_proxies(user)
+        owner_digest = owner_feed.feed_digest(owner_proxies) if owner_proxies else ''
+        owner_fp = owner_cfg.fingerprint() if (owner_cfg and owner_proxies) else {}
         h = hashlib.sha256()
         self._hash_inputs(h)
         h.update(hashlib.sha256(
             json.dumps({'c': creds, 'm': cred_map, 'r': user.get('role'),
-                        'i': ingress_digest},
+                        'i': ingress_digest, 'o': owner_digest, 'of': owner_fp},
                        sort_keys=True,
                        ensure_ascii=False).encode('utf-8')).digest())
         sha_in = h.hexdigest()
@@ -199,7 +259,9 @@ class ShareState:
                 self.paths['exclude'], out_path, None,
                 user=user, cred_map=cred_map, other_secrets=other_secrets,
                 pool_dead_path=self.paths['pool_dead'],
-                ingress_entries=ingress_entries)
+                ingress_entries=ingress_entries,
+                owner_feed_proxies=owner_proxies,
+                owner_feed_config=owner_cfg)
             self.user_renders[uid] = (sha_in, meta['sha256'])
             return out_path, meta['sha256']
 
@@ -218,12 +280,15 @@ class ShareState:
             stale = True
         body_path = self.paths['out']
         if user is not None and (
-                per_user_yaml or render_public.SUBSCRIBER_RELAY or self.ingress_pilot(user)):
+                per_user_yaml or render_public.SUBSCRIBER_RELAY
+                or self.ingress_pilot(user)
+                or self.owner_feed_enabled_for(user)):
             try:
                 cred_map = self._node_cred_map()
                 user_creds = user.get('credentials') or {}
                 provisioned = (
                     self.ingress_pilot(user)
+                    or self.owner_feed_enabled_for(user)
                     or render_public.SUBSCRIBER_RELAY
                     or (bool(cred_map) and any(
                         isinstance(m, dict) and str(m.get('key')) in user_creds

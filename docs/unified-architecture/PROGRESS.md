@@ -159,3 +159,174 @@ in the gateway repository.
 - Shared region import failures in `share/src/ingress.py` now emit an explicit
   warning before using the legacy fallback. A release-layout test confirms
   archives containing `src/mango_shared` import `mango_shared.region`.
+
+
+## Port public mango-connect follow-ups — 2026-12-13
+
+Base: tether-pool `origin/main` at `759f8589551cdbcba861f76636ebc153ec7a646c`
+(PR #1 merge). Work is on `codex/port-mango-connect-followups`; the primary
+`main` worktree was not changed.
+
+Both the initial fetch and completion-time fetch found mango-connect `main` at
+`4867ec1e4a13c7cb7c25dc4058351a32bf5eb2b0`. Its ancestor
+`3f9949c` is the monorepo import boundary. All three public commits after that
+boundary were cherry-picked in chronological order with `-x -Xsubtree=share`,
+without conflicts or manual code edits:
+
+| Public source commit | Ported commit | Original subject |
+| --- | --- | --- |
+| `a8453ff00495b03cbf84d5f8beb8904dc71c88a0` | `71da0ce` | fix(sub): list every received node in PROXY (full-scope gradient leak) |
+| `a0877f7ceb77fcd0fce9bc0d0aae6ea262708810` | `023b84f` | fix(sub): complete PROXY in the public full-scope mirror |
+| `4867ec1e4a13c7cb7c25dc4058351a32bf5eb2b0` | `b60b5a9` | fix(clients): follow FlClash upstream move to concord-net and new asset names |
+
+Verification against the fetched source tip used byte-for-byte comparisons and
+SHA-256 hashes. Each of the following is identical to its corresponding file in
+mango-connect `main` at `4867ec1`:
+
+- `share/src/clients.py` matches `src/clients.py`.
+- `share/src/render_public.py` matches `src/render_public.py`.
+- `share/tests/test_share.py` matches `tests/test_share.py`.
+
+The diff against the merge base contains only these three files and this
+progress section. The existing usage outbox, shared aliases, manifest version
+handling, `src/mango_shared` packaging, and root workflows are preserved.
+`share-deploy.yml` remains `workflow_dispatch` only. The public source history
+was fetched from GitHub; no local sub-share private history or second subtree
+import was used.
+
+Commands and results (fresh verification after all three cherry-picks):
+
+- `cd pool && python3 -m pytest -q`: **PASS, 998 tests** (Python 3.13.7).
+- `cd share && python3 -m unittest discover -s tests -v`: **PASS, 334 tests**.
+- `cd share && python3 tests/test_usage_outbox.py`: **PASS, 5 tests**.
+- `cd share/frontend && npm run typecheck`: **PASS**.
+- `cd share/frontend && npm test -- --run`: **PASS, 28 tests**.
+- `cd share/frontend && npm run build`: **PASS**; tracked static bundles unchanged.
+- `PYTHONPATH=shared python3 -m unittest discover -s shared/tests -v`:
+  **PASS, 10 tests**.
+- `python3 -m compileall -q pool share shared`: **PASS**.
+- `git diff --check origin/main...HEAD` and working-tree whitespace checks:
+  **PASS**.
+
+Local environment note: the default Python 3.14 interpreter lacked `httpx`, so
+its initial pool test command stopped during conftest imports before collecting
+tests. Re-running the full pool suite with the already installed Python 3.13.7
+environment passed; no dependencies or application behavior were changed.
+
+**Before this PR merges, do not deploy share from tether-pool: doing so would
+overwrite the fixes already running in production.** This task performs no
+production connection, deployment, workflow enablement, outbox activation, or
+log-bridge shutdown.
+
+
+## Port admin owner feed from mango-connect — 2026-12-13
+
+- Updated `mango-connect/main` at completion: `b48f4d3bce0dbb4dd4a6820545260922b060f36a`.
+  It is the only public commit after the previous imported tip `4867ec1`.
+- Confirmed PR #2 still targeted `main`, remained open, and was at the expected
+  head `9292c0edb1c8068ae624ca97ce73e4e482b7f4b3` before the update.
+- Cherry-picked `b48f4d3bce0dbb4dd4a6820545260922b060f36a` onto the existing
+  `codex/port-mango-connect-followups` branch as `e31bc86`, using
+  `git cherry-pick -x -Xsubtree=share`. It applied without conflict. The
+  resulting `share/scripts/ci-deploy.sh` keeps both `mango_shared` (from the
+  monorepo package check) and `owner_feed` (from the imported commit) in its
+  staged module import list; the Share Deploy workflow still packages
+  `shared/mango_shared` into `src/mango_shared`.
+- All nine files changed by the source commit were compared to the fetched
+  source tip. `owner_feed.py`, owner-feed tests, `render_public.py`,
+  `render_rules.py`, `share_state.py`, `clients.py`, and `test_share.py` are
+  byte-for-byte identical to mango-connect `main`. `.gitignore`, `README.md`,
+  and `scripts/bootstrap.sh` are also identical.
+- Compared all 174 source files that exist in both mango-connect and `share/`:
+  166 are identical. The eight differences are pre-existing monorepo changes:
+  `share/scripts/ci-deploy.sh` (keeps `mango_shared` alongside `owner_feed`),
+  `share/src/ingress.py` (shared region import and manifest contract-version
+  handling), `share/src/server.py` (usage outbox and non-blocking manifest
+  probe), `share/src/traffic_ingest.py` (opt-in usage outbox identity and
+  enqueue hook), `share/tests/test_backbone_wiring.py` and
+  `share/tests/test_ingress.py` (monorepo regressions), and
+  `share/frontend/src/__tests__/setup.ts` plus `share/frontend/vitest.config.ts`
+  (Node 26/jsdom storage compatibility). None of these was changed by this
+  port except the deployment import list. Mango-connect's two
+  `.github/workflows/` files are intentionally not copied into the monorepo.
+- Confirmed root `.github/workflows/pool-ci.yml`, `share-ci.yml`, and
+  `share-deploy.yml` remain unchanged; `share-deploy.yml` is still
+  `workflow_dispatch` only. The gateway YAML source, profile title, pilot scope,
+  and runtime/deployment boundaries are unchanged.
+
+Verification after the port:
+
+- `cd pool && python3 -m pytest -q` — **PASS, 998 tests** (Python 3.13.7).
+- `cd share && python3 -m unittest discover -s tests -v` — **PASS, 346 tests**
+  including all 12 owner-feed tests. An initial parallel run exposed a test
+  harness race while the frontend build concurrently regenerated static CSS;
+  the affected test and the final serial suite passed after the build ended.
+- `cd share && python3 tests/test_usage_outbox.py` — **PASS, 5 tests**.
+- `cd share/frontend && npm run typecheck` — **PASS**.
+- `cd share/frontend && npm test -- --run` — **PASS, 28 tests**.
+- `cd share/frontend && npm run build` — **PASS**; static bundles remain
+  unchanged after the build.
+- `PYTHONPATH=shared python3 -m unittest discover -s shared/tests -v` —
+  **PASS, 10 tests**.
+- `python3 -m compileall -q pool share shared` — **PASS**.
+- `bash -n share/scripts/bootstrap.sh`, `bash -n share/scripts/ci-deploy.sh`,
+  and `git diff --check` — **PASS**.
+
+**Do not deploy share from tether-pool before this PR merges and mango-connect
+has no newer public commits; such a deployment would overwrite the production
+owner-feed feature.** No production connection, deployment, secret or workflow
+change was made.
+
+## Port owner-feed cache hardening from mango-connect — 2026-12-14
+
+- Fetched `origin` and `mango-connect` before updating the existing PR. PR #2
+  remained open on `codex/port-mango-connect-followups` at `e6c78a4` before
+  this update. `mango-connect/main` is now
+  `556adee6b3f85252a7b4f8d96ddc8a450f4b5f9b`; no public commits follow it.
+- Cherry-picked `556adee6b3f85252a7b4f8d96ddc8a450f4b5f9b` with
+  `git cherry-pick -x -Xsubtree=share`. It applied without conflicts as
+  `e3169b1`. The five upstream files were preserved under `share/` with the
+  original subject and source trailer.
+- Compared every one of the 174 files present in both `share/` and
+  `mango-connect/main`: 166 are byte-for-byte identical. The eight remaining
+  differences are the previously recorded monorepo changes in
+  `frontend/src/__tests__/setup.ts`, `frontend/vitest.config.ts`,
+  `scripts/ci-deploy.sh`, `src/ingress.py`, `src/server.py`,
+  `src/traffic_ingest.py`, `tests/test_backbone_wiring.py`, and
+  `tests/test_ingress.py`. All eight required parity files match upstream:
+  `share/scripts/bootstrap.sh`, `share/src/owner_feed.py`,
+  `share/src/render_public.py`, `share/src/share_state.py`,
+  `share/tests/test_owner_feed.py`, `share/src/render_rules.py`,
+  `share/src/clients.py`, and `share/tests/test_share.py`.
+- The deployment import list still contains both `mango_shared` and
+  `owner_feed`; root `pool-ci.yml`, `share-ci.yml`, and `share-deploy.yml` are
+  unchanged, and Share Deploy remains `workflow_dispatch` only. The two
+  source-repository workflows remain intentionally absent from the monorepo.
+
+Verification after the port (frontend build and share tests did not overlap):
+
+- `cd pool && /Users/mango/project/ip-pool/.venv/bin/python -m pytest -q` —
+  **PASS, 998 tests** using the existing repository Python 3.11.15 environment;
+  the default Python 3.14 shell lacked `httpx` before collection.
+- `cd share && python3 -m unittest discover -s tests -v` — **PASS, 354 tests**,
+  including all **20 owner-feed tests**, with a final run after the build.
+- `cd share && python3 tests/test_usage_outbox.py` — **PASS, 5 tests**.
+- `cd share/frontend && npm run typecheck` — **PASS**.
+- `cd share/frontend && npm test -- --run` — **PASS, 28 tests**.
+- `cd share/frontend && npm run build` — **PASS**; build completed before the
+  final share suite was rerun.
+- `PYTHONPATH=shared python3 -m unittest discover -s shared/tests -v` —
+  **PASS, 10 tests**.
+- `python3 -m compileall -q pool share shared` — **PASS**.
+- `bash -n share/scripts/bootstrap.sh` and
+  `bash -n share/scripts/ci-deploy.sh` — **PASS**.
+- `git diff --check` — **PASS**.
+
+Completion-time fetch again found `mango-connect/main` at
+`556adee6b3f85252a7b4f8d96ddc8a450f4b5f9b`, with no newer public commits.
+
+No source tests were removed or skipped. No production connection, deployment,
+secret or workflow setting change was made. Do not deploy share from
+`tether-pool` before this PR merges and `mango-connect/main` has no newer
+public commits; deployment before then would overwrite the owner-feed fixes
+already running in production.

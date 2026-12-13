@@ -105,6 +105,7 @@ loopback by default.
 | `SHARE_PER_USER_YAML` | off | `1` serves per-user rendered YAMLs (needs node-agent rollout) |
 | `SHARE_GATEWAY_API` | `http://127.0.0.1:9090` | mihomo controller for `/nodes` |
 | `SHARE_GATEWAY_SECRET` | `<clash>/.controller-secret` | controller secret file |
+| `SHARE_OWNER_FEED_URLS` | unset | comma-separated admin-only remote Clash YAML feed URLs (optional `[owner]` overlay) |
 | `ONE_MAIL_API_BASE` / `ONE_MAIL_SEND_TOKEN` | unset | reminder mail transport (log-only when unset) |
 | `SHARE_CLIENTS_MANIFEST_URL` | unset | public `manifest.json` written by `scripts/client-mirror.py` (e.g. `https://dl.example.com/pub/clients/manifest.json`); unset = `/clients` links GitHub only |
 

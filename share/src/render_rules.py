@@ -10,6 +10,7 @@ import re
 from typing import Any, Dict, List, Optional, Tuple
 
 import share_constants as _sh
+from owner_feed import parent_domain as _owner_parent_domain
 
 NODE_PREFIX = _sh.NODE_PREFIX
 LOOP_GUARD_PREFIXES = _sh.LOOP_GUARD_PREFIXES
@@ -528,6 +529,31 @@ def build_clash_document(
     rules: Optional[List[Any]],
 ) -> Dict[str, Any]:
     """Assemble a sanitized standalone Clash/Mihomo root document."""
+    dns: Dict[str, Any] = {
+        'enable': True,
+        'ipv6': True,
+        'enhanced-mode': 'fake-ip',
+        'fake-ip-range': '198.18.0.1/16',
+        'default-nameserver': ['223.5.5.5', '119.29.29.29'],
+        'nameserver': ['https://doh.pub/dns-query', 'https://dns.alidns.com/dns-query'],
+    }
+    direct_owner_domains = sorted({
+        dom for dom in (
+            _owner_parent_domain(str(p.get('server') or ''))
+            for p in proxies
+            if isinstance(p, dict)
+            and _strip_prefix(str(p.get('name') or '')).startswith('[owner]')
+            and not p.get('dialer-proxy')
+        )
+        if dom
+    })
+    if direct_owner_domains:
+        patterns = [f'+.{d}' for d in direct_owner_domains]
+        dns['fake-ip-filter'] = ['*.lan', '*.local', 'localhost'] + patterns
+        dns['proxy-server-nameserver-policy'] = {
+            pat: ['https://223.5.5.5/dns-query', 'https://223.6.6.6/dns-query']
+            for pat in patterns
+        }
     return {
         'mixed-port': 7890,
         'allow-lan': False,
@@ -535,14 +561,7 @@ def build_clash_document(
         'log-level': 'info',
         'unified-delay': True,
         'ipv6': True,
-        'dns': {
-            'enable': True,
-            'ipv6': True,
-            'enhanced-mode': 'fake-ip',
-            'fake-ip-range': '198.18.0.1/16',
-            'default-nameserver': ['223.5.5.5', '119.29.29.29'],
-            'nameserver': ['https://doh.pub/dns-query', 'https://dns.alidns.com/dns-query'],
-        },
+        'dns': dns,
         'proxies': proxies,
         'proxy-groups': groups,
         'rules': rules,
@@ -582,6 +601,7 @@ def with_server_direct_rules(rules: List[Any], picked: List[Dict[str, Any]]) -> 
         direct_hop = (
             name in (SUBSCRIBER_RELAY_GROUP, SUBSCRIBER_RELAY_MESH_NAME)
             or (base.startswith('[自建]') and not p.get('dialer-proxy'))
+            or (base.startswith('[owner]') and not p.get('dialer-proxy'))
             or base.startswith('[入口]')
         )
         if not direct_hop:
