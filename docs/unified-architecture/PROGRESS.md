@@ -89,6 +89,25 @@ Differences and unresolved items:
   the workflow transforms the pure package into `src/mango_shared` for the
   receiver's stable import path. No gateway export API is implemented here.
 
+Follow-up verification after the packaging and startup probe fixes:
+
+- `python3 -m pytest -q` from `pool/`: **PASS, 995 tests**.
+- `python3 -m unittest discover -s tests -v` from `share/`: **PASS, 329 tests**.
+- `npm run typecheck`, `npm test -- --run`, and `npm run build` from
+  `share/frontend/`: **PASS**; frontend tests: 28 passed.
+- `PYTHONPATH=shared python3 -m unittest discover -s shared/tests -v`,
+  `python3 -m compileall -q pool share shared`, and `git diff --check`:
+  **PASS**.
+- All root workflow YAML files parse successfully. A staged release archive
+  contains exactly the top-level `assets/`, `scripts/`, and `src/` directories,
+  includes `src/mango_shared/health_map.py`, and contains no bytecode files
+  (85 entries in the local archive check). GitHub Actions uses Ubuntu tar with
+  deterministic `--sort=name`; the macOS check used the same layout without
+  that GNU-only ordering flag.
+- `start_manifest_probe()` now launches the best-effort network probe on a
+  daemon thread so an ingress timeout cannot delay HTTP socket binding; the
+  regression test covers the non-blocking startup path.
+
 ## Phase 4 — health vocabulary
 
 Status: implemented and verified. Scope is limited to

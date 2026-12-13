@@ -118,6 +118,17 @@ def probe_manifest_at_startup() -> None:
         print(f'mango-share WARN backbone manifest startup probe error: {exc!r}', flush=True)
 
 
+def start_manifest_probe() -> None:
+    """Launch the one-time probe without delaying socket bind or health checks."""
+    if not ingress.load_config().share_backbone_ingress:
+        return
+    threading.Thread(
+        target=probe_manifest_at_startup,
+        name='backbone-manifest-startup-probe',
+        daemon=True,
+    ).start()
+
+
 class Handler(SubRoutesMixin, MemberRoutesMixin, AdminRoutesMixin, BaseShareHandler):
     _GET_ROUTES: Dict[str, Callable[['Handler'], None]] = {
         '/': lambda h: h._serve_home(),
@@ -283,7 +294,7 @@ def main() -> int:
     except Exception as e:
         print(f'mango-share WARN initial render failed: {e}', flush=True)
 
-    probe_manifest_at_startup()
+    start_manifest_probe()
 
     if os.environ.get('SHARE_NODE_POOL', '1') != '0':
         start_pool_worker()

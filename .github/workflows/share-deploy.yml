@@ -32,12 +32,17 @@ jobs:
       - name: Package release
         run: |
           set -euo pipefail
-          # Include the pure shared package inside src/ for the deployed
-          # service while preserving the historical archive layout.
+          # Stage the pure shared package inside src/ for the deployed service
+          # while preserving the historical archive layout. Using one staging
+          # root avoids relative -C path ambiguity across tar implementations.
+          stage="$RUNNER_TEMP/mango-share-release"
+          mkdir -p "$stage/assets"
+          cp -a share/src share/scripts "$stage/"
+          cp -a share/assets/brand "$stage/assets/"
+          cp -a shared/mango_shared "$stage/src/mango_shared"
           tar -czf release.tar.gz --owner=0 --group=0 --sort=name \
             --exclude='__pycache__' --exclude='*.pyc' \
-            -C share src scripts assets/brand \
-            -C shared --transform='s,^mango_shared,src/mango_shared,' mango_shared
+            -C "$stage" assets scripts src
           echo "release $(stat -c %s release.tar.gz) bytes, $(tar -tzf release.tar.gz | wc -l) entries"
       - name: Configure SSH
         env:

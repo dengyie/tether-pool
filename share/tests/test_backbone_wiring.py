@@ -13,6 +13,8 @@ import json
 import io
 import os
 import re
+import threading
+import time
 import unittest
 from contextlib import redirect_stdout
 from unittest.mock import patch
@@ -113,6 +115,27 @@ class BackboneIngressPilotTests(AccountHarness):
                 srv.probe_manifest_at_startup()
         self.assertIn('startup probe failed', output.getvalue())
         self.assertIn('continuing without ingress entries', output.getvalue())
+
+    def test_start_manifest_probe_returns_before_network_probe_finishes(self):
+        import ingress
+        import server as srv
+
+        os.environ['SHARE_BACKBONE_INGRESS'] = '1'
+        entered = threading.Event()
+        release = threading.Event()
+
+        def slow_probe(*args, **kwargs):
+            entered.set()
+            release.wait(2.0)
+            return [], 'unavailable', 'error:timeout'
+
+        with patch.object(ingress, 'fetch_manifest', side_effect=slow_probe):
+            started = time.monotonic()
+            srv.start_manifest_probe()
+            elapsed = time.monotonic() - started
+            self.assertLess(elapsed, 0.5)
+            self.assertTrue(entered.wait(0.5))
+        release.set()
 
     def test_pilot_user_gets_entry_nodes_and_others_do_not(self):
         self._patch_manifest()
