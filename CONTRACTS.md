@@ -18,6 +18,11 @@ ingress-manifest.v1`. Share records the header during its best-effort startup
 probe when Backbone ingress is enabled; a missing or unknown value is logged
 and does not block ordinary subscriptions.
 
+Health terminology is diagnostic only. `shared/mango_shared/health_map.py`
+maps share's four states to the closest pool vocabulary and maps pool's
+`half_open` and `unprobed` states to share's `suspect` and `unmanaged` display
+states. Neither service imports this map into its state machine.
+
 
 The share outbox introduced in Phase 2 is opt-in and reuses
 `POST /v1/backbone/usage/ingest`. A failed push is retried and never rolls back

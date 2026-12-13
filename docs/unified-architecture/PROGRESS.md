@@ -87,7 +87,18 @@ Differences and unresolved items:
 
 ## Phase 4 — health vocabulary
 
-Status: not started. Scope is limited to `shared/mango_shared/health_map.py` and documentation; no Grafana dashboard is planned.
+Status: implemented, pending final verification. Scope is limited to
+`shared/mango_shared/health_map.py` and documentation; no Grafana dashboard or
+runtime state-machine wiring is planned.
+
+Completed:
+
+- Added explicit share-to-pool and pool-to-share diagnostic mappings,
+  including `half_open` and `unprobed` handling.
+- Unknown states raise by default, with an explicit `default=` escape hatch for
+  display paths.
+- Added pure unit coverage for every documented state and unknown-state
+  behavior. The map is not imported by either service runtime state machine.
 
 ## Human release steps after review
 
