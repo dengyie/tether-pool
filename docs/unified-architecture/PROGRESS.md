@@ -330,3 +330,42 @@ secret or workflow setting change was made. Do not deploy share from
 `tether-pool` before this PR merges and `mango-connect/main` has no newer
 public commits; deployment before then would overwrite the owner-feed fixes
 already running in production.
+
+## Prepare share release cutover without deploying — 2026-12-14
+
+- Fetched both remotes before starting. `origin/main` contains the PR #2 merge
+  commit `62fdb4c6f2458a6f8033cf60f141058aaca4b7eb`; the new branch
+  `codex/prepare-share-cutover` starts at that commit. The fetched
+  `mango-connect/main` remains
+  `556adee6b3f85252a7b4f8d96ddc8a450f4b5f9b`, with no public commits after it,
+  so no additional cherry-picks were needed.
+- Compared every upstream tracked file that is also present under `share/`:
+  **174 common files, 166 byte-for-byte identical, and the same eight recorded
+  monorepo differences**: `frontend/src/__tests__/setup.ts`,
+  `frontend/vitest.config.ts`, `scripts/ci-deploy.sh`, `src/ingress.py`,
+  `src/server.py`, `src/traffic_ingest.py`, `tests/test_backbone_wiring.py`,
+  and `tests/test_ingress.py`. The eight release parity files
+  (`scripts/bootstrap.sh`, `src/owner_feed.py`, `src/render_public.py`,
+  `src/share_state.py`, `tests/test_owner_feed.py`, `src/render_rules.py`,
+  `src/clients.py`, and `tests/test_share.py`) still match upstream. The
+  deployment import check retains both `mango_shared` and `owner_feed`.
+- Reproduced the root `share-deploy.yml` packaging inputs in a temporary local
+  archive. The archive had **86 entries and 351029 bytes**, top-level
+  directories exactly `assets/`, `scripts/`, and `src/`; it contains
+  `src/mango_shared` and `src/owner_feed.py`, and contains no `__pycache__` or
+  `.pyc`. macOS BSD tar does not implement the workflow's GNU `--sort=name`
+  flag, so the local check used Python `tarfile` with the same source tree,
+  exclusions, sorted paths, and root ownership; Ubuntu CI continues to use the
+  workflow's original GNU tar command. The staged tree imported all 26 modules
+  listed by `share/scripts/ci-deploy.sh`.
+- Checked default behavior without changing runtime code: `SHARE_USAGE_OUTBOX`
+  is disabled unless explicitly set to `1`; the renderer source is gateway
+  `airports/mango-clash.yaml` and contains no pool `/v1/export/clash` source;
+  `PROFILE_TITLE` is `mango-connect`; the Backbone pilot list accepts `mango`;
+  and the documented production paths remain `/opt/ip-pool` and
+  `/personal/sub-share`. Root `pool-ci.yml`, `share-ci.yml`, and
+  `share-deploy.yml` are unchanged; Share Deploy remains
+  `workflow_dispatch` only.
+- Added [SHARE_CUTOVER.md](SHARE_CUTOVER.md) with operator-only steps. It does
+  not contain secret values and does not perform or authorize a deployment,
+  workflow change, secret change, production connection, or repository archive.
