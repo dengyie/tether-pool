@@ -303,13 +303,13 @@ change was made.
   unchanged, and Share Deploy remains `workflow_dispatch` only. The two
   source-repository workflows remain intentionally absent from the monorepo.
 
-Fresh serial verification after the frontend build completed:
+Verification after the port (frontend build and share tests did not overlap):
 
-- `cd pool && python3 -m pytest -q` — **PASS, 998 tests** using the repository
-  Python 3.13 environment (`/Users/mango/project/ip-pool/.venv/bin/python`);
+- `cd pool && /Users/mango/project/ip-pool/.venv/bin/python -m pytest -q` —
+  **PASS, 998 tests** using the existing repository Python 3.11.15 environment;
   the default Python 3.14 shell lacked `httpx` before collection.
 - `cd share && python3 -m unittest discover -s tests -v` — **PASS, 354 tests**,
-  including the updated owner-feed tests.
+  including all **20 owner-feed tests**, with a final run after the build.
 - `cd share && python3 tests/test_usage_outbox.py` — **PASS, 5 tests**.
 - `cd share/frontend && npm run typecheck` — **PASS**.
 - `cd share/frontend && npm test -- --run` — **PASS, 28 tests**.
@@ -321,6 +321,9 @@ Fresh serial verification after the frontend build completed:
 - `bash -n share/scripts/bootstrap.sh` and
   `bash -n share/scripts/ci-deploy.sh` — **PASS**.
 - `git diff --check` — **PASS**.
+
+Completion-time fetch again found `mango-connect/main` at
+`556adee6b3f85252a7b4f8d96ddc8a450f4b5f9b`, with no newer public commits.
 
 No source tests were removed or skipped. No production connection, deployment,
 secret or workflow setting change was made. Do not deploy share from
