@@ -26,14 +26,20 @@ import store_io
 _SHARED_ROOT = Path(__file__).resolve().parents[2] / "shared"
 if _SHARED_ROOT.is_dir() and str(_SHARED_ROOT) not in sys.path:
     sys.path.insert(0, str(_SHARED_ROOT))
+LOGGER = logging.getLogger("mango-share.ingress")
+
 try:
     from mango_shared.region import canonical_region
-except ImportError:  # deployed legacy share tarballs have no monorepo sibling
+except ImportError as exc:  # deployed legacy share tarballs have no monorepo sibling
+    LOGGER.warning(
+        "mango-share ingress: shared region library unavailable; "
+        "using legacy canonical_region fallback: %s",
+        exc,
+    )
+
     def canonical_region(value: Optional[str]) -> str:
         return (value or "").strip().lower()
 
-
-LOGGER = logging.getLogger("mango-share.ingress")
 
 try:  # imported as package (src.ingress) during tests
     from .users import _node_uuid

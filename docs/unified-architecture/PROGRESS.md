@@ -80,7 +80,12 @@ Commands and results:
 - `python3 -m pytest -q tests/test_backbone_entries.py tests/test_api_split_modules.py`: **PASS, 20 tests**.
 - `PYTHONPATH=src python3 -m unittest discover -s tests -p test_ingress.py -v`: **PASS, 29 tests**.
 - `PYTHONPATH=src python3 -m unittest discover -s tests -p test_backbone_wiring.py -v`: **PASS, 6 tests**.
-- Cross-service alias comparison script: **PASS**.
+- Repository regression coverage now compares the 56-entry shared alias map
+  with the 56-entry `pool/core/storage_base.py` fallback and exercises every
+  alias through share ingress. The hourly checker retains its independent
+  52-entry production map; tests verify it is a value-compatible subset with
+  four underscore aliases intentionally absent (`hong_kong`, `south_korea`,
+  `united_kingdom`, and `united_states`).
 - Full pool/share/frontend verification is recorded under Phase 1 and Phase 4 below.
 
 Differences and unresolved items:
@@ -140,3 +145,17 @@ the `production` environment secrets in `dengyie/tether-pool`, disable the old
 mango-connect deploy workflow, enable the guarded share workflow, manually verify
 health, and only then archive mango-connect. Gateway NodeExport API work remains
 in the gateway repository.
+
+## CI and alias regression follow-up — 2026-12-13
+
+- Pool CI exposed a host-dependent test failure: GitHub runners have
+  `/run/systemd/system`, so `hourly_conn_check.py` selected its systemd branch
+  while the two restart tests only mocked `supervisorctl` and returned its
+  `RUNNING` status. The tests now pin `_IN_CONTAINER=True` to the mocked
+  supervisor branch; production restart selection remains host-detected and
+  unchanged.
+- `share/tests/test_usage_outbox.py` adds `share/src` to `sys.path`, so the
+  test passes both through unittest discovery and as a standalone file.
+- Shared region import failures in `share/src/ingress.py` now emit an explicit
+  warning before using the legacy fallback. A release-layout test confirms
+  archives containing `src/mango_shared` import `mango_shared.region`.

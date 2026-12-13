@@ -7,6 +7,8 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -123,6 +125,44 @@ class FetchManifestTests(unittest.TestCase):
         self.assertEqual(ingress.canonical_region('Hong_Kong'), 'hk')
         proxies = ingress.build_proxies([dict(HY2, region='', entry_id='Hong_Kong')], {'id': 'u-1'})
         self.assertIn('[入口] hk-Hong_Kong', proxies)
+
+    def test_deployed_src_layout_imports_shared_region_module(self):
+        """The guarded release layout must resolve the bundled shared package."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            staged_src = root / 'src'
+            shutil.copytree(ROOT / 'src', staged_src)
+            shutil.copytree(ROOT.parent / 'shared' / 'mango_shared',
+                            staged_src / 'mango_shared')
+            env = os.environ.copy()
+            env['PYTHONPATH'] = str(staged_src)
+            script = (
+                'import ingress, mango_shared.region; '
+                "assert ingress.canonical_region.__module__ == 'mango_shared.region'; "
+                "assert ingress.canonical_region('Hong_Kong') == 'hk'"
+            )
+            proc = subprocess.run(
+                [sys.executable, '-c', script], cwd=td, env=env,
+                capture_output=True, text=True, check=False)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_missing_shared_region_logs_explicit_fallback(self):
+        """Legacy layouts may fall back, but the missing package is visible."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            staged_src = root / 'src'
+            shutil.copytree(ROOT / 'src', staged_src)
+            env = os.environ.copy()
+            env['PYTHONPATH'] = str(staged_src)
+            script = (
+                'import logging; logging.basicConfig(level=logging.WARNING); '
+                "import ingress; assert ingress.canonical_region('Hong_Kong') == 'hong_kong'"
+            )
+            proc = subprocess.run(
+                [sys.executable, '-c', script], cwd=td, env=env,
+                capture_output=True, text=True, check=False)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn('shared region library unavailable', proc.stderr)
 
     def test_invalid_entries_dropped(self):
         bad = [

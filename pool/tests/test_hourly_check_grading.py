@@ -135,6 +135,10 @@ def test_restart_single_unit_and_still_bad_keeps_state(script_env, monkeypatch, 
     """重启收敛: 只 supervisorctl restart 判坏链的单个程序 (绝不连带 api/gateway);
     still-bad 时不更新 LAST_RESTART、STATE 保留 still-bad 名单。"""
     mod, tmp_path = script_env
+    # The subprocess mock below models the container supervisor branch. GitHub
+    # runners may expose /run/systemd/system, so pin the branch instead of
+    # letting the host's init system choose a different command set.
+    monkeypatch.setattr(mod, "_IN_CONTAINER", True)
     monkeypatch.setattr(mod, "socks5_probe", _probe_pa_down)
     monkeypatch.setattr(mod, "gateway_probe", lambda: 3)
     (tmp_path / "last_restart").write_text("0.0")  # 久远 -> 允许重启
@@ -164,6 +168,9 @@ def test_restart_single_unit_and_still_bad_keeps_state(script_env, monkeypatch, 
 def test_restart_effective_writes_timestamp_and_clears_state(script_env, monkeypatch, capsys):
     """重启有效: 写 LAST_RESTART + 清 STATE + rc=0 (既有行为不回退)。"""
     mod, tmp_path = script_env
+    # Keep this test on the same supervisor branch as its subprocess mock;
+    # production restart selection remains host-detected in the script.
+    monkeypatch.setattr(mod, "_IN_CONTAINER", True)
     monkeypatch.setattr(mod, "gateway_probe", lambda: 3)
     (tmp_path / "last_restart").write_text("0.0")
     restarted_flag = []

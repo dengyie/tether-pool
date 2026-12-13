@@ -1,11 +1,17 @@
 import json
 import os
+import sys
 import tempfile
 import unittest
 import time
 from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import patch
+
+# Keep this file runnable directly (``python3 tests/test_usage_outbox.py``)
+# without requiring the caller to set PYTHONPATH=src.
+SRC = Path(__file__).resolve().parents[1] / "src"
+sys.path.insert(0, str(SRC))
 
 import traffic_ingest
 import usage_outbox
