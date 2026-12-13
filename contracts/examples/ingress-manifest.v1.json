@@ -1,0 +1,12 @@
+[
+  {
+    "entry_id": "demo-hk-1",
+    "region": "hk",
+    "protocol": "vless_reality",
+    "server": "entry.example.invalid",
+    "port": 443,
+    "sni": "edge.example.invalid",
+    "public_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "short_id": "abcd"
+  }
+]

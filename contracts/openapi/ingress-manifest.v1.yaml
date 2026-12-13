@@ -1,0 +1,51 @@
+openapi: 3.0.3
+info:
+  title: Tether Pool Backbone Ingress Manifest
+  version: 1.0.0
+  description: Public, credential-free entry parameters consumed by share.
+servers:
+  - url: http://127.0.0.1:9100
+paths:
+  /v1/backbone/entries:
+    get:
+      operationId: listPublicBackboneEntries
+      parameters:
+        - name: limit
+          in: query
+          schema: {type: integer, minimum: 1, maximum: 2000, default: 100}
+        - name: service
+          in: query
+          description: Legacy share query parameter; pool ignores it.
+          schema: {type: string}
+      security: [{bearerAuth: []}]
+      responses:
+        '200':
+          description: Public entries; share may cache the last valid response.
+          headers:
+            X-Contract-Version:
+              schema: {type: string, example: ingress-manifest.v1}
+          content:
+            application/json:
+              schema:
+                type: array
+                items: {$ref: '#/components/schemas/PublicBackboneEntry'}
+        '401': {description: Invalid bearer token}
+        '503': {description: Manifest authentication is not configured}
+components:
+  securitySchemes:
+    bearerAuth: {type: http, scheme: bearer}
+  schemas:
+    PublicBackboneEntry:
+      type: object
+      additionalProperties: false
+      required: [entry_id, region, protocol, server, port, sni]
+      properties:
+        entry_id: {type: string, pattern: '^[a-z0-9][a-z0-9_-]{0,63}$'}
+        region: {type: string}
+        protocol: {type: string, enum: [vless_reality, hysteria2]}
+        server: {type: string, description: Bare DNS host or IP; never a URL}
+        port: {type: integer, minimum: 1, maximum: 65535}
+        sni: {type: string}
+        public_key: {type: [string, 'null']}
+        short_id: {type: [string, 'null']}
+      description: Must never contain private_key, mesh_ip, UUIDs, or cleartext passwords.

@@ -1,0 +1,91 @@
+name: Share Deploy
+
+# Phase 1 safety: manual-only while the production Environment is being moved.
+# Before enabling automatic pushes, configure production secrets in
+# dengyie/tether-pool, disable mango-connect's deploy workflow, verify this
+# workflow_dispatch path against production, then add the push trigger restricted
+# to share/** and these two share workflows. Never deploy a pool-only change.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Share CI gate
+    uses: ./.github/workflows/share-ci.yml
+
+  deploy:
+    name: Deploy share to production
+    needs: verify
+    if: github.ref == 'refs/heads/main' && github.repository == 'dengyie/tether-pool'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+      - name: Package release
+        run: |
+          set -euo pipefail
+          # Stage the pure shared package inside src/ for the deployed service
+          # while preserving the historical archive layout. Using one staging
+          # root avoids relative -C path ambiguity across tar implementations.
+          stage="$RUNNER_TEMP/mango-share-release"
+          mkdir -p "$stage/assets"
+          cp -a share/src share/scripts "$stage/"
+          cp -a share/assets/brand "$stage/assets/"
+          cp -a shared/mango_shared "$stage/src/mango_shared"
+          tar -czf release.tar.gz --owner=0 --group=0 --sort=name \
+            --exclude='__pycache__' --exclude='*.pyc' \
+            -C "$stage" assets scripts src
+          echo "release $(stat -c %s release.tar.gz) bytes, $(tar -tzf release.tar.gz | wc -l) entries"
+      - name: Configure SSH
+        env:
+          DEPLOY_SSH_HOST: ${{ secrets.DEPLOY_SSH_HOST }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_SSH_KNOWN_HOSTS: ${{ secrets.DEPLOY_SSH_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          for v in DEPLOY_SSH_HOST DEPLOY_SSH_KEY DEPLOY_SSH_KNOWN_HOSTS; do
+            [ -n "${!v}" ] || { echo "::error::secret $v is not set"; exit 1; }
+          done
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          install -m 600 /dev/null ~/.ssh/deploy_key
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key
+          install -m 600 /dev/null ~/.ssh/known_hosts
+          printf '%s\n' "$DEPLOY_SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          cat > ~/.ssh/config <<EOF2
+          Host prod
+            HostName $DEPLOY_SSH_HOST
+            User root
+            IdentityFile ~/.ssh/deploy_key
+            IdentitiesOnly yes
+            PreferredAuthentications publickey
+            StrictHostKeyChecking yes
+            ServerAliveInterval 30
+            ServerAliveCountMax 3
+            ConnectTimeout 20
+          EOF2
+      - name: Deploy
+        run: ssh prod "deploy ${GITHUB_SHA}" < release.tar.gz
+      - name: Public probe
+        env:
+          PUBLIC_URL: ${{ secrets.DEPLOY_PUBLIC_URL }}
+        run: |
+          set -euo pipefail
+          [ -n "$PUBLIC_URL" ] || { echo "DEPLOY_PUBLIC_URL unset - skipping"; exit 0; }
+          for i in 1 2 3 4 5; do
+            code=$(curl -s -o /dev/null -w '%{http_code}' -m 10 "$PUBLIC_URL/login" || true)
+            [ "$code" = 200 ] && { echo "public /login: 200"; exit 0; }
+            echo "attempt $i: public /login -> ${code:-no response}"; sleep 10
+          done
+          echo "::error::origin is healthy but the public URL is not answering"
+          exit 1
+      - name: Status
+        if: always()
+        run: ssh prod status || true
