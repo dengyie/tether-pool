@@ -2,7 +2,7 @@
 
 这份说明只供操作者执行发布切换。本文对应的仓库基线是
 `dengyie/tether-pool` `main` 合并提交
-`62fdb4c6f2458a6f8033cf60f141058aaca4b7eb`，其中的 mango-connect 上游
+`4b04b2e79ef9ae7f0ce24b798b794e773307b36d`，其中的 mango-connect 上游
 版本是 `556adee6b3f85252a7b4f8d96ddc8a450f4b5f9b`。
 
 在 mango-connect 的部署 workflow 停用之前，不要从 tether-pool 部署
@@ -42,9 +42,10 @@ share。两边同时发布会让旧仓库覆盖新仓库已经发布的版本。
 4. **在 tether-pool 手动部署 share。**
 
    在 `dengyie/tether-pool` 的 Actions 页面选择根目录的 **Share Deploy**，
-   使用 `workflow_dispatch`，从包含本次发布 SHA 的 `main` 运行。先确认
-   Share CI gate 通过，再启动部署 job。不要修改 workflow 文件来绕过 gate，
-   不要用 push 触发部署。
+   使用 `workflow_dispatch`，从包含本次发布 SHA 的 `main` 运行。一次
+   `workflow_dispatch` 会同时启动 Share CI 检查和部署；deploy job 通过
+   `needs: verify` 自动等待 Share CI gate 完成。不要修改 workflow 文件来
+   绕过 gate，也不要用 push 触发部署。
 
 5. **检查服务状态和公开 `/login`。**
 
@@ -61,10 +62,12 @@ share。两边同时发布会让旧仓库覆盖新仓库已经发布的版本。
 
 7. **回滚。**
 
-   如果部署或健康检查失败，重新启用 `dengyie/mango-connect` 的 deploy
-   workflow，让旧仓库恢复发布路径；随后按旧仓库的部署流程恢复 share。回滚
-   时不要删除 tether-pool，不要 force push，不要重写历史，也不要修改生产
-   状态文件。修复新仓库问题后，重新从第 1 步确认上游版本。
+   如果部署或健康检查失败，先重新启用 `dengyie/mango-connect` 的 Deploy
+   workflow；如果这时 mango-connect 已经归档，先取消归档。然后在
+   mango-connect 的 `main` 上用 `workflow_dispatch` 手动运行一次 Deploy，
+   让旧仓库恢复发布路径。只重新启用 workflow 不会自动重新部署。回滚时不要
+   删除 tether-pool，不要 force push，不要重写历史，也不要修改生产状态文件。
+   修复新仓库问题后，重新从第 1 步确认上游版本。
 
 ## 切换边界
 
@@ -77,5 +80,8 @@ share。两边同时发布会让旧仓库覆盖新仓库已经发布的版本。
 - `profile-title` 仍为 `mango-connect`，Backbone 试点用户仍为 `mango`。
 - 生产代码路径保持不变：pool 为 `/opt/ip-pool`，share 为
   `/personal/sub-share`。
+- 生产上的接收脚本 `/personal/sub-share/ci/ci-deploy.sh` 不在发布包里，发布
+  不会更新它。`share/scripts/ci-deploy.sh` 与 mango-connect 的版本不同，
+  切换期间不要手工安装它，除非另行评审。
 - Share Deploy 在本次切换验证完成前只允许 `workflow_dispatch`；自动 push
   触发属于后续单独变更，不能在本次切换中打开。
