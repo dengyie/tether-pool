@@ -166,16 +166,21 @@ curl -x http://bob:secret@127.0.0.1:9101 \
 | `POST` | `/v1/circuit/reset` | Operator manual reset of a node to `healthy` |
 | `POST` | `/v1/circuit/rehome` | Manually re-home leases for a degraded/dead node |
 | `GET` | `/v1/export/grok2api` | Export healthy nodes for `grok2api` |
+| `GET` | `/v1/export/clash` | Export generation-cached Clash nodes (`mode=default\|share`, scoped `exp_*` credentials) |
+| `GET` | `/v1/export/clash/share-summary` | Read-only non-secret summary of `mode=share` export & tag overrides |
+| `POST` | `/v1/nodes/{name}/share-policy` | Admin override (`allow` / `deny` / `auto`) for shareability with cache invalidation |
 
 ---
 
 ## Repository Structure
 
 ```
-ip-pool/
+pool/ (inside dengyie/tether-pool monorepo)
 ├── config/
 │   └── nodes.yaml              # Static inventory of pool proxy endpoints
 ├── core/
+│   ├── auth_utils.py           # Scoped HMAC exp_* export tokens & shared-secret checks
+│   ├── export_selector.py      # Provenance-free export ranking, shareability & region caps
 │   ├── circuit.py              # 4-State Circuit Breaker & cooldown algorithms
 │   ├── clash_importer.py       # Clash / 3X-UI proxy importer & Mihomo SOCKS5 bridge
 │   ├── metrics.py              # Low-cardinality Prometheus exporter
@@ -188,12 +193,14 @@ ip-pool/
 │   └── server.py               # High-performance forward proxy gateway (:9101)
 ├── api/
 │   └── server.py               # FastAPI REST control plane (:9100)
+├── scripts/
+│   └── deploy_pool.py          # Reproducible monorepo -> host deployer
 ├── web/
 │   └── templates/
 │       └── dashboard.html      # Responsive web monitoring & operation console
 ├── adapters/
 │   └── tetherpool_client.py    # Zero-dependency HTTP client for the control plane
-├── tests/                      # Pytest isolated unit test suite (514 passing tests)
+├── tests/                      # Pytest isolated unit test suite
 ├── demo.py                     # Interactive end-to-end verification showcase
 ├── requirements.txt            # Python dependencies
 └── start.sh                    # Dual-process background daemon manager

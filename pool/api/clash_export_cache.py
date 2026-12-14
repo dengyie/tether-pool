@@ -381,5 +381,14 @@ async def refresh_generation_async(state: Any, reason: str = "sweep") -> None:
     await asyncio.to_thread(refresh_generation, state, reason)
 
 
+def invalidate(state: Any) -> int:
+    """Clear all cached export generations so policy changes take effect immediately."""
+    with _lock(state):
+        cache = _cache_map(state)
+        cleared = len(cache)
+        cache.clear()
+    return cleared
+
+
 def generated_at(entry_created_at: float) -> str:
     return datetime.fromtimestamp(entry_created_at).isoformat(timespec="seconds")

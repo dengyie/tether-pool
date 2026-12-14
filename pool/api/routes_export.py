@@ -16,6 +16,8 @@ from fastapi.responses import PlainTextResponse
 from api import clash_export_cache
 from core.auth_utils import derive_export_password
 from core.export_selector import (
+    SHARE_ALLOW_TAG,
+    SHARE_DENY_TAG,
     SelectionConfig,
     export_score as _selector_export_score,
     fault_domain_of,
@@ -267,6 +269,8 @@ def build_export_router(state: Any) -> APIRouter:
                 "egress_type": n.egress_type,
                 "exit_ip": n.exit_ip or "",
                 "fault_domain": fault_domain_of(n),
+                "status": n.status,
+                "latency_ms": n.latency_ms,
             }
             if username_val:
                 proxy_entry["username"] = username_val
@@ -290,6 +294,42 @@ def build_export_router(state: Any) -> APIRouter:
             "eligible": snapshot.eligible,
             "composition": snapshot.composition,
             "proxies": proxies,
+        }
+
+    @router.get("/v1/export/clash/share-summary")
+    def export_clash_share_summary(
+        limit: int = Query(_EXPORT_CLASH_DEFAULT_LIMIT, ge=1, le=_EXPORT_CLASH_MAX_LIMIT),
+        min_score: int = Query(_EXPORT_CLASH_DEFAULT_MIN_SCORE, ge=0, le=100),
+    ):
+        """Non-secret governance summary for mode=share export and override tags."""
+        snapshot = clash_export_cache.get_export(
+            state, limit=limit, min_score=min_score, region=None, mode="share",
+        )
+        regions: Dict[str, int] = {}
+        members = []
+        for n in snapshot.nodes:
+            canon = canonical_region(n.region) or "global"
+            regions[canon] = regions.get(canon, 0) + 1
+            members.append({
+                "name": n.name,
+                "display_name": _format_display_name(n),
+                "region": canon,
+                "score": _clash_export_key(n),
+                "latency_ms": n.latency_ms,
+                "status": n.status,
+                "egress_type": n.egress_type,
+            })
+        all_nodes = state.storage.list_nodes()
+        share_allow_nodes = sorted(n.name for n in all_nodes if SHARE_ALLOW_TAG in (n.tags or []))
+        share_deny_nodes = sorted(n.name for n in all_nodes if SHARE_DENY_TAG in (n.tags or []))
+        return {
+            "count": len(members),
+            "generation": snapshot.generation,
+            "membership_hash": snapshot.membership_hash,
+            "regions": regions,
+            "share_allow_nodes": share_allow_nodes,
+            "share_deny_nodes": share_deny_nodes,
+            "members": members,
         }
 
     @router.get("/metrics", response_class=PlainTextResponse)

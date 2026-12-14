@@ -50,6 +50,16 @@ DEFAULT_LOG_PATH = "/personal/sub-share/traffic-ingest.log"
 DEFAULT_STATE_FILE = "/opt/ip-pool/data/ingress_bridge_state.json"
 MAX_BATCH_SIZE = 500
 
+_SHARED_ROOT = Path(__file__).resolve().parents[3] / "shared"
+if _SHARED_ROOT.is_dir() and str(_SHARED_ROOT) not in sys.path:
+    sys.path.insert(0, str(_SHARED_ROOT))
+
+try:
+    from mango_shared.bytes_dir import usage_payload as _shared_usage_payload
+except ImportError:
+    def _shared_usage_payload(up: int, down: int) -> Dict[str, int]:
+        return {"bytes_out": int(up), "bytes_in": int(down)}
+
 
 def _parse_service_tokens(raw: str) -> Dict[str, str]:
     tokens: Dict[str, str] = {}
@@ -362,11 +372,12 @@ def _aggregate_slice(
             batch["date_utc"] = date_utc
             batch_record = batch["records"].setdefault(
                 entry_id,
-                {"exit_node": f"ingress:{entry_id}", "bytes_in": 0,
-                 "bytes_out": 0, "connections": 0, "entry_id": entry_id},
+                {"exit_node": f"ingress:{entry_id}", **_shared_usage_payload(0, 0),
+                 "connections": 0, "entry_id": entry_id},
             )
-            batch_record["bytes_in"] += down
-            batch_record["bytes_out"] += up
+            merged = _shared_usage_payload(up, down)
+            batch_record["bytes_in"] += merged["bytes_in"]
+            batch_record["bytes_out"] += merged["bytes_out"]
             batch_record["connections"] += 1
         else:
             day_bucket = grouped.setdefault(date_utc, {})
@@ -426,8 +437,7 @@ def _build_batch_payloads(
         records = [
             {
                 "exit_node": f"ingress:{entry_id}",
-                "bytes_in": vals["bytes_in"],
-                "bytes_out": vals["bytes_out"],
+                **_shared_usage_payload(vals["bytes_out"], vals["bytes_in"]),
                 "connections": vals["connections"],
                 "entry_id": entry_id,
             }

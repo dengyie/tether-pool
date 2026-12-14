@@ -1,11 +1,16 @@
 name: Share Deploy
 
-# Phase 1 safety: manual-only while the production Environment is being moved.
-# Before enabling automatic pushes, configure production secrets in
-# dengyie/tether-pool, disable mango-connect's deploy workflow, verify this
-# workflow_dispatch path against production, then add the push trigger restricted
-# to share/** and these two share workflows. Never deploy a pool-only change.
+# Graduated from initial cutover: automatically validates Share CI and deploys
+# share/ + shared/ changes pushed to main while preventing pool-only commits from
+# deploying share.
 on:
+  push:
+    branches: [main]
+    paths:
+      - 'share/**'
+      - 'shared/**'
+      - '.github/workflows/share-ci.yml'
+      - '.github/workflows/share-deploy.yml'
   workflow_dispatch:
 
 permissions:

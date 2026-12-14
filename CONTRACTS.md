@@ -9,22 +9,25 @@
 
 Contract headers use `<name>.vN`. Breaking changes require a new major schema
 file and an overlap period. Pool's public manifest must never contain private
-keys, mesh addresses, user UUIDs, or cleartext passwords. The subscription
-source remains the gateway-owned `/personal/clash/airports/mango-clash.yaml`;
-pool `/v1/export/clash` is a separate control-plane export.
+keys, mesh addresses, user UUIDs, or cleartext passwords. Gateway-owned
+`/personal/clash/airports/mango-clash.yaml` supplies self-hosted/whitelist base
+nodes while `pool` `/v1/export/clash?mode=share` serves the shared egress overlay.
 
 `GET /v1/backbone/entries` sends `X-Contract-Version:
 ingress-manifest.v1`. Share records the header during its best-effort startup
 probe when Backbone ingress is enabled; a missing or unknown value is logged
 and does not block ordinary subscriptions.
 
-`GET /v1/export/clash` sends `X-Contract-Version: clash-export.v1`. When
-`IP_POOL_EXPORT_RELAY_HOST` and `GATEWAY_EXPORT_SECRET` are configured, exported
-relay entries carry node-scoped `exp_*` HMAC credentials (`auth_scope:
-pinned_export`) rather than the master `GATEWAY_PASSWORD`; `mode=share`
-excludes `cn`, `residential`/`private`/`self_hosted`, and unapproved `native`
-nodes while enforcing per-region balance. Share's direct `pool_feed` (`SHARE_POOL_FEED=1`)
-fails closed unless relay entries present valid `exp_*` credentials.
+`GET /v1/export/clash` sends `X-Contract-Version: clash-export.v1` (with `status`
+and `latency_ms` telemetry). When `IP_POOL_EXPORT_RELAY_HOST` and
+`GATEWAY_EXPORT_SECRET` are configured, exported relay entries carry node-scoped
+`exp_*` HMAC credentials (`auth_scope: pinned_export`) rather than the master
+`GATEWAY_PASSWORD`; `mode=share` excludes `cn`, `residential`/`private`/`self_hosted`,
+and unapproved `native` nodes while enforcing per-region balance. Share's direct
+`pool_feed` (`SHARE_POOL_FEED=1`) fails closed unless relay entries present valid
+`exp_*` credentials, and feeds non-secret node telemetry into `/nodes`, `/health`,
+and landing regions. Admins govern overrides via `POST /v1/nodes/{name}/share-policy`
+and inspect state via `GET /v1/export/clash/share-summary`.
 
 Health terminology is diagnostic only. `shared/mango_shared/health_map.py`
 maps share's four states to the closest pool vocabulary and maps pool's

@@ -11,10 +11,13 @@ from typing import Any, List, Optional
 
 import yaml
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Query
+from pydantic import BaseModel
 
+from api import clash_export_cache
 from api.lifecycle import evict_node_core as _lifecycle_evict_node_core
 from api.lifecycle import load_initial_nodes as _lifecycle_load_initial_nodes
 from core.circuit import CircuitBreaker
+from core.export_selector import SHARE_ALLOW_TAG, SHARE_DENY_TAG, is_node_export_shareable
 from core.locks import BINDING_WRITE_LOCK
 from core.models import (
     BatteryEventReport,
@@ -30,6 +33,10 @@ from core.models import (
 from core.quality import IPQualityEvaluator
 from core.target_health import validate_probe_target
 from core.yaml_util import yaml_safe_load
+
+
+class _SharePolicyRequest(BaseModel):
+    policy: str
 
 
 def build_nodes_router(state: Any) -> APIRouter:
@@ -188,6 +195,50 @@ def build_nodes_router(state: Any) -> APIRouter:
             storage.record_circuit_event(name, existing.status, HealthStatus.DISABLED.value, reason)
             state.router.rehome_leases_for_node(name)
         return storage.get_node(name)
+
+    @router.post("/v1/nodes/{name}/share-policy")
+    def set_node_share_policy(name: str, req: _SharePolicyRequest):
+        """Set explicit share export policy ('allow' | 'deny' | 'auto') for a node."""
+        policy = (req.policy or "").strip().lower()
+        if policy not in ("allow", "deny", "auto"):
+            raise HTTPException(
+                status_code=422,
+                detail="policy must be one of 'allow', 'deny', or 'auto'",
+            )
+        storage = state.storage
+        existing = storage.get_node(name)
+        if not existing:
+            raise HTTPException(status_code=404, detail=f"Node '{name}' not found")
+        new_tags = [
+            t for t in (existing.tags or [])
+            if t not in (SHARE_ALLOW_TAG, SHARE_DENY_TAG)
+        ]
+        if policy == "allow":
+            new_tags.append(SHARE_ALLOW_TAG)
+        elif policy == "deny":
+            new_tags.append(SHARE_DENY_TAG)
+        updated = storage.update_node(name, {"tags": new_tags})
+        if not updated:
+            raise HTTPException(status_code=404, detail=f"Node '{name}' not found")
+        clash_export_cache.invalidate(state)
+        exclude_native_default = bool(getattr(state, "_EXPORT_CLASH_EXCLUDE_NATIVE", False))
+        return {
+            "name": updated.name,
+            "policy": policy,
+            "tags": list(updated.tags or []),
+            "shareable_default": is_node_export_shareable(
+                updated,
+                exclude_cn=bool(getattr(state, "_EXPORT_CLASH_EXCLUDE_CN", True)),
+                exclude_residential=True,
+                exclude_native=exclude_native_default,
+            ),
+            "shareable_share_mode": is_node_export_shareable(
+                updated,
+                exclude_cn=True,
+                exclude_residential=True,
+                exclude_native=True,
+            ),
+        }
 
     @router.post("/v1/nodes/{name}/enable", response_model=ProxyNode)
     def enable_node(name: str):

@@ -12,6 +12,7 @@ import hashlib
 import json
 import logging
 import os
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -20,6 +21,22 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Optional
 
 import store_io
+
+_SHARED_ROOT = Path(__file__).resolve().parents[2] / "shared"
+if _SHARED_ROOT.is_dir() and str(_SHARED_ROOT) not in sys.path:
+    sys.path.insert(0, str(_SHARED_ROOT))
+
+try:
+    from mango_shared.bytes_dir import usage_payload as _shared_usage_payload
+except ImportError:
+    def _shared_usage_payload(up: int, down: int) -> dict[str, int]:
+        if isinstance(up, bool) or isinstance(down, bool):
+            raise TypeError("byte counts must be integers")
+        if not isinstance(up, int) or not isinstance(down, int):
+            raise TypeError("byte counts must be integers")
+        if up < 0 or down < 0:
+            raise ValueError("byte counts must be non-negative")
+        return {"bytes_out": up, "bytes_in": down}
 
 LOGGER = logging.getLogger("mango-share.usage-outbox")
 MAX_BATCH_BYTES = 10**13
@@ -59,7 +76,11 @@ def config(state_dir: Path, env: Optional[Mapping[str, str]] = None) -> OutboxCo
     return OutboxConfig(
         enabled=source.get("SHARE_USAGE_OUTBOX", "") == "1",
         directory=directory,
-        api_base=(source.get("IP_POOL_BACKBONE_API_BASE", "http://127.0.0.1:9100").strip().rstrip("/")),
+        api_base=(
+            source.get("IP_POOL_BACKBONE_API_BASE", "").strip()
+            or source.get("SHARE_BACKBONE_API_BASE", "").strip()
+            or "http://127.0.0.1:9100"
+        ).rstrip("/"),
         token=(source.get("IP_POOL_BACKBONE_TOKEN", "").strip()
                or source.get("SHARE_BACKBONE_TOKEN", "").strip()),
         timeout=timeout,
@@ -151,12 +172,11 @@ def deterministic_batch_id(node: str, updates: Iterable[Mapping[str, Any]], sour
 def _aggregate_record(node: str, updates: list[dict[str, int | str]]) -> Optional[dict[str, Any]]:
     if not updates:
         return None
-    bytes_out = sum(int(row["up"]) for row in updates)
-    bytes_in = sum(int(row["down"]) for row in updates)
+    total_up = sum(int(row["up"]) for row in updates)
+    total_down = sum(int(row["down"]) for row in updates)
     return {
         "exit_node": f"ingress:{str(node).strip()}",
-        "bytes_in": bytes_in,
-        "bytes_out": bytes_out,
+        **_shared_usage_payload(total_up, total_down),
         "connections": len(updates),
         "entry_id": str(node).strip(),
     }
@@ -243,6 +263,23 @@ def _post_payload(cfg: OutboxConfig, payload: dict[str, Any]) -> dict[str, Any]:
 
 def pending_files(directory: Path) -> list[Path]:
     return sorted(path for path in directory.glob("share-*.json") if path.is_file())
+
+
+def stats(state_dir: Path, env: Optional[Mapping[str, str]] = None) -> dict[str, Any]:
+    """Non-secret /health counters for pending and quarantined usage outbox batches."""
+    cfg = config(state_dir, env=env)
+    if not cfg.enabled:
+        return {"enabled": False, "pending": 0, "quarantined": 0}
+    try:
+        pending = len(pending_files(cfg.directory))
+    except OSError:
+        pending = 0
+    try:
+        qdir = cfg.directory / "quarantine"
+        quarantined = sum(1 for p in qdir.glob("share-*.json") if p.is_file()) if qdir.is_dir() else 0
+    except OSError:
+        quarantined = 0
+    return {"enabled": True, "pending": pending, "quarantined": quarantined}
 
 
 def _quarantine_batch(path: Path, reason: str) -> None:

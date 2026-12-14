@@ -78,3 +78,100 @@ paths:
                         auth_scope:
                           type: string
                           enum: [pinned_export]
+                        status:
+                          type: string
+                          enum: [healthy, degraded, half_open, dead, unprobed, disabled]
+                        latency_ms:
+                          type: [number, 'null']
+  /v1/export/clash/share-summary:
+    get:
+      summary: Non-secret governance summary of the active mode=share export generation
+      parameters:
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 30
+        - name: min_score
+          in: query
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 100
+            default: 65
+      responses:
+        '200':
+          description: Governance summary without proxy server/username/password secrets
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [count, generation, membership_hash, regions, share_allow_nodes, share_deny_nodes, members]
+                properties:
+                  count:
+                    type: integer
+                  generation:
+                    type: integer
+                  membership_hash:
+                    type: string
+                  regions:
+                    type: object
+                    additionalProperties:
+                      type: integer
+                  share_allow_nodes:
+                    type: array
+                    items:
+                      type: string
+                  share_deny_nodes:
+                    type: array
+                    items:
+                      type: string
+                  members:
+                    type: array
+                    items:
+                      type: object
+                      required: [name, display_name, region, score, status, egress_type]
+                      properties:
+                        name:
+                          type: string
+                        display_name:
+                          type: string
+                        region:
+                          type: string
+                        score:
+                          type: integer
+                        latency_ms:
+                          type: [number, 'null']
+                        status:
+                          type: string
+                        egress_type:
+                          type: string
+  /v1/nodes/{name}/share-policy:
+    post:
+      summary: Admin override for node shareability (`allow`, `deny`, `auto`)
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [policy]
+              properties:
+                policy:
+                  type: string
+                  enum: [allow, deny, auto]
+      responses:
+        '200':
+          description: Updated shareability state (export cache invalidated immediately)
+        '404':
+          description: Node not found
+        '422':
+          description: Invalid policy value

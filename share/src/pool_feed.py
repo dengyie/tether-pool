@@ -15,6 +15,7 @@ import hashlib
 import ipaddress
 import json
 import logging
+import math
 import os
 import re
 import sys
@@ -273,6 +274,29 @@ def _sanitize_cached_proxy(raw: Any) -> Optional[Dict[str, Any]]:
     return _sanitize_proxy(raw, prefix=POOL_PREFIX)
 
 
+def _extract_display_meta(raw: Dict[str, Any], clean: Dict[str, Any], fetched_at_iso: str) -> Dict[str, Any]:
+    """Extract non-secret telemetry metadata for /nodes and health displays."""
+    pool_status = str(raw.get("status") or "healthy").strip().lower() or "healthy"
+    raw_lat = raw.get("latency_ms")
+    latency_ms: Optional[float] = None
+    if isinstance(raw_lat, (int, float)) and not isinstance(raw_lat, bool) and math.isfinite(float(raw_lat)) and float(raw_lat) >= 0:
+        latency_ms = float(raw_lat)
+    raw_score = raw.get("score")
+    score: Optional[int] = None
+    if isinstance(raw_score, (int, float)) and not isinstance(raw_score, bool) and math.isfinite(float(raw_score)):
+        score = int(raw_score)
+    return {
+        "type": clean["type"],
+        "udp": bool(clean.get("udp")),
+        "pool_status": pool_status,
+        "latency_ms": latency_ms,
+        "region": str(raw.get("region") or "").strip(),
+        "score": score,
+        "private": _is_private_server(str(clean.get("server") or "")),
+        "fetched_at": fetched_at_iso,
+    }
+
+
 def _read_cache(state_path: Path) -> Optional[Tuple[List[Dict[str, Any]], float]]:
     try:
         with open(state_path, "r", encoding="utf-8") as f:
@@ -290,7 +314,78 @@ def _read_cache(state_path: Path) -> Optional[Tuple[List[Dict[str, Any]], float]
         return None
 
 
-def _write_cache(state_path: Path, proxies: List[Dict[str, Any]], now_epoch: float) -> None:
+def load_display_meta(cfg: PoolFeedConfig) -> Tuple[Dict[str, Dict[str, Any]], str, str]:
+    """Read non-secret node telemetry from pool-feed cache (never includes URLs/secrets)."""
+    state_path = cfg.state_dir / "pool-feed.json"
+    try:
+        data = json.loads(state_path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}, "", ""
+    if not isinstance(data, dict):
+        return {}, "", ""
+    fetched_at = str(data.get("fetched_at") or "").strip()
+    contract = str(data.get("contract_version") or "").strip()
+    raw_meta = data.get("display_meta")
+    if isinstance(raw_meta, dict):
+        clean_meta: Dict[str, Dict[str, Any]] = {}
+        for name, item in raw_meta.items():
+            if isinstance(name, str) and isinstance(item, dict):
+                clean_meta[name] = dict(item)
+        return clean_meta, fetched_at, contract
+    rebuilt: Dict[str, Dict[str, Any]] = {}
+    for p in data.get("proxies") or []:
+        if isinstance(p, dict) and isinstance(p.get("name"), str):
+            rebuilt[p["name"]] = {
+                "type": str(p.get("type") or "http"),
+                "udp": bool(p.get("udp")),
+                "pool_status": "healthy",
+                "latency_ms": None,
+                "region": "",
+                "score": None,
+                "private": _is_private_server(str(p.get("server") or "")),
+                "fetched_at": fetched_at,
+            }
+    return rebuilt, fetched_at, contract
+
+
+def status_snapshot(
+    cfg: PoolFeedConfig,
+    memo_meta: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Return non-secret /health summary for pool_feed."""
+    if not cfg.enabled:
+        return {
+            "enabled": False,
+            "status": "disabled",
+            "count": 0,
+            "contract": "",
+            "fetched_at": None,
+            "error": "",
+        }
+    info = dict(memo_meta or {})
+    meta_map, disk_fetched, disk_contract = load_display_meta(cfg)
+    disk_count = len(meta_map)
+    if not disk_count:
+        cached = _read_cache(cfg.state_dir / "pool-feed.json")
+        if cached is not None:
+            disk_count = len(cached[0])
+    return {
+        "enabled": True,
+        "status": str(info.get("status") or ("fresh" if disk_count else "cold")),
+        "count": int(info.get("count") if info.get("count") is not None else disk_count),
+        "contract": str(info.get("contract") or cfg.last_contract_version or disk_contract or ""),
+        "fetched_at": info.get("fetched_at") or (disk_fetched or None),
+        "error": str(info.get("error") or ""),
+    }
+
+
+def _write_cache(
+    state_path: Path,
+    proxies: List[Dict[str, Any]],
+    now_epoch: float,
+    display_meta: Optional[Dict[str, Dict[str, Any]]] = None,
+    contract_version: str = "",
+) -> None:
     try:
         state_path.parent.mkdir(parents=True, exist_ok=True)
         os.chmod(state_path.parent, 0o700)
@@ -299,7 +394,9 @@ def _write_cache(state_path: Path, proxies: List[Dict[str, Any]], now_epoch: flo
     payload = {
         "fetched_at": datetime.fromtimestamp(
             now_epoch, timezone.utc).isoformat().replace("+00:00", "Z"),
+        "contract_version": str(contract_version or ""),
         "proxies": proxies,
+        "display_meta": display_meta or {},
         "digest": feed_digest(proxies),
     }
     store_io.atomic_write_text(
@@ -383,18 +480,28 @@ def fetch_feed(
             raise ValueError("pool feed response is missing proxies list")
 
         cleaned: List[Dict[str, Any]] = []
+        display_meta: Dict[str, Dict[str, Any]] = {}
         seen_names: set[str] = set()
+        fetched_iso = datetime.fromtimestamp(
+            current, timezone.utc).isoformat().replace("+00:00", "Z")
         for item in doc["proxies"][: cfg.limit]:
             proxy = _sanitize_proxy(item, prefix=cfg.prefix)
             if proxy is None:
                 continue
             proxy["name"] = _unique_name(proxy["name"], seen_names)
             cleaned.append(proxy)
+            display_meta[proxy["name"]] = _extract_display_meta(item, proxy, fetched_iso)
 
         if not cleaned:
             raise ValueError("pool feed produced zero valid proxies")
 
-        _write_cache(state_path, cleaned, current)
+        _write_cache(
+            state_path,
+            cleaned,
+            current,
+            display_meta=display_meta,
+            contract_version=cfg.last_contract_version,
+        )
         return cleaned, "fresh", "fetched"
     except Exception as exc:
         if cache is not None and current - cache[1] < cfg.stale_max:

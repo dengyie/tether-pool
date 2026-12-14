@@ -59,6 +59,8 @@ src/
   usage_stats.py       rotating ingest log aggregation (daily trend + per-node)
   relay_usage.py       relay-meter controller polling + idempotent ingest loop
   ingress.py           backbone ingress manifest fetch & validation
+  pool_feed.py         direct pool clash-export.v1 overlay, scoped exp_* gate & display telemetry
+  usage_outbox.py      opt-in durable outbox pushing backbone ingress usage to pool
   clients.py           client download mirror manifest cache + platform detection
   node_pool.py         self-maintained probe state machine + dead-node persistence
   notify.py            reminder engine + CLI
@@ -91,9 +93,9 @@ python3 src/server.py --listen 127.0.0.1 --port 2054
 # standalone tokens: python3 src/tokens.py add <name>  (shown once)
 ```
 
-This service was originally published from `dengyie/mango-connect`; the current
-development and release entry point is the `share/` directory in the
-`dengyie/tether-pool` monorepo.
+This service was originally published from the now-archived
+`dengyie/mango-connect` repository; all active development, CI, and deployment
+now run from `share/` inside the `dengyie/tether-pool` monorepo.
 
 Put it behind a TLS reverse proxy or a tunnel. The server only binds to
 loopback by default.
@@ -110,6 +112,8 @@ loopback by default.
 | `SHARE_GATEWAY_API` | `http://127.0.0.1:9090` | mihomo controller for `/nodes` |
 | `SHARE_GATEWAY_SECRET` | `<clash>/.controller-secret` | controller secret file |
 | `SHARE_OWNER_FEED_URLS` | unset | comma-separated admin-only remote Clash YAML feed URLs (optional `[owner]` overlay) |
+| `SHARE_POOL_FEED` | off | `1` pulls top shareable nodes directly from pool `/v1/export/clash?mode=share` with `exp_*` creds |
+| `SHARE_USAGE_OUTBOX` | off | `1` pushes Backbone ingress usage batches directly to pool `/v1/backbone/usage/ingest` |
 | `ONE_MAIL_API_BASE` / `ONE_MAIL_SEND_TOKEN` | unset | reminder mail transport (log-only when unset) |
 | `SHARE_CLIENTS_MANIFEST_URL` | unset | public `manifest.json` written by `scripts/client-mirror.py` (e.g. `https://dl.example.com/pub/clients/manifest.json`); unset = `/clients` links GitHub only |
 

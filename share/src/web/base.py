@@ -20,6 +20,7 @@ from urllib.parse import urlsplit
 
 import render_public
 import share_constants as const
+import usage_outbox
 import users
 
 
@@ -310,7 +311,7 @@ class BaseShareHandler(BaseHTTPRequestHandler):
         state = self._ctx.state
         clients_cache = self._ctx.clients
         meta = state.read_meta()
-        count = int(meta.get('node_count') or 0)
+        count = state.effective_node_count()
         c_data = clients_cache.get()
         payload = {
             'ok': True,
@@ -321,6 +322,8 @@ class BaseShareHandler(BaseHTTPRequestHandler):
             'share_scope': render_public.share_scope(),
             'aligned_with_gateway': meta.get('aligned'),
             'node_pool': state.pool.counts(),
+            'pool_feed': state.pool_feed_status(),
+            'usage_outbox': usage_outbox.stats(state.paths['state']),
             'clients_mirror': {
                 'enabled': clients_cache.enabled,
                 'apps': len(c_data['apps']),

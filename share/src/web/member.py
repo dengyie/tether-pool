@@ -84,8 +84,7 @@ class MemberRoutesMixin:
         user = self._current_user()
         role = str(user.get('role') or 'anon') if user else 'anon'
         state = self._ctx.state
-        meta = state.read_meta()
-        count = int(meta.get('node_count') or 0)
+        count = state.effective_node_count()
         regions = state.landing_regions()
         tok, setc = self._csrf_pair() if user else ('', None)
         headers = self._page_headers(setc)
@@ -147,7 +146,7 @@ class MemberRoutesMixin:
         if not nodes and err:
             self._send(503, json.dumps({'error': err}).encode())
             return
-        if is_admin:
+        if is_admin and not state.pool_feed_enabled():
             counts = state.pool.counts()
         else:
             counts = {k: 0 for k in (
@@ -188,8 +187,7 @@ class MemberRoutesMixin:
         query = parse_qs(urlsplit(self.path).query)
         msg = (query.get('msg') or [''])[0]
         err = (query.get('err') or [''])[0]
-        meta = self._ctx.state.read_meta()
-        count = int(meta.get('node_count') or 0)
+        count = self._ctx.state.effective_node_count()
         host = self._ctx.pages.public_host()
         masked = f'{host}/sub/<你的专属令牌>'
         sub_url, sub_kind = '', 'token'

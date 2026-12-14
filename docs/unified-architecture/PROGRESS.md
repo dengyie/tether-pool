@@ -426,3 +426,32 @@ Verification for this documentation-only closeout:
 
 No runtime code, tests, workflows, secrets, production state, deployment, or
 Obsidian note was changed by this closeout.
+
+## Wave 1–3 Unification, SSOT Cutover & CI/CD Graduation — 2026-12-14
+
+Status: implemented, deployed, and verified on production (`tebi`).
+
+- **Wave 1A (`pool/` scoped `exp_*` HMAC credentials & share boundary, commit `366b377`)**:
+  Added `exp_<hex>` per-node export tokens (`pool/core/auth_utils.py`),
+  `is_node_export_shareable()` excluding `cn`, `residential`/`private`/`self_hosted`,
+  and unapproved `native` nodes (`pool/core/export_selector.py`), `mode=share` with
+  region balance (`pool/api/clash_export_cache.py`, `pool/api/routes_export.py`),
+  and fail-closed `503`/`407` gateway enforcement (`pool/gateway/server.py`).
+- **Wave 2 (`share/` direct `pool_feed` SSOT overlay)**:
+  Added `share/src/pool_feed.py` (`SHARE_POOL_FEED=1` on production) pulling
+  `/v1/export/clash?mode=share` with fail-closed `exp_*` validation, stripping
+  legacy `[ip-pool]` entries from `public/mango-share.yaml` and merging onto
+  Clash's `[自建]` / whitelist base pool via `apply_subscriber_relay()`.
+- **Wave 3 (Governance APIs, `/nodes`/`/health` unification, Phase 2 Outbox, CI/CD)**:
+  - `pool/`: added `POST /v1/nodes/{name}/share-policy`, `GET /v1/export/clash/share-summary`,
+    `clash_export_cache.invalidate()`, `status`/`latency_ms` export telemetry,
+    `shared/mango_shared/bytes_dir.py` integration in `ingress_usage_bridge.py`, and
+    `pool/scripts/deploy_pool.py`.
+  - `share/`: integrated `pool_feed` non-secret telemetry + `shared/mango_shared/health_map.py`
+    into `/nodes`, `landing_regions()`, `effective_node_count()`, `/health` (`pool_feed` +
+    `usage_outbox`), non-blocking `probe_pool_feed_at_startup()`, and `SHARE_BACKBONE_API_BASE`
+    fallback + `usage_payload()` in `usage_outbox.py`.
+  - CI/CD: `pool-ci.yml` and `share-ci.yml` validate `shared/tests`, `contracts/`, shell syntax,
+    and LF compliance; `share-deploy.yml` graduated to path-scoped auto-deploy on `main`
+    (gated by `Share CI`); `dengyie/mango-connect` archived; `SHARE_USAGE_OUTBOX=1` enabled on
+    `tebi` in idempotent dual-write mode.

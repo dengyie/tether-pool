@@ -327,5 +327,161 @@ class UsageOutboxFilteringAndQuarantineTests(unittest.TestCase):
             self.assertEqual(len(list((out_dir / "quarantine").glob("share-*.json"))), 2)
 
 
+class UsageOutboxAndUnifiedStateTests(unittest.TestCase):
+    def test_usage_outbox_api_base_fallback_and_stats(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ,
+            {
+                "SHARE_USAGE_OUTBOX": "1",
+                "SHARE_BACKBONE_API_BASE": "http://10.0.0.5:9100/",
+                "SHARE_BACKBONE_TOKEN": "tok-bb",
+            },
+            clear=True,
+        ):
+            state = Path(td)
+            cfg = usage_outbox.config(state)
+            self.assertTrue(cfg.enabled)
+            self.assertEqual(cfg.api_base, "http://10.0.0.5:9100")
+            self.assertEqual(cfg.token, "tok-bb")
+            usage_outbox.enqueue(cfg.directory, "hk-azure-1", [{"user": "mango", "up": 5, "down": 6}], source_batch_id="s1")
+            qdir = cfg.directory / "quarantine"
+            qdir.mkdir(parents=True, exist_ok=True)
+            (qdir / "share-dead.json").write_text("{}", encoding="utf-8")
+            st = usage_outbox.stats(state)
+            self.assertEqual(st, {"enabled": True, "pending": 1, "quarantined": 1})
+
+    def test_share_state_gateway_nodes_regions_and_health_unification(self):
+        import share_state
+        import server as srv_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            clash_dir = root / "clash" / "airports"
+            state_dir = root / "share"
+            (state_dir / "public").mkdir(parents=True, exist_ok=True)
+            (state_dir / "pool-feed").mkdir(parents=True, exist_ok=True)
+            clash_dir.mkdir(parents=True, exist_ok=True)
+
+            src_yaml = clash_dir / "mango-clash.yaml"
+            src_yaml.write_text(
+                yaml.safe_dump({
+                    "proxies": [{"name": "[自建] 🇺🇸 US-Node", "type": "vless", "server": "198.51.100.1", "port": 443, "uuid": "u-1"}],
+                    "proxy-groups": [{"name": "PROXY", "type": "select", "proxies": ["[自建] 🇺🇸 US-Node", "DIRECT"]}],
+                    "rules": ["MATCH,PROXY"],
+                }, allow_unicode=True),
+                encoding="utf-8",
+            )
+            (state_dir / "share-nodes.json").write_text(json.dumps(["[自建] 🇺🇸 US-Node"]), encoding="utf-8")
+            (state_dir / "exclude.json").write_text(json.dumps(["[ip-pool] 🇸🇬 SG · excluded-node"]), encoding="utf-8")
+            (state_dir / "node-pool.json").write_text(json.dumps({"nodes": {}}), encoding="utf-8")
+            (state_dir / "pool-dead.json").write_text(json.dumps([]), encoding="utf-8")
+
+            pf_cfg = pool_feed.PoolFeedConfig(
+                enabled=True,
+                api_base="http://127.0.0.1:9100",
+                token="tok-bb",
+                state_dir=state_dir / "pool-feed",
+            )
+            export_doc = {
+                "count": 3,
+                "proxies": [
+                    {
+                        "name": "skyward-jp-01",
+                        "display_name": "🇯🇵 JP · skyward-jp-01",
+                        "type": "http",
+                        "server": "10.144.144.32",
+                        "port": 9101,
+                        "udp": False,
+                        "username": "clash-export__node_skyward-jp-01",
+                        "password": "exp_0123456789abcdef01234567",
+                        "auth_scope": "pinned_export",
+                        "status": "degraded",
+                        "latency_ms": 182.4,
+                        "region": "jp",
+                        "score": 83,
+                    },
+                    {
+                        "name": "excluded-node",
+                        "display_name": "🇸🇬 SG · excluded-node",
+                        "type": "http",
+                        "server": "10.144.144.32",
+                        "port": 9101,
+                        "udp": False,
+                        "username": "clash-export__node_excluded-node",
+                        "password": "exp_fedcba9876543210fedcba98",
+                        "auth_scope": "pinned_export",
+                        "status": "healthy",
+                        "latency_ms": 95.0,
+                        "region": "sg",
+                        "score": 90,
+                    },
+                    {
+                        "name": "public-socks-kr",
+                        "display_name": "🇰🇷 KR · public-socks-kr",
+                        "type": "socks5",
+                        "server": "kr.example.com",
+                        "port": 1080,
+                        "udp": True,
+                        "status": "healthy",
+                        "latency_ms": 74.0,
+                        "region": "kr",
+                        "score": 92,
+                    },
+                ],
+            }
+            with patch.dict(
+                os.environ,
+                {
+                    "SHARE_STATE_DIR": str(state_dir),
+                    "SHARE_CLASH_DIR": str(root / "clash"),
+                    "SHARE_SCOPE": "whitelist",
+                    "SHARE_POOL_FEED": "1",
+                    "SHARE_BACKBONE_TOKEN": "tok-bb",
+                },
+                clear=True,
+            ):
+                proxies, st_flag, _ = pool_feed.fetch_feed(
+                    pf_cfg,
+                    urlopen=lambda *_a, **_kw: _FakeJsonResponse(export_doc),
+                )
+                self.assertEqual(st_flag, "fresh")
+                self.assertEqual(len(proxies), 3)
+
+                st = share_state.ShareState()
+                st.ensure_fresh()
+                # Member with relay=True sees private relay + public socks (except exclude.json)
+                rows_relay, err = st.gateway_nodes(include_owner_only=False, relay=True)
+                self.assertEqual(err, "")
+                by_name = {r["name"]: r for r in rows_relay}
+                self.assertIn("[ip-pool] 🇯🇵 JP · skyward-jp-01", by_name)
+                self.assertIn("[ip-pool] 🇰🇷 KR · public-socks-kr", by_name)
+                self.assertNotIn("[ip-pool] 🇸🇬 SG · excluded-node", by_name)
+                jp_row = by_name["[ip-pool] 🇯🇵 JP · skyward-jp-01"]
+                self.assertEqual(jp_row["status"], "suspect")  # mapped from pool degraded
+                self.assertEqual(jp_row["delay"], 182)
+                self.assertEqual(jp_row["source"], "ip-pool")
+                for secret_key in ("password", "username", "server", "port", "exit_ip"):
+                    self.assertNotIn(secret_key, jp_row)
+
+                # Member without relay loses private relay node
+                rows_no_relay, _ = st.gateway_nodes(include_owner_only=False, relay=False)
+                no_relay_names = {r["name"] for r in rows_no_relay}
+                self.assertNotIn("[ip-pool] 🇯🇵 JP · skyward-jp-01", no_relay_names)
+                self.assertIn("[ip-pool] 🇰🇷 KR · public-socks-kr", no_relay_names)
+
+                # Landing regions & effective count reflect merged pool_feed
+                regions = {r["region"] for r in st.landing_regions()}
+                self.assertIn("日本", regions)
+                self.assertIn("韩国", regions)
+                self.assertEqual(st.effective_node_count(), 1 + 3)
+
+                # Startup warm-up logs contract without error
+                with patch.object(srv_mod, "STATE", st):
+                    srv_mod.probe_pool_feed_at_startup()
+                pf_stat = st.pool_feed_status()
+                self.assertTrue(pf_stat["enabled"])
+                self.assertEqual(pf_stat["contract"], "clash-export.v1")
+
+
 if __name__ == "__main__":
     unittest.main()

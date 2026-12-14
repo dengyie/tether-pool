@@ -129,6 +129,34 @@ def start_manifest_probe() -> None:
     ).start()
 
 
+def probe_pool_feed_at_startup() -> None:
+    """Best-effort initial pool_feed warm-up; never blocks service startup."""
+    if not STATE.pool_feed_enabled():
+        return
+    try:
+        proxies, _ = STATE._pool_feed_proxies()
+        snap = STATE.pool_feed_status()
+        print(
+            f'mango-share pool feed startup probe: '
+            f'{len(proxies or [])} nodes status={snap.get("status")} '
+            f'contract={snap.get("contract") or "missing"}',
+            flush=True,
+        )
+    except Exception as exc:  # noqa: BLE001 - startup must remain available
+        print(f'mango-share WARN pool feed startup probe error: {exc!r}', flush=True)
+
+
+def start_pool_feed_probe() -> None:
+    """Launch non-blocking pool_feed cache warm-up at startup."""
+    if not STATE.pool_feed_enabled():
+        return
+    threading.Thread(
+        target=probe_pool_feed_at_startup,
+        name='pool-feed-startup-probe',
+        daemon=True,
+    ).start()
+
+
 class Handler(SubRoutesMixin, MemberRoutesMixin, AdminRoutesMixin, BaseShareHandler):
     _GET_ROUTES: Dict[str, Callable[['Handler'], None]] = {
         '/': lambda h: h._serve_home(),
@@ -295,6 +323,7 @@ def main() -> int:
         print(f'mango-share WARN initial render failed: {e}', flush=True)
 
     start_manifest_probe()
+    start_pool_feed_probe()
 
     if os.environ.get('SHARE_NODE_POOL', '1') != '0':
         start_pool_worker()

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 import hashlib
 import json
 import os
@@ -17,8 +18,31 @@ import node_pool
 import owner_feed
 import pool_feed
 import render_public
+import render_rules
 import share_constants as const
 import users
+
+_SHARED_ROOT = Path(__file__).resolve().parents[2] / 'shared'
+if _SHARED_ROOT.is_dir() and str(_SHARED_ROOT) not in sys.path:
+    sys.path.insert(0, str(_SHARED_ROOT))
+
+try:
+    from mango_shared.health_map import map_pool_health as _map_pool_health
+except ImportError:
+    _FALLBACK_POOL_HEALTH = {
+        'healthy': 'alive',
+        'degraded': 'suspect',
+        'half_open': 'suspect',
+        'dead': 'dead',
+        'disabled': 'unmanaged',
+        'unprobed': 'unmanaged',
+    }
+
+    def _map_pool_health(value: str, *, default: Optional[str] = None) -> str:
+        key = str(value or '').strip().lower()
+        if key in _FALLBACK_POOL_HEALTH:
+            return _FALLBACK_POOL_HEALTH[key]
+        return default if default is not None else 'unmanaged'
 
 
 class ShareState:
@@ -45,6 +69,7 @@ class ShareState:
         self._pool_feed_memo: tuple = (0.0, None)  # (expires_at, proxies|None)
         self._pool_feed_memo_key: tuple = ()
         self._pool_feed_inflight: Optional[threading.Event] = None
+        self._pool_feed_status: Dict[str, object] = {}
         # Landing-page region badges cached by out (mtime_ns, size).
         self._regions_lock = threading.Lock()
         self._regions_cache: Tuple[Optional[tuple], list] = (None, [])
@@ -99,19 +124,32 @@ class ShareState:
         return {}
 
     def landing_regions(self) -> list:
-        """Region summary badges for the landing page, cached by out (mtime_ns, size)."""
+        """Region summary badges for the landing page, cached by output signature."""
         out_path = self.paths['out']
         try:
             st = out_path.stat()
         except OSError:
             return []
-        key = (st.st_mtime_ns, st.st_size)
+        pool_proxies: Optional[list] = None
+        pool_sig = ''
+        if self.pool_feed_enabled():
+            pool_proxies, _ = self._pool_feed_proxies()
+            pool_sig = pool_feed.feed_digest(pool_proxies) if pool_proxies else 'none'
+        key = (st.st_mtime_ns, st.st_size, pool_sig)
         with self._regions_lock:
             if self._regions_cache[0] == key:
                 return list(self._regions_cache[1])
         try:
             doc = const.yaml_load(out_path.read_text(encoding='utf-8')) or {}
             names = [str(p.get('name') or '') for p in (doc.get('proxies') or [])]
+            if pool_proxies:
+                seen = set(names)
+                for p in pool_proxies:
+                    if isinstance(p, dict):
+                        pname = str(p.get('name') or '')
+                        if pname and pname not in seen:
+                            names.append(pname)
+                            seen.add(pname)
             regions = render_public.node_regions(names)
         except Exception as e:
             sys.stderr.write(f'mango-share WARN landing_regions parse failed: {e!r}\n')
@@ -119,6 +157,27 @@ class ShareState:
         with self._regions_lock:
             self._regions_cache = (key, regions)
         return list(regions)
+
+    def effective_node_count(self) -> int:
+        """Public node count combining rendered base YAML + active pool_feed count."""
+        base = int(self.read_meta().get('node_count') or 0)
+        if not self.pool_feed_enabled():
+            return base
+        with self._pool_feed_memo_lock:
+            _, memo = self._pool_feed_memo
+            if memo is not None:
+                return base + len(memo)
+        snap = self.pool_feed_status()
+        return base + int(snap.get('count') or 0)
+
+    def pool_feed_status(self) -> dict:
+        """Non-secret pool_feed telemetry for /health."""
+        cfg = pool_feed.load_config()
+        if not os.environ.get('SHARE_POOL_STATE_DIR'):
+            cfg.state_dir = self.paths['state'] / 'pool-feed'
+        with self._pool_feed_memo_lock:
+            memo_meta = dict(self._pool_feed_status) if self._pool_feed_status else None
+        return pool_feed.status_snapshot(cfg, memo_meta)
 
     def ingress_pilot(self, user: Optional[dict]) -> bool:
         """True only when the feature is on AND this user is allowlisted.
@@ -259,16 +318,27 @@ class ShareState:
             return None, cfg
         proxies: list = []
         status, reason = 'unavailable', 'error:exception'
+        fetched_iso = ''
+        contract = ''
         try:
             if not os.environ.get('SHARE_POOL_STATE_DIR'):
                 cfg.state_dir = self.paths['state'] / 'pool-feed'
             proxies, status, reason = pool_feed.fetch_feed(cfg)
+            _, fetched_iso, disk_contract = pool_feed.load_display_meta(cfg)
+            contract = cfg.last_contract_version or disk_contract or ''
         finally:
             now = time.time()
             with self._pool_feed_memo_lock:
                 ttl_wait = cfg.ttl if (proxies and status == 'fresh') else min(60, cfg.ttl)
                 self._pool_feed_memo = (now + ttl_wait, proxies or None)
                 self._pool_feed_memo_key = memo_key
+                self._pool_feed_status = {
+                    'status': status,
+                    'count': len(proxies or []),
+                    'contract': contract,
+                    'fetched_at': fetched_iso or None,
+                    'error': '' if status == 'fresh' else reason,
+                }
                 self._pool_feed_inflight = None
             leader_event.set()
         if proxies:
@@ -407,6 +477,7 @@ class ShareState:
                     pass
         info = {n['name']: n for n in export_list}
         rows = []
+        seen_names: set[str] = set()
         for name, rec in snap.items():
             if not include_owner_only and (
                 name in hidden
@@ -419,6 +490,7 @@ class ShareState:
                 status = 'pending'
             meta = info.get(name, {})
             last = rec.get('last_probe')
+            seen_names.add(name)
             rows.append({
                 'name': name,
                 'type': meta.get('type', ''),
@@ -432,6 +504,69 @@ class ShareState:
                 'fails': int(rec.get('fails') or 0),
                 'since': int(rec.get('since') or 0),
             })
+
+        if self.pool_feed_enabled():
+            pool_proxies, pool_cfg = self._pool_feed_proxies()
+            if pool_proxies and pool_cfg is not None:
+                display_meta, disk_fetched, _ = pool_feed.load_display_meta(pool_cfg)
+                try:
+                    excl_pool = {
+                        str(x).strip()
+                        for x in render_public.load_json_list(self.paths['exclude'])
+                        if x
+                    }
+                except Exception:
+                    excl_pool = set()
+                for p in pool_proxies:
+                    if not isinstance(p, dict):
+                        continue
+                    pname = str(p.get('name') or '').strip()
+                    if not pname or pname in seen_names:
+                        continue
+                    bare = render_rules._strip_prefix(pname)
+                    suffix = bare[len(pool_cfg.prefix):] if bare.startswith(pool_cfg.prefix) else bare
+                    if pname in excl_pool or suffix in excl_pool:
+                        continue
+                    dmeta = display_meta.get(pname) or {}
+                    if not include_owner_only and not relay and dmeta.get('private'):
+                        continue
+                    mapped_status = _map_pool_health(
+                        str(dmeta.get('pool_status') or 'healthy'), default='alive',
+                    )
+                    raw_lat = dmeta.get('latency_ms')
+                    delay = (
+                        int(round(float(raw_lat)))
+                        if (mapped_status in (node_pool.ALIVE, node_pool.SUSPECT)
+                            and isinstance(raw_lat, (int, float))
+                            and not isinstance(raw_lat, bool)
+                            and float(raw_lat) >= 0)
+                        else None
+                    )
+                    checked_iso = str(dmeta.get('fetched_at') or disk_fetched or '').strip()
+                    since_ts = 0
+                    if checked_iso:
+                        try:
+                            since_ts = int(
+                                datetime.fromisoformat(
+                                    checked_iso.replace('Z', '+00:00')
+                                ).timestamp()
+                            )
+                        except ValueError:
+                            since_ts = 0
+                    seen_names.add(pname)
+                    rows.append({
+                        'name': pname,
+                        'type': str(p.get('type') or 'http'),
+                        'udp': bool(p.get('udp')),
+                        'status': mapped_status,
+                        'alive': mapped_status == node_pool.ALIVE,
+                        'delay': delay,
+                        'checkedAt': checked_iso or None,
+                        'fails': 0,
+                        'since': since_ts,
+                        'source': 'ip-pool',
+                    })
+
         order = {node_pool.ALIVE: 0, node_pool.SUSPECT: 1, 'pending': 2,
                  node_pool.UNMANAGED: 3, node_pool.DEAD: 4}
         rows.sort(key=lambda n: (order.get(n['status'], 5),

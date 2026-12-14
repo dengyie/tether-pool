@@ -1,6 +1,12 @@
-# Share 发布切换说明
+# Share 发布切换说明（已完成切换）
 
-这份说明只供操作者执行发布切换。本文对应的仓库基线是
+> **状态更新（2026-12-14）**：`dengyie/mango-connect` 已正式归档（`isArchived=true`），
+> `dengyie/tether-pool` 的 `production` Secrets 与 `Share Deploy`（已验证并毕业为
+> `share/**` + `shared/**` push 自动触发 + `Share CI` 门禁）均已上线，
+> `/personal/sub-share/ci/ci-deploy.sh` 已与 `share/scripts/ci-deploy.sh` 对齐，
+> `SHARE_POOL_FEED=1` 与 `SHARE_USAGE_OUTBOX=1` 已启用。以下保留初始切换规程作审计存档。
+
+这份说明记录最初的发布切换规程。初始基线为
 `dengyie/tether-pool` `main` 合并提交
 `4b04b2e79ef9ae7f0ce24b798b794e773307b36d`，其中的 mango-connect 上游
 版本是 `556adee6b3f85252a7b4f8d96ddc8a450f4b5f9b`。
