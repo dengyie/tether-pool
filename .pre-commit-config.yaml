@@ -1,0 +1,13 @@
+# Pre-commit secret scanning via gitleaks (requires gitleaks v8.19+ on PATH:
+#   Windows: scoop install gitleaks
+#   macOS:   brew install gitleaks
+#   Linux:   https://github.com/gitleaks/gitleaks/releases)
+repos:
+  - repo: local
+    hooks:
+      - id: gitleaks
+        name: gitleaks (staged secrets scan)
+        description: Block commits containing hardcoded secrets or high-entropy credentials
+        entry: gitleaks git --pre-commit --staged --redact --no-banner
+        language: system
+        pass_filenames: false

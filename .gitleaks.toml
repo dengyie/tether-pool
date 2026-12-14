@@ -1,0 +1,44 @@
+title = "tether-pool gitleaks config"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Ignore untracked local runtime data and token backups"
+paths = [
+  '''(?i)(^|/)(backups|share/backups|data|share/data)(/|$)''',
+]
+
+[[allowlists]]
+description = "Allow placeholder values in .env.example and example YAML templates"
+paths = [
+  '''^\.env\.example$''',
+  '''\.example(\.(yaml|yml|conf))?$''',
+]
+regexes = [
+  '''CHANGE_ME_''',
+  '''example\.com''',
+]
+regexTarget = "line"
+condition = "AND"
+
+[[allowlists]]
+description = "Allow verified synthetic secret values in pool/share test suites"
+paths = [
+  '''^(pool|share)/tests/.*\.py$''',
+]
+regexes = [
+  '''(?i)^(exp_(0123456789abcdef|fedcba9876543210)|pass-topsecret-|super-export-secret|raw-master-password|LEAKED-MASTER-PASSWORD|master-gw-secret|gov-export-secret)''',
+]
+condition = "AND"
+
+[[allowlists]]
+description = "Allow synthetic Curve25519 test fixture constant REALITY_KEY in backbone unit tests"
+paths = [
+  '''^pool/tests/test_backbone_.*\.py$''',
+]
+regexes = [
+  '''^REALITY_KEY\s*=\s*"''',
+]
+regexTarget = "line"
+condition = "AND"
