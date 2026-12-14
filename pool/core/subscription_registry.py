@@ -1242,6 +1242,7 @@ class SubscriptionJobManager:
             str(self.secrets_file),
             "--",
             sys.executable,
+            "-u",
             str(scripts_dir / "sub_pool_refresh.py"),
         ], env
 

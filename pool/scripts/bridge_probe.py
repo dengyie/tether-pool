@@ -42,6 +42,30 @@ PROBE_POOL_SEGMENTS: Dict[str, Tuple[int, int]] = {
 
 _PROC_NET_TCP_PATHS: Tuple[str, ...] = ("/proc/net/tcp", "/proc/net/tcp6")
 _PROC_ROOT: str = "/proc"
+_SEM_IP_RE = re.compile(r"\d{1,3}(?:\.\d{1,3}){3}|\[[0-9a-f:]+\]")
+_SEM_DOMAIN_RE = re.compile(r"^[^.]+(?:\.[^.]+)*?\.([^.]+\.[^.]+)$")
+_PROXY_GATEWAY_TYPES = frozenset({"http", "socks5"})
+
+
+def _sem_key(p: dict) -> str:
+    """Group proxies sharing an upstream server IP or apex domain."""
+    srv = str(p.get("server") or "")
+    if _SEM_IP_RE.fullmatch(srv):
+        return srv
+    m = _SEM_DOMAIN_RE.match(srv)
+    return m.group(1).lower() if m else (srv or str(p.get("name") or ""))
+
+
+def _sem_limit_for_bucket(bucket_proxies, max_workers: int = 50) -> int:
+    """Return per-bucket semaphore limit balancing REALITY throttling with probe throughput."""
+    if not bucket_proxies:
+        return 1
+    worker_cap = max(1, int(max_workers or 1))
+    if all(str(p.get("type") or "").lower() in _PROXY_GATEWAY_TYPES for p in bucket_proxies):
+        return min(worker_cap, 8)
+    if len(bucket_proxies) <= 30:
+        return 1
+    return min(worker_cap, min(6, max(2, len(bucket_proxies) // 30)))
 
 
 def _parse_ss_ports(text):
@@ -429,20 +453,16 @@ def probe_via_listeners(
                 }
             print("probe listeners not all up after timeout; probing remaining sockets", file=sys.stderr)
 
-        # 按上游 server 分组节流: 单入口型上游对同源 IP 的并发 reality 握手限流
-        # (2026-11-22 SUB10 yuetong 实证: 17 条同 server 并发探 0/17 全拒,
-        # 逐条串行 17/17 全活)。同组串行、跨组仍吃满 max_workers —— 正常多源
-        # 订阅各节点 server 互异, 全局吞吐不受影响。
-        _ip_re = re.compile(r"\d{1,3}(?:\.\d{1,3}){3}|\[[0-9a-f:]+\]")
-        _domain_re = re.compile(r"^[^.]+(?:\.[^.]+)*?\.([^.]+\.[^.]+)$")
-        _sems = defaultdict(threading.Semaphore)
-
-        def _sem_key(p):
-            srv = str(p.get("server") or "")
-            if _ip_re.fullmatch(srv):
-                return srv
-            m = _domain_re.match(srv)
-            return m.group(1).lower() if m else (srv or p.get("name"))
+        # 按上游 server 分组节流: 小批加密节点 (<=30, 如 SUB10 单主机 reality)
+        # 严格保持并发 1 防设备数限流; HTTP/SOCKS 网关池及超大同域重试批次适度放开,
+        # 避免单域 300+ 死节点全串行触发 >45m 探活悬停。
+        buckets = defaultdict(list)
+        for p in proxies:
+            buckets[_sem_key(p)].append(p)
+        _sems = {
+            k: threading.Semaphore(_sem_limit_for_bucket(items, max_workers))
+            for k, items in buckets.items()
+        }
 
         def probe(i_p):
             i, p = i_p

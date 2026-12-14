@@ -450,3 +450,15 @@ def test_sub_pool_refresh_merges_meta_region_overrides(tmp_path, monkeypatch):
     finally:
         spr.SOURCE_REGION_OVERRIDE.clear()
         spr.SOURCE_REGION_OVERRIDE.update(orig)
+
+
+def test_subscription_job_manager_runs_sub_refresh_unbuffered(tmp_path):
+    from core.subscription_registry import SubscriptionJobManager
+
+    mgr = SubscriptionJobManager(
+        jobs_file=tmp_path / "jobs.json",
+        cron_log_file=tmp_path / "cron.log",
+        secrets_file=tmp_path / "secrets.env",
+    )
+    cmd, _env = mgr._build_command("sub")
+    assert cmd[-2:] == ["-u", str(mgr.pool_root / "scripts" / "sub_pool_refresh.py")]
