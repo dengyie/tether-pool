@@ -28,7 +28,7 @@ interface NavRoute {
   label: string;
   href: string;
   icon: UiIconName;
-  group: "导航" | "管理";
+  group: "导航" | "管理" | "独立工作台";
   hint?: string;
   shortcut?: string;
 }
@@ -50,6 +50,7 @@ const ADMIN_ROUTES: NavRoute[] = [
   ...MEMBER_ROUTES,
   { id: "admin", label: "用户管理", href: "/admin", icon: "users", group: "管理", hint: "账号配额、到期与重置" },
   { id: "audit", label: "审计流水", href: "/admin/audit", icon: "history", group: "管理", hint: "管理员操作与安全事件日志" },
+  { id: "ippool", label: "IP-Pool 运维台", href: "/ippool", icon: "layers", group: "独立工作台", hint: "独立 IP 池自动维护、订阅导入与可视化" },
 ];
 
 const MOBILE_TAB_IDS_MEMBER = ["dashboard", "nodes", "clients", "docs"] as const;
@@ -96,9 +97,15 @@ const AppShellInner: React.FC<AppShellProps> = ({
     const adminItems = routes
       .filter((r) => r.group === "管理")
       .map(({ id, label, icon }) => ({ id, label, icon }));
+    const studioItems = routes
+      .filter((r) => r.group === "独立工作台")
+      .map(({ id, label, icon }) => ({ id, label, icon }));
     const groups: SideNavGroup[] = [{ title: "导航", items: navItems }];
     if (adminItems.length > 0) {
       groups.push({ title: "管理", items: adminItems });
+    }
+    if (studioItems.length > 0) {
+      groups.push({ title: "独立工作台", items: studioItems });
     }
     return groups;
   }, [routes]);

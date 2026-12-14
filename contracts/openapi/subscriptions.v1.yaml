@@ -1,0 +1,337 @@
+openapi: 3.1.0
+info:
+  title: TetherPool Subscription Registry & Refresh Contract
+  version: subscriptions.v1
+  description: >-
+    Admin-only control-plane endpoints for dynamic subscription URL
+    preflight validation, masked registry management, and single-flight
+    background refresh execution. Raw subscription URLs are never returned.
+paths:
+  /v1/subscriptions:
+    get:
+      operationId: listSubscriptions
+      security: [{bearerAuth: []}]
+      responses:
+        '200':
+          description: Sanitized list of dynamic subscription sources and live node telemetry
+          headers:
+            X-Contract-Version:
+              schema: {type: string, enum: [subscriptions.v1]}
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SubscriptionListResponse'
+        '401': {description: Unauthorized}
+    post:
+      operationId: createSubscription
+      security: [{bearerAuth: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SubscriptionCreateRequest'
+      responses:
+        '201':
+          description: Subscription slot allocated and persisted atomically (0600)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SubscriptionMutationResponse'
+        '401': {description: Unauthorized}
+        '409': {description: Duplicate subscription URL}
+        '422': {description: Invalid or blocked URL}
+  /v1/subscriptions/preflight:
+    post:
+      operationId: preflightSubscription
+      security: [{bearerAuth: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PreflightRequest'
+      responses:
+        '200':
+          description: Preflight parse result (non-persisting)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PreflightResult'
+        '401': {description: Unauthorized}
+        '422': {description: Invalid or SSRF-blocked URL}
+  /v1/subscriptions/{slot}:
+    patch:
+      operationId: updateSubscription
+      security: [{bearerAuth: []}]
+      parameters:
+        - name: slot
+          in: path
+          required: true
+          schema: {type: integer, minimum: 1}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SubscriptionUpdateRequest'
+      responses:
+        '200':
+          description: Subscription slot updated
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [contract_version, source]
+                properties:
+                  contract_version: {type: string}
+                  source: {$ref: '#/components/schemas/SubscriptionSource'}
+        '401': {description: Unauthorized}
+        '404': {description: Slot not found}
+    delete:
+      operationId: deleteSubscription
+      security: [{bearerAuth: []}]
+      parameters:
+        - name: slot
+          in: path
+          required: true
+          schema: {type: integer, minimum: 1}
+        - name: purge
+          in: query
+          schema: {type: boolean, default: false}
+      responses:
+        '200':
+          description: Subscription soft-disabled or purged
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [contract_version, slot, deleted, purged]
+                properties:
+                  contract_version: {type: string}
+                  slot: {type: integer}
+                  deleted: {type: boolean}
+                  purged: {type: boolean}
+                  enabled: {type: boolean}
+        '401': {description: Unauthorized}
+        '404': {description: Slot not found}
+  /v1/subscriptions/probe-all:
+    post:
+      operationId: probeAllSubscriptions
+      security: [{bearerAuth: []}]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                auto_disable_dead: {type: boolean, default: false}
+      responses:
+        '200':
+          description: Batch health inspection summary across enabled subscription slots
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [contract_version, probed, ok_count, failed_count, auto_disabled_slots, results]
+                properties:
+                  contract_version: {type: string}
+                  probed: {type: integer}
+                  ok_count: {type: integer}
+                  failed_count: {type: integer}
+                  expired_slots: {type: array, items: {type: integer}}
+                  dead_slots: {type: array, items: {type: integer}}
+                  auto_disabled_slots: {type: array, items: {type: integer}}
+                  results: {type: array, items: {type: object}}
+        '401': {description: Unauthorized}
+  /v1/subscriptions/{slot}/probe:
+    post:
+      operationId: probeSubscriptionSlot
+      security: [{bearerAuth: []}]
+      parameters:
+        - name: slot
+          in: path
+          required: true
+          schema: {type: integer, minimum: 1}
+      responses:
+        '200':
+          description: Non-destructive probe of stored subscription slot
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [contract_version, source, preflight]
+                properties:
+                  contract_version: {type: string}
+                  source: {$ref: '#/components/schemas/SubscriptionSource'}
+                  preflight: {$ref: '#/components/schemas/PreflightResult'}
+        '401': {description: Unauthorized}
+        '404': {description: Slot not found}
+  /v1/subscriptions/refresh:
+    post:
+      operationId: triggerSubscriptionRefresh
+      security: [{bearerAuth: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                target: {type: string, enum: [sub, overnight], default: sub}
+                trigger: {type: string, maxLength: 64}
+      responses:
+        '202':
+          description: Single-flight refresh job accepted
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [contract_version, job]
+                properties:
+                  contract_version: {type: string}
+                  job: {$ref: '#/components/schemas/RefreshJob'}
+        '401': {description: Unauthorized}
+        '409': {description: Refresh job already running}
+  /v1/subscriptions/jobs:
+    get:
+      operationId: getSubscriptionJobs
+      security: [{bearerAuth: []}]
+      responses:
+        '200':
+          description: Active refresh job, recent history, and redacted log tail
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SubscriptionJobsResponse'
+        '401': {description: Unauthorized}
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+  schemas:
+    PreflightRequest:
+      type: object
+      required: [url]
+      properties:
+        url: {type: string, minLength: 1, maxLength: 2048}
+        timeout: {type: number, minimum: 2, maximum: 60}
+    SubscriptionCreateRequest:
+      type: object
+      required: [url]
+      properties:
+        url: {type: string, minLength: 1, maxLength: 2048}
+        label: {type: string, maxLength: 64}
+        notes: {type: string, maxLength: 240}
+        relay: {type: string, maxLength: 64}
+        region_override: {type: string, maxLength: 32}
+        enabled: {type: boolean, default: true}
+        allow_duplicate: {type: boolean, default: false}
+        run_preflight: {type: boolean, default: false}
+        trigger_refresh: {type: boolean, default: false}
+    SubscriptionUpdateRequest:
+      type: object
+      properties:
+        url: {type: [string, 'null'], maxLength: 2048}
+        label: {type: [string, 'null'], maxLength: 64}
+        notes: {type: [string, 'null'], maxLength: 240}
+        relay: {type: [string, 'null'], maxLength: 64}
+        region_override: {type: [string, 'null'], maxLength: 32}
+        enabled: {type: [boolean, 'null']}
+    PreflightResult:
+      type: object
+      required: [ok, url_masked, url_fingerprint, raw_count, valid_count, protocols, regions, checked_at]
+      properties:
+        ok: {type: boolean}
+        url_masked: {type: string}
+        url_fingerprint: {type: string}
+        duplicate_of: {type: [integer, 'null']}
+        http_status: {type: [integer, 'null']}
+        format: {type: [string, 'null']}
+        raw_count: {type: integer}
+        valid_count: {type: integer}
+        filtered_info_count: {type: integer}
+        filtered_junk_count: {type: integer}
+        protocols: {type: object, additionalProperties: {type: integer}}
+        regions: {type: object, additionalProperties: {type: integer}}
+        sample_names: {type: array, items: {type: string}}
+        userinfo: {type: [object, 'null']}
+        error: {type: [string, 'null']}
+        checked_at: {type: string}
+    SubscriptionSource:
+      type: object
+      required: [slot, env_key, tag, enabled, url_masked, url_fingerprint, label, fail_streak, slot_count, live_nodes]
+      properties:
+        slot: {type: integer}
+        env_key: {type: string}
+        tag: {type: string}
+        enabled: {type: boolean}
+        disabled_reason: {type: [string, 'null']}
+        url_masked: {type: string}
+        url_fingerprint: {type: string}
+        relay: {type: string}
+        label: {type: string}
+        notes: {type: string}
+        region_override: {type: string}
+        fail_streak: {type: integer}
+        slot_count: {type: integer}
+        live_nodes: {type: object}
+        last_probe: {type: [object, 'null']}
+        created_at: {type: [string, 'null']}
+        updated_at: {type: [string, 'null']}
+    SubscriptionListResponse:
+      type: object
+      required: [contract_version, summary, sources, available_relays]
+      properties:
+        contract_version: {type: string}
+        summary:
+          type: object
+          required: [total_sources, enabled_sources, disabled_sources, warning_sources, total_live_nodes, healthy_live_nodes]
+          properties:
+            total_sources: {type: integer}
+            enabled_sources: {type: integer}
+            disabled_sources: {type: integer}
+            warning_sources: {type: integer}
+            total_live_nodes: {type: integer}
+            healthy_live_nodes: {type: integer}
+        sources:
+          type: array
+          items: {$ref: '#/components/schemas/SubscriptionSource'}
+        available_relays:
+          type: array
+          items: {type: string}
+    SubscriptionMutationResponse:
+      type: object
+      required: [contract_version, source]
+      properties:
+        contract_version: {type: string}
+        source: {$ref: '#/components/schemas/SubscriptionSource'}
+        preflight: {type: [object, 'null']}
+        job: {type: [object, 'null']}
+    RefreshJob:
+      type: object
+      required: [id, target, trigger, status, started_at, log_lines]
+      properties:
+        id: {type: string}
+        target: {type: string}
+        trigger: {type: string}
+        status: {type: string}
+        return_code: {type: [integer, 'null']}
+        started_at: {type: string}
+        finished_at: {type: [string, 'null']}
+        log_lines: {type: array, items: {type: string}}
+    SubscriptionJobsResponse:
+      type: object
+      required: [contract_version, running, jobs, cron_log_tail]
+      properties:
+        contract_version: {type: string}
+        running: {type: boolean}
+        active_job: {type: [object, 'null']}
+        jobs:
+          type: array
+          items: {$ref: '#/components/schemas/RefreshJob'}
+        cron_log_tail:
+          type: array
+          items: {type: string}

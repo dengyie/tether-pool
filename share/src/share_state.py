@@ -348,6 +348,17 @@ class ShareState:
         print(f'pool feed: no proxies ({status}: {reason})', flush=True)
         return None, cfg
 
+    def invalidate_pool_feed_cache(self, *, refresh: bool = True) -> dict:
+        """Clear pool_feed memo and optionally force an immediate reload."""
+        with self._pool_feed_memo_lock:
+            self._pool_feed_memo = (0.0, None)
+            self._pool_feed_memo_key = ()
+        with self._regions_lock:
+            self._regions_cache = (None, [])
+        if refresh and self.pool_feed_enabled():
+            self._pool_feed_proxies()
+        return self.pool_feed_status()
+
     def ensure_user_fresh(self, user: dict) -> tuple:
         """Render (or reuse) the per-user YAML; returns (path, sha256).
         Fingerprint covers every render input plus the user's own

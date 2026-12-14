@@ -49,6 +49,10 @@ async function loadPageNode(bootstrap: PageBootstrap): Promise<React.ReactNode> 
       const { default: Page } = await import("./pages/AuditPage");
       return <Page data={bootstrap} />;
     }
+    case "ippool": {
+      const { default: Page } = await import("./pages/IpPoolPage");
+      return <Page data={bootstrap} />;
+    }
     default: {
       const exhaustive: never = bootstrap;
       return (

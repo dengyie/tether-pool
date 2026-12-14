@@ -27,6 +27,7 @@ from web import (
     AdminRoutesMixin,
     AppContext,
     BaseShareHandler,
+    IpPoolRoutesMixin,
     MemberRoutesMixin,
     SubRoutesMixin,
     _csv_cell,  # noqa: F401 - re-exported for tests
@@ -157,7 +158,7 @@ def start_pool_feed_probe() -> None:
     ).start()
 
 
-class Handler(SubRoutesMixin, MemberRoutesMixin, AdminRoutesMixin, BaseShareHandler):
+class Handler(SubRoutesMixin, MemberRoutesMixin, AdminRoutesMixin, IpPoolRoutesMixin, BaseShareHandler):
     _GET_ROUTES: Dict[str, Callable[['Handler'], None]] = {
         '/': lambda h: h._serve_home(),
         '/index.html': lambda h: h._serve_home(),
@@ -169,6 +170,11 @@ class Handler(SubRoutesMixin, MemberRoutesMixin, AdminRoutesMixin, BaseShareHand
         '/dashboard/usage': lambda h: h._serve_dashboard_usage(),
         '/api/usage': lambda h: h._serve_api_usage(),
         '/admin': lambda h: h._serve_admin(),
+        '/admin/pool': lambda h: h._serve_admin_pool_redirect(),
+        '/ippool': lambda h: h._serve_ippool(),
+        '/ippool/api/overview': lambda h: h._serve_ippool_overview(),
+        '/ippool/api/nodes': lambda h: h._serve_ippool_nodes(),
+        '/ippool/api/jobs': lambda h: h._serve_ippool_jobs(),
         '/nodes': lambda h: h._serve_nodes(),
         '/docs': lambda h: h._serve_docs(),
         '/clients': lambda h: h._serve_clients(),
@@ -213,7 +219,11 @@ class Handler(SubRoutesMixin, MemberRoutesMixin, AdminRoutesMixin, BaseShareHand
     def do_POST(self) -> None:  # noqa: N802
         path = urlsplit(self.path).path
         try:
-            limit = 256 * 1024 if path == '/ingest/traffic' else 4096
+            limit = (
+                256 * 1024
+                if path == '/ingest/traffic'
+                else (16 * 1024 if path.startswith('/ippool/api/') else 4096)
+            )
             cl_headers = self.headers.get_all('Content-Length') or []
             if len(cl_headers) > 1:
                 self.close_connection = True
@@ -242,6 +252,9 @@ class Handler(SubRoutesMixin, MemberRoutesMixin, AdminRoutesMixin, BaseShareHand
                 return
             if path == '/ingest/traffic':
                 self._post_ingest(raw)
+                return
+            if path.startswith('/ippool/api/'):
+                self._post_ippool_api(path, raw)
                 return
             form = parse_qs(raw.decode('utf-8', 'replace'), keep_blank_values=True)
             fn = self._POST_ROUTES.get(path)

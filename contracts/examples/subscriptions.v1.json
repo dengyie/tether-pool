@@ -1,0 +1,72 @@
+{
+  "contract_version": "subscriptions.v1",
+  "summary": {
+    "total_sources": 2,
+    "enabled_sources": 1,
+    "disabled_sources": 1,
+    "warning_sources": 0,
+    "total_live_nodes": 48,
+    "healthy_live_nodes": 42
+  },
+  "sources": [
+    {
+      "slot": 12,
+      "env_key": "SUB12_URL",
+      "tag": "s12",
+      "enabled": true,
+      "disabled_reason": null,
+      "url_masked": "https://sub.example.test/••••#a1b2c3",
+      "url_fingerprint": "a1b2c3d4e5f6",
+      "relay": "",
+      "label": "Example Sub A",
+      "notes": "Primary APAC subscription",
+      "region_override": "",
+      "fail_streak": 0,
+      "slot_count": 48,
+      "live_nodes": {
+        "total": 48,
+        "healthy": 42,
+        "degraded": 3,
+        "dead": 3,
+        "avg_latency_ms": 128.4,
+        "regions": {
+          "hk": 20,
+          "jp": 18,
+          "sg": 10
+        }
+      },
+      "last_probe": {
+        "ok": true,
+        "http_status": 200,
+        "format": "clash_yaml",
+        "raw_count": 50,
+        "valid_count": 48,
+        "filtered_info_count": 2,
+        "filtered_junk_count": 0,
+        "protocols": {
+          "vless": 48
+        },
+        "regions": {
+          "hk": 20,
+          "jp": 18,
+          "sg": 10
+        },
+        "userinfo": {
+          "upload_bytes": 1073741824,
+          "download_bytes": 2147483648,
+          "used_bytes": 3221225472,
+          "total_bytes": 107374182400,
+          "remaining_bytes": 104152956928,
+          "expire_ts": 1893456000
+        },
+        "error": null,
+        "checked_at": "2026-12-15T00:00:00Z"
+      },
+      "created_at": "2026-12-15T00:00:00Z",
+      "updated_at": "2026-12-15T00:00:00Z"
+    }
+  ],
+  "available_relays": [
+    "RELAY-GATEWAY-01"
+  ]
+}

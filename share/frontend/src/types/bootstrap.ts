@@ -1,3 +1,5 @@
+import type { IpPoolBootstrap } from "./ippool";
+
 export type UserRole = "anon" | "user" | "admin";
 
 export interface ClientLink {
@@ -281,4 +283,5 @@ export type PageBootstrap =
       logoutCsrf: string;
       entries: AuditEntry[];
       q: string;
-    };
+    }
+  | IpPoolBootstrap;

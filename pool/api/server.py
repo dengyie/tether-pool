@@ -35,12 +35,14 @@ from api.routes_export import (
 )
 from api.routes_nodes import build_nodes_router
 from api.routes_observability import HealthEventStore, build_observability_router
+from api.routes_subscriptions import build_subscriptions_router
 from core.allocator import AllocationEngine
 from core.metrics import MetricsCollector
 from core.models import BanReportRequest, LeaseInfo, ProxyNode
 from core.prober import Prober
 from core.router import Router
 from core.storage import Storage
+from core.subscription_registry import SubscriptionJobManager, SubscriptionRegistry
 
 CONFIG_FILE = os.environ.get(
     "IP_POOL_CONFIG",
@@ -110,6 +112,8 @@ prober = Prober(
     timeout=float(os.environ.get("IP_POOL_PROBE_TIMEOUT", str(DEFAULT_PROBE_TIMEOUT))),
 )
 _health_event_store = HealthEventStore(maxlen=500)
+subscription_registry = SubscriptionRegistry()
+subscription_jobs = SubscriptionJobManager()
 allocator = AllocationEngine(storage)
 metrics_collector = MetricsCollector(storage, health_event_store=_health_event_store)
 
@@ -310,13 +314,15 @@ _nodes_router = build_nodes_router(_STATE)
 _export_router = build_export_router(_STATE)
 _allocation_router = build_allocation_router(_STATE)
 _observability_router = build_observability_router(_STATE, auth_dependency=_backbone_auth_dep)
+_subscriptions_router = build_subscriptions_router(_STATE)
 app.include_router(_nodes_router)
 app.include_router(_export_router)
 app.include_router(_allocation_router)
 app.include_router(_observability_router)
+app.include_router(_subscriptions_router)
 
 # Re-export router endpoint callables on api.server so direct test callers continue to work.
-for _route in (*_nodes_router.routes, *_export_router.routes, *_allocation_router.routes, *_observability_router.routes):
+for _route in (*_nodes_router.routes, *_export_router.routes, *_allocation_router.routes, *_observability_router.routes, *_subscriptions_router.routes):
     _ep = getattr(_route, "endpoint", None)
     if _ep is not None and getattr(_ep, "__name__", None):
         globals().setdefault(_ep.__name__, _ep)

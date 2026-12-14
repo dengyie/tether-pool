@@ -1,0 +1,208 @@
+"""Isolated admin-only HTTP routes for the IP-Pool Autonomous Maintenance Console."""
+
+from __future__ import annotations
+
+import json
+import re
+from urllib.parse import parse_qs, quote, urlsplit
+
+import pool_admin
+
+_SUB_SLOT_ACTION_RE = re.compile(r"^/ippool/api/subscriptions/(\d+)/(probe|update|delete)$")
+
+
+class IpPoolRoutesMixin:
+    """Route handlers mounted under `/ippool` and `/ippool/api/*` (strictly admin-only)."""
+
+    def _serve_admin_pool_redirect(self) -> None:
+        user = self._current_user()
+        if user is None:
+            self._redirect("/login")
+            return
+        if user.get("role") != "admin":
+            self._redirect("/dashboard?err=" + quote("仅管理员可访问 IP-Pool 控制台"))
+            return
+        self._redirect("/ippool")
+
+    def _serve_ippool(self) -> None:
+        user = self._current_user()
+        if user is None:
+            self._redirect("/login")
+            return
+        if user.get("role") != "admin":
+            self._redirect("/dashboard?err=" + quote("仅管理员可访问 IP-Pool 控制台"))
+            return
+        tok, setc = self._csrf_pair()
+        overview = pool_admin.fetch_overview(self._ctx.state)
+        html_body = self._ctx.pages.ippool_page(
+            tok, overview, actor=str(user.get("username") or "")
+        )
+        self._send_authed_html(html_body, user, setc)
+
+    def _send_json_no_store(self, status: int, payload: dict) -> None:
+        self._send(
+            int(status),
+            json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            ctype="application/json; charset=utf-8",
+            headers=[("Cache-Control", "no-store")],
+        )
+
+    def _serve_ippool_overview(self) -> None:
+        admin = self._require_admin_api()
+        if admin is None:
+            return
+        self._send_json_no_store(200, pool_admin.fetch_overview(self._ctx.state))
+
+    def _serve_ippool_nodes(self) -> None:
+        admin = self._require_admin_api()
+        if admin is None:
+            return
+        q = parse_qs(urlsplit(self.path).query)
+        try:
+            page = int((q.get("page") or ["1"])[0])
+            page_size = int((q.get("page_size") or ["25"])[0])
+        except ValueError:
+            page, page_size = 1, 25
+        code, payload = pool_admin.fetch_nodes(
+            q=(q.get("q") or [""])[0],
+            region=(q.get("region") or [""])[0],
+            status=(q.get("status") or [""])[0],
+            policy=(q.get("policy") or [""])[0],
+            source=(q.get("source") or [""])[0],
+            page=page,
+            page_size=page_size,
+        )
+        self._send_json_no_store(code, payload)
+
+    def _serve_ippool_jobs(self) -> None:
+        admin = self._require_admin_api()
+        if admin is None:
+            return
+        code, payload = pool_admin.fetch_jobs()
+        self._send_json_no_store(code, payload)
+
+    def _post_ippool_api(self, path: str, raw: bytes) -> None:
+        admin = self._require_admin_api()
+        if admin is None:
+            return
+        body: dict = {}
+        if raw.strip():
+            try:
+                parsed = json.loads(raw.decode("utf-8", "replace"))
+                if not isinstance(parsed, dict):
+                    raise ValueError("expected JSON object")
+                body = parsed
+            except ValueError as exc:
+                self._send_json_no_store(400, {"error": f"bad json: {exc}"})
+                return
+        if not self._csrf_header_ok(body):
+            self._send_json_no_store(403, {"error": "csrf validation failed"})
+            return
+
+        actor = str(admin.get("username") or "admin")
+
+        if path == "/ippool/api/subscriptions/preflight":
+            code, payload = pool_admin.preflight_subscription(body)
+            self._send_json_no_store(code, payload)
+            return
+
+        if path == "/ippool/api/subscriptions/probe-all":
+            code, payload = pool_admin.probe_all_subscriptions(body)
+            if code == 200:
+                self._audit(
+                    actor,
+                    "ippool.sub.probe_all",
+                    probed=int(payload.get("probed") or 0),
+                    failed=int(payload.get("failed_count") or 0),
+                    auto_disabled=payload.get("auto_disabled_slots") or [],
+                )
+            self._send_json_no_store(code, payload)
+            return
+
+        if path == "/ippool/api/subscriptions":
+            code, payload = pool_admin.create_subscription(body)
+            if code in (200, 201):
+                src = payload.get("source") or {}
+                self._audit(
+                    actor,
+                    "ippool.sub.create",
+                    target=str(src.get("env_key") or ""),
+                    url_masked=str(src.get("url_masked") or ""),
+                    label=str(src.get("label") or ""),
+                )
+            self._send_json_no_store(code, payload)
+            return
+
+        if path == "/ippool/api/subscriptions/refresh":
+            code, payload = pool_admin.trigger_refresh(body)
+            if code in (200, 202):
+                job = payload.get("job") or {}
+                self._audit(
+                    actor,
+                    "ippool.sub.refresh",
+                    target=str(job.get("target") or body.get("target") or "sub"),
+                    job_id=str(job.get("id") or ""),
+                )
+            self._send_json_no_store(code, payload)
+            return
+
+        if path == "/ippool/api/pool/probe":
+            force = bool(body.get("force", False))
+            code, payload = pool_admin.trigger_pool_probe(force=force)
+            if code == 200:
+                self._audit(actor, "ippool.pool.probe", force=force)
+            self._send_json_no_store(code, payload)
+            return
+
+        if path == "/ippool/api/nodes/share-policy":
+            name = str(body.get("name") or "").strip()
+            policy = str(body.get("policy") or "").strip().lower()
+            if not name:
+                self._send_json_no_store(422, {"error": "node name is required"})
+                return
+            code, payload = pool_admin.set_node_share_policy(name, policy)
+            if code == 200:
+                sync_status = {}
+                if hasattr(self._ctx.state, "invalidate_pool_feed_cache"):
+                    sync_status = self._ctx.state.invalidate_pool_feed_cache(refresh=True)
+                payload["pool_feed"] = sync_status
+                self._audit(actor, "ippool.node.share_policy", target=name, policy=policy)
+            self._send_json_no_store(code, payload)
+            return
+
+        if path == "/ippool/api/pool-feed/sync":
+            sync_status = {}
+            if hasattr(self._ctx.state, "invalidate_pool_feed_cache"):
+                sync_status = self._ctx.state.invalidate_pool_feed_cache(refresh=True)
+            self._audit(actor, "ippool.feed.sync", count=int(sync_status.get("count") or 0))
+            self._send_json_no_store(200, {"ok": True, "pool_feed": sync_status})
+            return
+
+        m = _SUB_SLOT_ACTION_RE.match(path)
+        if m:
+            slot = int(m.group(1))
+            action = m.group(2)
+            if action == "probe":
+                code, payload = pool_admin.probe_subscription_slot(slot)
+                if code == 200:
+                    self._audit(actor, "ippool.sub.probe", target=f"SUB{slot}")
+                self._send_json_no_store(code, payload)
+                return
+            if action == "update":
+                code, payload = pool_admin.update_subscription(slot, body)
+                if code == 200:
+                    changed = sorted(k for k in body if k in ("label", "notes", "relay", "region_override", "enabled"))
+                    if "url" in body and body.get("url"):
+                        changed.append("url_rotated")
+                    self._audit(actor, "ippool.sub.update", target=f"SUB{slot}", fields=changed)
+                self._send_json_no_store(code, payload)
+                return
+            if action == "delete":
+                purge = bool(body.get("purge", False))
+                code, payload = pool_admin.delete_subscription(slot, purge=purge)
+                if code == 200:
+                    self._audit(actor, "ippool.sub.delete", target=f"SUB{slot}", purge=purge)
+                self._send_json_no_store(code, payload)
+                return
+
+        self._send_json_no_store(404, {"error": "not found"})

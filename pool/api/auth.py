@@ -21,7 +21,7 @@ AUTH_COOKIE_NAME = "ip_pool_token"
 # /v1/nodesfoo 不会因 startswith('/v1/nodes') 被误判为管理路径);
 # 尾斜杠条目按 startswith 前缀语义。
 ADMIN_PATH_PREFIXES = (
-    "/v1/nodes", "/v1/config/", "/v1/probe", "/v1/circuit/", "/v1/entries",
+    "/v1/nodes", "/v1/config/", "/v1/probe", "/v1/circuit/", "/v1/entries", "/v1/subscriptions",
 )
 
 # Exact /v1/backbone/* paths that enforce fail-closed route-level auth via

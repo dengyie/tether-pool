@@ -13,6 +13,7 @@ const PAGE_CHUNK_NAMES: Record<string, string> = {
   DocsPage: 'page-docs',
   AdminPage: 'page-admin',
   AuditPage: 'page-audit',
+  IpPoolPage: 'page-ippool',
 };
 
 export default defineConfig({
@@ -48,6 +49,13 @@ export default defineConfig({
           }
           if (id.includes('/src/components/globe/')) {
             return 'clash-globe';
+          }
+          if (
+            id.includes('/src/components/ippool/') ||
+            id.includes('/src/layout/PoolConsoleShell.') ||
+            id.includes('/src/pages/IpPoolPage.')
+          ) {
+            return 'page-ippool';
           }
           if (
             id.includes('/src/lib/') ||

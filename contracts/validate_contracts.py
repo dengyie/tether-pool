@@ -102,6 +102,7 @@ def validate_all(repo_root: Path) -> List[str]:
         "clash-export.v1.json": lambda s: s["paths"]["/v1/export/clash"]["get"]["responses"]["200"]["content"]["application/json"]["schema"],
         "health-events.v1.json": lambda s: s["paths"]["/v1/observability/summary"]["get"]["responses"]["200"]["content"]["application/json"]["schema"],
         "ingress-manifest.v1.json": lambda s: s["paths"]["/v1/backbone/entries"]["get"]["responses"]["200"]["content"]["application/json"]["schema"],
+        "subscriptions.v1.json": lambda s: s["paths"]["/v1/subscriptions"]["get"]["responses"]["200"]["content"]["application/json"]["schema"],
         "traffic-ingest.v1.json": lambda s: s["paths"]["/ingest/traffic"]["post"]["requestBody"]["content"]["application/json"]["schema"],
         "usage-push.v1.json": lambda s: s["paths"]["/v1/backbone/usage/ingest"]["post"]["requestBody"]["content"]["application/json"]["schema"],
     }

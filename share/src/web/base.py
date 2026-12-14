@@ -412,6 +412,25 @@ class BaseShareHandler(BaseHTTPRequestHandler):
         field = (form.get('csrf') or [''])[0]
         return bool(cookie) and bool(field) and hmac.compare_digest(cookie, field)
 
+    def _csrf_header_ok(self, body: dict | None = None) -> bool:
+        """Validate CSRF token via X-CSRF-Token header or JSON body field."""
+        cookie = self._cookies().get(users.CSRF_COOKIE, '')
+        header_tok = (self.headers.get('X-CSRF-Token') or '').strip()
+        body_tok = str((body or {}).get('csrf') or '').strip() if isinstance(body, dict) else ''
+        candidate = header_tok or body_tok
+        return bool(cookie) and bool(candidate) and hmac.compare_digest(cookie, candidate)
+
+    def _require_admin_api(self) -> dict | None:
+        """Return active admin user or send 401/403 JSON without redirecting."""
+        user = self._current_user()
+        if user is None:
+            self._send(401, b'{"error":"unauthorized"}')
+            return None
+        if user.get('role') != 'admin':
+            self._send(403, b'{"error":"admin only"}')
+            return None
+        return user
+
     @staticmethod
     def _field(form: dict, name: str) -> str:
         return (form.get(name) or [''])[0]

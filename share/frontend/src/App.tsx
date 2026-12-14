@@ -11,6 +11,7 @@ import ClientsPage from "./pages/ClientsPage";
 import DocsPage from "./pages/DocsPage";
 import AdminPage from "./pages/AdminPage";
 import AuditPage from "./pages/AuditPage";
+import IpPoolPage from "./pages/IpPoolPage";
 
 export interface AppProps {
   bootstrap: PageBootstrap;
@@ -38,6 +39,8 @@ function renderPage(bootstrap: PageBootstrap): React.ReactNode {
       return <AdminPage data={bootstrap} />;
     case "audit":
       return <AuditPage data={bootstrap} />;
+    case "ippool":
+      return <IpPoolPage data={bootstrap} />;
     default: {
       const exhaustive: never = bootstrap;
       return (

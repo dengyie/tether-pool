@@ -42,6 +42,28 @@ except ImportError:  # pragma: no cover
         yaml_safe_load,
     )
 
+from core.subscription_parser import (
+    JUNK_SERVERS,
+    PERMANENT_HTTP,
+    RATE_LIMITED_HTTP,
+    PermanentSubError,
+    RateLimitedSubError,
+    _CN_REGION,
+    _EN_REGION,
+    _EN_REGION_PAT,
+    _INFO_ENTRY_RE,
+    _b64_decode_loose,
+    _decode_base64_uri_subscription,
+    _decode_ss_userinfo,
+    _flag_cc,
+    _looks_like_base64_uri_list,
+    _parse_ss_uri,
+    _parse_uri_to_clash,
+    _raise_on_subscription_error,
+    redact_secrets,
+    region_of,
+)
+
 # 订阅侧拒绝的分层 (2026-11-19 review): 410/404 = 链接冻结/失效, 重试只会
 # 加重风控或纯浪费; 401/403 = 鉴权/风控拒绝, 重试有害; 429 = 限速, 语义是
 # "退避后可再试" —— 读 Retry-After 等一次, 无头时仅重试 1 次 (而非 3 次)。
@@ -51,23 +73,6 @@ _SUB_PROXY_RE = re.compile(r"^s\d+-")
 def is_sub_proxy_name(name) -> bool:
     """Match all s<N>- proxy names including two-digit/three-digit sources (SUB10+)."""
     return bool(_SUB_PROXY_RE.match(str(name or "")))
-
-
-PERMANENT_HTTP = {401, 403, 404, 410}
-RATE_LIMITED_HTTP = {429}
-
-
-class PermanentSubError(Exception):
-    """源侧永久性拒绝 (冻结/失效/鉴权), 不做重试, 直接 carry-over。"""
-
-
-class RateLimitedSubError(Exception):
-    """429 限速: 语义与永久拒绝不同 —— Retry-After 内退避一次, 超时交回主流程
-    (走 [SUB_SOURCE_FAIL] carry-over, 次日 cron 自然重试)。"""
-
-    def __init__(self, code, retry_after=None):
-        self.retry_after = retry_after
-        super().__init__(f"HTTP {code}" + (f" (Retry-After {retry_after}s)" if retry_after else ""))
 
 # bearer-token 型订阅 URL 即凭据, 仓库不落盘: 从 /etc/ip-pool-secrets.env 读。
 def _sub_sources():
@@ -93,7 +98,7 @@ MAX_PORT = 26999          # 25947-27000 为 huawei-bridge 空闲连续段 (2026-
                           # 25501-25946 被本桥 skyward(35)/teleapisub(246) listener 占用, sub 段必须跳过
 PROBE_POOL = 61001
 KEEP_BACKUPS = 7
-JUNK_SERVERS = {"127.0.0.1", "localhost", "::1", "0.0.0.0"}
+SUB_META_STATE = Path("/opt/ip-pool/data/sub_sources_meta.json")
 
 # --- 粘性槽位台账 (2026-12-10 F9 根修) -------------------------------------
 # 旧实现在 alive 顺序上编号 (port=BASE+i, name=clash-<port>-sub-<i>): 某个上游
@@ -362,297 +367,6 @@ def _classify_http_error(e):
     return e, 2  # 瞬时错误: 保持原 3 次全量重试
 
 
-# URL 即凭据铁律 (2026-12-10 二轮复盘): 错误串可能内嵌订阅 URL (库异常 / 机场
-# 错误页回显 / 自定义异常 detail)。日志只保留 scheme+host 便于定位是哪个机场,
-# path 与 query (token 都在这里) 一律打码 —— 现网 0 泄漏, 但不要依赖运气。
-_URL_RE = re.compile(r"https?://[^\s'\"<>),]+", re.I)
-_SECRET_KV_RE = re.compile(
-    r"(?i)\b(token|access_token|api_key|apikey|key|auth|sign|uuid|password|secret)"
-    r"=([^&\s'\",;]+)")
-
-
-def _mask_url(m):
-    u = str(m.group(0))
-    try:
-        parts = urllib.parse.urlsplit(u)
-    except Exception:
-        return "https://***"
-    if not parts.netloc:
-        return "https://***"
-    return f"{parts.scheme}://{parts.netloc}/***" + ("?***" if parts.query else "")
-
-
-def redact_secrets(text):
-    """把错误/日志串里的订阅 URL 与凭据参数打码 (用于所有回显异常的 print)。"""
-    s = _SECRET_KV_RE.sub(r"\1=***", str(text))
-    return _URL_RE.sub(_mask_url, s)
-
-
-def _raise_on_subscription_error(raw):
-    """Reject provider error payloads before Base64/YAML parsing can hide them."""
-    text = str(raw or "")
-    compact = re.sub(r"\s+", " ", text).strip()
-    if not compact:
-        return
-    lower = compact.lower()
-    if len(compact) <= 512 and "proxies:" not in lower and "://" not in lower:
-        markers = ("token is error", "token error", "invalid token", "token expired")
-        if any(marker in lower for marker in markers):
-            raise PermanentSubError(redact_secrets(compact[:240]))
-    if not compact.startswith("{"):
-        return
-    try:
-        payload = json.loads(compact)
-    except (TypeError, ValueError):
-        return
-    if not isinstance(payload, dict):
-        return
-    status = str(payload.get("status") or "").lower()
-    message = str(payload.get("message") or payload.get("error") or "")
-    if status in {"fail", "error", "failed"} and message:
-        raise PermanentSubError(redact_secrets(message[:240]))
-
-
-def _b64_decode_loose(s: str) -> bytes:
-    """宽松 Base64 解码: 允许末尾无 padding / 夹带换行空白。生产订阅是纯
-    b64 字符串, 但测试样本与部分机场会在 JSON 里插 \\n, 统一归一化。"""
-    s = "".join(s.split())
-    pad = "=" * (-len(s) % 4)
-    try:
-        return base64.b64decode(s + pad, validate=True)
-    except Exception:
-        # 有非 b64 杂字符 (极少数机场塞注释): 退到忽略非字母表字符
-        return base64.b64decode("".join(c for c in s if c in _B64_CHARS) + pad)
-
-
-def _looks_like_base64_uri_list(raw: str) -> bool:
-    """识别 Base64 编码的 URI 订阅 (2026-11-23 SUB11/12 接入): 整体可解码且
-    解码后含 <scheme>:// 行。机场按 UA 返回不同格式——clash-verge UA 有时仍
-    给 base64 URI 列表而非 Clash yaml。"""
-    s = "".join(raw.split())
-    if not s or any(c not in _B64_CHARS for c in s):
-        return False
-    try:
-        decoded = _b64_decode_loose(s).decode("utf-8", "replace")
-    except Exception:
-        return False
-    return bool(re.search(r"^\s*\w+://", decoded, re.M))
-
-
-_B64_CHARS = set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=")
-
-# 信息条目 (剩余流量/套餐到期/官网广告) 常伪装成 trojan 节点: 全部指向同一
-# server:port 且名字含信息词。按名字过滤, 与 normalize_source_proxies 的
-# 伪节点剔除互补。
-# 2026-12-10: 词表由裸词收紧为词组 —— 裸「订阅/重置/刷新」会误杀真实线路名
-# (如「HK-03 商宽 订阅专线」「原生IP 重置版」); 词组对 SUB35 现网 16 条订阅
-# 的剔除集合与裸词完全一致 (仍剔 4 条信息行), 只是不再有误杀面。
-_INFO_ENTRY_RE = re.compile(
-    r"剩余流量|套餐到期|官网|放丢失|建议|到期|重置剩余|重置流量"
-    r"|订阅地址|订阅链接|流量：|过期|刷新订阅|每次连接")
-
-
-def _decode_ss_userinfo(userinfo: str):
-    """SIP002 userinfo -> (method, password)。SIP002 允许 base64url(method:password)
-    (无 padding) 或明文 method:password。base64 字母表含 '/'/'_' 会干扰 urlsplit,
-    故由调用方在 raw URI 上手工切分后再传入。解码失败返回 None (宁缺勿错)。"""
-    s = urllib.parse.unquote(userinfo)
-    if ":" in s:
-        method, _, password = s.partition(":")
-        return (method, password) if method and password else None
-    pad = "=" * (-len(s) % 4)
-    for cand in (s + pad, s.replace("-", "+").replace("_", "/") + pad):
-        try:
-            dec = base64.b64decode(cand, validate=True).decode("utf-8")
-        except Exception:
-            continue
-        if ":" in dec:
-            method, _, password = dec.partition(":")
-            return (method, password) if method and password else None
-    return None
-
-
-def _parse_ss_uri(uri: str):
-    """ss:// SIP002 URI -> Clash (mihomo) ss proxy dict。不支持的 plugin / 缺
-    字段返回 None。手工切 fragment/query/userinfo@host:port, 避开 urlsplit 对
-    base64 中 '/' 的截断与对 IPv6 的歧义。"""
-    rest = uri.strip()[len("ss://"):]
-    name = ""
-    if "#" in rest:
-        rest, frag = rest.split("#", 1)
-        name = urllib.parse.unquote(frag).strip()
-    plugin = None
-    if "?" in rest:
-        rest, query = rest.split("?", 1)
-        q = urllib.parse.parse_qs(query, keep_blank_values=True)
-        plugin = (q.get("plugin") or [None])[0]
-    if "@" not in rest:
-        return None
-    userinfo, hostport = rest.rsplit("@", 1)
-    if hostport.startswith("["):
-        m = re.match(r"\[([^\]]+)\]:(\d+)$", hostport)
-        if not m:
-            return None
-        server, port = m.group(1), int(m.group(2))
-    else:
-        if ":" not in hostport:
-            return None
-        server, port_s = hostport.rsplit(":", 1)
-        if not port_s.isdigit():
-            return None
-        port = int(port_s)
-    if not server or port <= 1 or not name:
-        return None
-    cred = _decode_ss_userinfo(userinfo)
-    if not cred:
-        return None
-    method, password = cred
-    p = {"name": name, "type": "ss", "server": server, "port": port,
-         "cipher": method, "password": password, "udp": True}
-    if plugin:
-        # plugin=obfs-local;obfs=http;obfs-host=x  /  v2ray-plugin;mode=websocket;...
-        parts = urllib.parse.unquote(plugin).split(";")
-        kind = parts[0]
-        opts = {}
-        for kv in parts[1:]:
-            k, _, v = kv.partition("=")
-            opts[k] = v
-        if kind in ("obfs-local", "simple-obfs", "obfs"):
-            p["plugin"] = "obfs"
-            p["plugin-opts"] = {"mode": opts.get("obfs", "")}
-            if opts.get("obfs-host"):
-                p["plugin-opts"]["host"] = opts["obfs-host"]
-        elif kind == "v2ray-plugin":
-            p["plugin"] = "v2ray-plugin"
-            po = {}
-            for src, dst in (("mode", "mode"), ("host", "host"), ("path", "path")):
-                if opts.get(src):
-                    po[dst] = opts[src]
-            if "tls" in opts and opts["tls"].lower() not in ("0", "false", "none"):
-                po["tls"] = True
-            p["plugin-opts"] = po
-        else:
-            return None  # 未知 plugin 宁缺勿错, 不进池
-    return p
-
-
-def _parse_uri_to_clash(uri: str):
-    """单条 trojan/hysteria2/vless/ss URI -> Clash (mihomo) proxy dict; 不支持
-    的 scheme/字段缺失返回 None (宁缺勿错)。字段映射按 mihomo 配置 schema:
-
-    - trojan: password + sni/peer + allowInsecure -> skip-cert-verify
-    - hysteria2: password(可含 auth 或 uri userinfo) + sni + insecure + mport -> ports
-    - vless: uuid + sni + flow/fp/security -> reality-opts 仅当 pbk 参数在
-    - ss: SIP002 base64/明文 userinfo -> cipher/password, plugin -> plugin-opts
-    """
-    u = urllib.parse.urlsplit(uri.strip())
-    scheme = (u.scheme or "").lower()
-    if scheme == "ss":
-        return _parse_ss_uri(uri)
-    try:
-        port = u.port
-    except ValueError:
-        return None
-    if not u.hostname or not port or port <= 1:
-        return None
-    q = urllib.parse.parse_qs(u.query, keep_blank_values=True)
-    q1 = {k: v[0] for k, v in q.items()}
-    name = urllib.parse.unquote(u.fragment or "").strip()
-    server = u.hostname
-    userinfo = urllib.parse.unquote(u.username or "")
-
-    insecure = (q1.get("allowInsecure") or q1.get("insecure") or "") in ("1", "true")
-    sni = q1.get("sni") or q1.get("peer") or ""
-
-    if scheme == "trojan":
-        if not userinfo or not name:
-            return None
-        p = {"name": name, "type": "trojan", "server": server, "port": port,
-             "password": userinfo, "udp": True}
-        if sni:
-            p["sni"] = sni
-        if insecure:
-            p["skip-cert-verify"] = True
-        net = q1.get("type") or ""
-        if net and net != "tcp":
-            p["network"] = net  # grpc/ws 等; tcp 是默认省略
-        return p
-
-    if scheme == "hysteria2":
-        if not userinfo:
-            return None
-        p = {"name": name, "type": "hysteria2", "server": server, "port": port,
-             "password": userinfo}
-        if sni:
-            p["sni"] = sni
-        if insecure:
-            p["skip-cert-verify"] = True
-        if q1.get("mport"):
-            p["ports"] = q1["mport"]
-        return p
-
-    if scheme == "vless":
-        if not userinfo or (q1.get("encryption") or "none") != "none":
-            return None
-        p = {"name": name, "type": "vless", "server": server, "port": port,
-             "uuid": userinfo, "udp": True}
-        flow = q1.get("flow") or ""
-        if flow:
-            p["flow"] = flow
-        fp = q1.get("fp") or ""
-        if fp:
-            p["client-fingerprint"] = fp
-        security = (q1.get("security") or "").lower()
-        if security == "tls":
-            p["tls"] = True
-            if sni:
-                p["servername"] = sni
-            if insecure:
-                p["skip-cert-verify"] = True
-        elif security == "reality":
-            pbk = q1.get("pbk") or ""
-            if not pbk:
-                return None  # reality 必须有 public-key
-            p["tls"] = True
-            if sni:
-                p["servername"] = sni
-            p["reality-opts"] = {"public-key": pbk}
-            if q1.get("sid"):
-                p["reality-opts"]["short-id"] = q1["sid"]
-        net = (q1.get("type") or "").lower()
-        if net and net != "tcp":
-            p["network"] = net
-            if q1.get("serviceName"):
-                p["grpc-opts"] = {"grpc-service-name": q1["serviceName"]}
-            if q1.get("path"):
-                # xhttp 的 path 走 xhttp-opts (mihomo schema); 塞进 ws-opts 会
-                # 让内核按 ws transport 拨号, 对 xhttp 上游握手必失败
-                if net == "xhttp":
-                    p["xhttp-opts"] = {"path": q1["path"], "method": "GET"}
-                else:
-                    p["ws-opts"] = {"path": q1["path"]}
-        return p
-    return None
-
-
-def _decode_base64_uri_subscription(raw: str):
-    """Base64 URI 订阅整包解析: 返回 Clash proxies 列表 (过滤信息条目与
-    伪节点已由 normalize_source_proxies 兜底)。"""
-    decoded = _b64_decode_loose(raw).decode("utf-8", "replace")
-    out = []
-    for line in decoded.splitlines():
-        line = line.strip()
-        if not line or "://" not in line:
-            continue
-        name_part = urllib.parse.unquote(line.split("#", 1)[1]) if "#" in line else ""
-        if _INFO_ENTRY_RE.search(name_part):
-            continue
-        p = _parse_uri_to_clash(line)
-        if p:
-            out.append(p)
-    return out
-
-
 def fetch_and_parse(url):
     import yaml
     # 部分机场订阅拒默认 python-urllib UA (403): 与 pigeonw 刷新同款 curl 身份;
@@ -736,67 +450,6 @@ def probe_via_listeners(proxies, extra_proxies=None):
                    mode="direct", external_controller="127.0.0.1:65000", max_workers=50,
                    extra_proxies=extra_proxies)
 
-_CN_REGION = {
-    "新加坡": "sg", "香港": "hk", "台湾": "tw", "日本": "jp", "韩国": "kr",
-    "美国": "us", "加拿大": "ca", "英国": "gb", "德国": "de", "法国": "fr",
-    "荷兰": "nl", "瑞士": "ch", "俄罗斯": "ru", "越南": "vn",
-    "马来西亚": "my", "泰国": "th", "菲律宾": "ph",
-    "澳大利亚": "au", "土耳其": "tr", "阿联酋": "ae", "巴西": "br",
-    # 与 teleapi_pool_refresh.CN_REGION 对齐 (2026-11-22 SUB9 接入: 家宽源
-    # 覆盖 mx/it/ee/cm/cn 等)。顺序约束: "印度尼西亚" 必须在 "印度" 之前
-    # (region_of 按插入序子串匹配, 否则 in 前缀误标)。
-    "印度尼西亚": "id", "印度": "in", "印尼": "id",
-    "罗马尼亚": "ro", "意大利": "it", "西班牙": "es", "墨西哥": "mx",
-    "保加利亚": "bg", "以色列": "il", "波兰": "pl", "瑞典": "se",
-    "捷克": "cz", "奥地利": "at", "爱尔兰": "ie", "丹麦": "dk", "挪威": "no",
-    "芬兰": "fi", "比利时": "be", "葡萄牙": "pt", "乌克兰": "ua",
-    "南非": "za", "沙特": "sa", "埃及": "eg",
-    "智利": "cl", "哥伦比亚": "co", "秘鲁": "pe", "拉脱维亚": "lv", "立陶宛": "lt",
-    "爱沙尼亚": "ee", "白俄罗斯": "by", "阿尔巴尼亚": "al", "喀麦隆": "cm",
-    "库拉索": "cw", "中国": "cn",
-}
-
-# 英文城市/国家名兜底: 机场常用 "[vless]Tokyo1 - B Group" 这类无国家码命名。
-# 交集词 (india/indiana 类) 用词边界规避子串误报 (Indianapolis 不再命中 india);
-# 边界右侧把数字也算进来 (Tokyo1/HongKong3 是机场高频命名), 左侧保持 \b 防前缀粘连。
-_EN_REGION = {
-    "tokyo": "jp", "osaka": "jp", "japan": "jp",
-    "singapore": "sg",
-    "hongkong": "hk", "hong kong": "hk",
-    "taiwan": "tw", "taipei": "tw",
-    "frankfurt": "de", "germany": "de", "berlin": "de",
-    "california": "us-west", "los angeles": "us-west", "seattle": "us-west",
-    "london": "gb", "united kingdom": "gb",
-    "amsterdam": "nl", "netherlands": "nl",
-    "paris": "fr", "france": "fr",
-    "seoul": "kr", "korea": "kr",
-    "sydney": "au", "australia": "au",
-    "mumbai": "in", "india": "in",
-}
-_EN_REGION_PAT = re.compile(
-    r"\b(?:" + "|".join(sorted(_EN_REGION, key=len, reverse=True)) + r")\d?\b",
-    re.IGNORECASE)
-
-def _flag_cc(name):
-    """国旗 emoji (两个区域指示符) -> ISO 国家码小写; 非国旗开头的名字返回 None。"""
-    ri = [ord(ch) - 0x1F1E6 for ch in name if 0x1F1E6 <= ord(ch) <= 0x1F1FF]
-    if len(ri) >= 2:
-        return chr(ord("a") + ri[0]) + chr(ord("a") + ri[1])
-    return None
-
-def region_of(name):
-    # 优先级: 国旗 emoji > "US ..."/"s1-HK_11" 国家码 > 中文国名 > 英文城市名
-    cc = _flag_cc(name)
-    if not cc:
-        m = re.search(r"(?:^|s\d-)([A-Z]{2})(?:[\s_-]|$)", name)
-        cc = m.group(1).lower() if m else None
-    if not cc:
-        cc = next((v for k, v in _CN_REGION.items() if k in name), None)
-    if not cc:
-        m = _EN_REGION_PAT.search(name)
-        cc = _EN_REGION[m.group(0).rstrip("0123456789").lower()] if m else None
-    return "us-west" if cc == "us" else (cc or "misc")
-
 
 # 源级地理纠偏 (2026-12-10 SUB35 实证): 该机场把 12 个入口标成 香港/韩国/
 # 新加坡, 实测出口统一 JP (探活 ip-api c=JP 12/12 + CF trace `loc=JP` 双源一致)。
@@ -810,6 +463,28 @@ def region_of(name):
 # main 内用实测 cc 打 [SUB_REGION_OVERRIDE_SUSPECT] 兜底告警 (只提醒, 不改 region)。
 SOURCE_REGION_OVERRIDE = {"s35": "jp"}
 OVERRIDE_CC_MIN_AGREE = 0.6
+
+
+def merge_meta_region_overrides(meta_path=None):
+    """Overlay non-empty region_override entries from sub_sources_meta.json onto SOURCE_REGION_OVERRIDE."""
+    path = Path(meta_path or SUB_META_STATE)
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return dict(SOURCE_REGION_OVERRIDE)
+    sources = raw.get("sources") if isinstance(raw, dict) and isinstance(raw.get("sources"), dict) else raw
+    if not isinstance(sources, dict):
+        return dict(SOURCE_REGION_OVERRIDE)
+    for slot_key, entry in sources.items():
+        if not str(slot_key).isdigit() or not isinstance(entry, dict):
+            continue
+        override = str(entry.get("region_override") or "").strip().lower()
+        src_key = f"s{int(slot_key)}"
+        if override == "-":
+            SOURCE_REGION_OVERRIDE.pop(src_key, None)
+        elif override:
+            SOURCE_REGION_OVERRIDE[src_key] = override
+    return dict(SOURCE_REGION_OVERRIDE)
 
 
 def deploy_region(name):
@@ -895,6 +570,7 @@ def main():
     old_ports = []
     refresh_written = False
     try:
+        merge_meta_region_overrides()
         sources = _sub_sources()
         main = yaml_safe_load(CFG.read_text())
         old_sub = [p for p in main.get("proxies", []) if is_sub_proxy_name(p.get("name"))]
