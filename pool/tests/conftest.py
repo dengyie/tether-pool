@@ -2,7 +2,19 @@
 tests/conftest.py - Pytest fixtures and test environment isolation
 """
 
+import atexit
 import os
+import shutil
+import tempfile
+
+# api.server creates its module-level Storage() at import time, before any pytest
+# fixture can swap it. Pin that import-time handle to a throwaway DB so a test
+# run never creates or opens data/ip_pool.db inside the checkout — or the live
+# /opt/ip-pool/data on a production host. The autouse fixture below still
+# overrides IP_POOL_DB per test.
+_BOOT_DB_DIR = tempfile.mkdtemp(prefix="ip-pool-pytest-boot-")
+os.environ["IP_POOL_DB"] = os.path.join(_BOOT_DB_DIR, "boot.db")
+atexit.register(shutil.rmtree, _BOOT_DB_DIR, True)
 
 import pytest
 from core.storage import Storage

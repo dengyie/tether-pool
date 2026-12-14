@@ -170,6 +170,7 @@ def test_import_region_auto_infer_mixed_group_falls_back_global(tmp_path, monkey
     (tmp_path / "config" / "node_groups.yaml").write_text(yaml.dump(manifest))
     (tmp_path / "config" / "nodes.yaml").write_text(yaml.dump({"nodes": []}))
     bridge_yaml = tmp_path / "config" / "gtest-bridge.yaml"
+    monkeypatch.setattr(isa, "REPO", tmp_path)
     monkeypatch.setattr(isa.np, "load_manifest", lambda: {"groups": {}, "updated": ""})
     saved = {}
     monkeypatch.setattr(isa.np, "save_manifest", lambda m: saved.update(m))
@@ -202,6 +203,7 @@ def test_import_region_auto_infer_mixed_group_falls_back_global(tmp_path, monkey
 def test_import_region_explicit_passthrough(tmp_path, monkeypatch):
     """显式 --region 仍然直通 (同区组如 teleapi 明确传值语义不变)。"""
     (tmp_path / "config").mkdir()
+    monkeypatch.setattr(isa, "REPO", tmp_path)
     monkeypatch.setattr(isa.np, "load_manifest", lambda: {"groups": {}, "updated": ""})
     saved = {}
     monkeypatch.setattr(isa.np, "save_manifest", lambda m: saved.update(m))

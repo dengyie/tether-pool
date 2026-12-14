@@ -16,36 +16,39 @@ logs/
 # Test isolation artifacts (accidentally committed in e9b09c3)
 .pytest_tmp*/
 # node_pipeline: manifest 含 vendor 凭据, 仅存本地 (脱敏模板见 node_groups.example.yaml)
-config/node_groups.yaml
-config/*.bak-*
+# 2026-12-15 monorepo 收编: 带斜杠的模式在 gitignore 中锚定仓库根, 代码移到 pool/
+# 后原有 config/*、bin/mihomo 规则不再覆盖 pool/config、pool/bin。统一改成
+# **/ 前缀 (匹配任意层级), 新旧布局共用一套凭据防线。
+**/config/node_groups.yaml
+**/config/*.bak-*
 *.bak-*
 # 桥核运行时配置 (各宿主自有): vendor 凭据 + 大二进制仅存本地
 # (mihomo 二进制从 Clash Verge 复制: cp "/Applications/Clash Verge.app/Contents/MacOS/verge-mihomo" bin/mihomo)
 # 2026-11-19 review P1: 改为模式匹配 —— 逐文件枚举在新增组时必漏
 # (teleapisub-bridge.yaml 一夜之间成为凭据泄漏向量)
-config/*-bridge.yaml
-config/*-bridge/
-config/pigeonw-subscription.yaml
-bin/mihomo
+**/config/*-bridge.yaml
+**/config/*-bridge/
+**/config/pigeonw-subscription.yaml
+**/bin/mihomo
 # 自建中转节点凭据 (import_standalone.py relay 注入源), 见 NODE_ONBOARDING.md §六
-config/relay-nodes.local.yaml
+**/config/relay-nodes.local.yaml
 # 节点池注册表 = 部署侧运行时状态 (各主机自有: 生产 VPS 池 / Mac 桥核池互不相同),
 # 与代码分离; 新宿主从 config/nodes.example.yaml 起步, 生产池备份见 prod-legacy 分支
-config/nodes.yaml
+**/config/nodes.yaml
 # 本地运维备份 (含 DB 全量, 永不入库)
 backups/
-config/tethepool-bridge.yaml
-config/tethepool-bridge/
+**/config/tethepool-bridge.yaml
+**/config/tethepool-bridge/
 
 # 订阅 URL 总登记 (URL 即凭据)
-config/subscriptions.local.yaml
+**/config/subscriptions.local.yaml
 # 2026-12-06 review 泛化: 凭据防线从逐文件枚举改为模式兜底 —— *.env 与
 # config/*.local.yaml 一律不入库 (防新增环境变量文件/本地凭据漏列)
 *.env
 .env
 .env.*
 !.env.example
-config/*.local.yaml
+**/config/*.local.yaml
 # 单节点入池源 yaml (import_standalone.py --group 的凭据源, 0600 仅存本地;
 # 2026-12-02 review 惯例固化: arlong/bunny/phoenix/bringyour/cocd 同型, 模式匹配防新增漏列)
-config/standalone/*.yaml
+**/config/standalone/*.yaml
