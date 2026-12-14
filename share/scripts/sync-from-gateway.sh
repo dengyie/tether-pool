@@ -22,21 +22,21 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# Token and conditional header via stdin config, not argv, so neither appears in `ps`.
+# Token goes exclusively via stdin config, not argv, so it never appears in `ps`.
 # -q/--noproxy: curlrc on deployment hosts may configure an external proxy.
 chmod 600 "$TMP_CFG"
-{
-  printf 'url = "%s/sub/clash?token=%s"\n' "$GATEWAY" "$TOKEN"
-  if [ -s "$ETAG_FILE" ]; then
-    OLD_ETAG=$(tr -d '\r\n' < "$ETAG_FILE")
-    if [ -n "$OLD_ETAG" ]; then
-      printf 'header = "If-None-Match: %s"\n' "$OLD_ETAG"
-    fi
-  fi
-} > "$TMP_CFG"
+printf 'url = "%s/sub/clash?token=%s"\n' "$GATEWAY" "$TOKEN" > "$TMP_CFG"
 
-HTTP_CODE=$(curl -q --noproxy '*' -sS --max-time 20 -K "$TMP_CFG" \
-  -D "$TMP_HDR" -o "$TMP_BODY" -w '%{http_code}' || true)
+CURL_ARGS=(-q --noproxy '*' -sS --max-time 20 -K "$TMP_CFG" -D "$TMP_HDR" -o "$TMP_BODY" -w '%{http_code}')
+if [ -s "$ETAG_FILE" ]; then
+  OLD_ETAG=$(tr -d '\r\n' < "$ETAG_FILE")
+  if [ -n "$OLD_ETAG" ]; then
+    # Pass If-None-Match as direct argv rather than -K so quoted ETags ("...") are preserved verbatim.
+    CURL_ARGS+=(-H "If-None-Match: $OLD_ETAG")
+  fi
+fi
+
+HTTP_CODE=$(curl "${CURL_ARGS[@]}" || true)
 
 if [ "$HTTP_CODE" = "304" ]; then
   exit 0
