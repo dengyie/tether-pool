@@ -133,6 +133,11 @@ _EXPORT_CLASH_EXCLUDE_CN = os.environ.get("IP_POOL_EXPORT_EXCLUDE_CN", "1").stri
 )
 _EXPORT_CLASH_FD_CAP = int(os.environ.get("IP_POOL_EXPORT_FD_CAP", "8"))
 _EXPORT_CLASH_MAX_NEW = int(os.environ.get("IP_POOL_EXPORT_MAX_NEW", "5"))
+_EXPORT_CLASH_REGION_CAP = int(os.environ.get("IP_POOL_EXPORT_REGION_CAP", "0"))
+_EXPORT_CLASH_EXCLUDE_NATIVE = os.environ.get(
+    "IP_POOL_EXPORT_EXCLUDE_NATIVE", "0"
+).strip().lower() in ("1", "true", "yes", "on")
+_EXPORT_SECRET = os.environ.get("GATEWAY_EXPORT_SECRET", "").strip()
 # Generation cache for /v1/export/clash (single generation per probe sweep; refreshed
 # by lifecycle.scheduled_probe_sweep and lazily on cold start/TTL expiry).
 _clash_export_cache: Dict[Any, Any] = {}

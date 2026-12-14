@@ -6,19 +6,22 @@ No `api.server` import: `build_export_router(state)` reads `storage`,
 `_EXPORT_RELAY_PORT` dynamically from `state` per request.
 """
 
+import os
 import urllib.parse
 from typing import Any, Dict, Optional
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Query, Response
 from fastapi.responses import PlainTextResponse
 
 from api import clash_export_cache
+from core.auth_utils import derive_export_password
 from core.export_selector import (
     SelectionConfig,
     export_score as _selector_export_score,
     fault_domain_of,
 )
 from core.models import ProxyNode
+from core.storage_base import canonical_region
 
 # Clash 客户端订阅导出 (2026-12-03, mihomo-suite ip-pool-import.py 消费):
 # 每次拉取都应得到同一批"最优节点"的稳定视图, 因此排序必须确定性 ——
@@ -40,6 +43,24 @@ _EXPORT_CLASH_MAX_LIMIT = 100
 # 也由它派生), 因此这里直接取 dataclass 默认值, 不再重复字面量 —— 重复字面量
 # 正是缓存键与路由默认值分裂的原因。
 _EXPORT_CLASH_DEFAULT_MIN_SCORE = SelectionConfig.min_score
+
+
+_REGION_FLAGS = {
+    "hk": "🇭🇰 HK", "jp": "🇯🇵 JP", "sg": "🇸🇬 SG", "tw": "🇹🇼 TW",
+    "us": "🇺🇸 US", "us-west": "🇺🇸 US-W", "us-east": "🇺🇸 US-E", "us-central": "🇺🇸 US-C",
+    "de": "🇩🇪 DE", "gb": "🇬🇧 GB", "kr": "🇰🇷 KR", "nl": "🇳🇱 NL",
+    "fr": "🇫🇷 FR", "ca": "🇨🇦 CA", "au": "🇦🇺 AU", "in": "🇮🇳 IN",
+    "th": "🇹🇭 TH", "vn": "🇻🇳 VN", "id": "🇮🇩 ID", "ph": "🇵🇭 PH",
+    "my": "🇲🇾 MY", "tr": "🇹🇷 TR", "br": "🇧🇷 BR", "mx": "🇲🇽 MX",
+    "it": "🇮🇹 IT", "es": "🇪🇸 ES", "pl": "🇵🇱 PL", "se": "🇸🇪 SE",
+    "fi": "🇫🇮 FI", "no": "🇳🇴 NO", "ch": "🇨🇭 CH", "ru": "🇷🇺 RU",
+}
+
+
+def _format_display_name(node: ProxyNode) -> str:
+    canon = canonical_region(node.region) or "global"
+    prefix = _REGION_FLAGS.get(canon, f"🌐 {canon.upper()}")
+    return f"{prefix} · {node.name}"
 
 
 def _encode_pinned_node(name: str) -> str:
@@ -166,11 +187,13 @@ def build_export_router(state: Any) -> APIRouter:
 
     @router.get("/v1/export/clash")
     def export_clash(
+        response: Response,
         limit: int = Query(_EXPORT_CLASH_DEFAULT_LIMIT, ge=1, le=_EXPORT_CLASH_MAX_LIMIT,
                            description="Max nodes returned (best-score first)"),
         min_score: int = Query(_EXPORT_CLASH_DEFAULT_MIN_SCORE, ge=0, le=100,
                                description="Minimum export_score (provenance-free) to be exported"),
         region: Optional[str] = Query(None, max_length=64, description="Optional exact region filter"),
+        mode: Optional[str] = Query(None, pattern="^(default|share)$", description="Export profile ('share' excludes native VPS and enforces region balance)"),
     ):
         """Export one cached generation of pinned relay Clash entries.
 
@@ -193,34 +216,45 @@ def build_export_router(state: Any) -> APIRouter:
         pinned 请求在网关 fail-closed 503, 绝不替换出口 —— 消费方无需也不允许
         直连节点原 server (原 server 可能仅 mesh 内可达)。
         """
+        response.headers["X-Contract-Version"] = "clash-export.v1"
         snapshot = clash_export_cache.get_export(
-            state, limit=limit, min_score=min_score, region=region,
+            state, limit=limit, min_score=min_score, region=region, mode=mode,
         )
         relay_host = state._EXPORT_RELAY_HOST
         relay_port = state._EXPORT_RELAY_PORT
+        export_secret = (
+            getattr(state, "_EXPORT_SECRET", "")
+            or os.environ.get("GATEWAY_EXPORT_SECRET", "")
+        ).strip()
         proxies = []
         for n in snapshot.nodes:
             server_addr = n.host
             port_num = n.port
             proxy_type = "socks5"
             username_val = None
+            password_val = None
+            auth_scope = None
             udp_val = True
 
             if relay_host:
                 # 改写为中继网关出口: server 指向 relay host (如 tebi mesh IP),
                 # port 指向网关 :9101, type=http (网关入站协议), 用户名是纯路由
                 # 元数据 (dunder node_ 钉住凭据, 节点名经 _encode_pinned_node 编码)。
-                # 密码绝不出口 (2026-12-04 口径): 导出体不含 GATEWAY_PASSWORD,
-                # 由 tebi 受信任 import 侧本地读取 secret 补入; udp=false (网关
-                # HTTP 入站不承载 UDP relay)。
+                # 密码绝不出口 (2026-12-04 口径): 导出体永不含主 GATEWAY_PASSWORD,
+                # 当配置 GATEWAY_EXPORT_SECRET 时派生每节点仅限 pinned_node 出口的
+                # HMAC 限权口令 `exp_*` (不可越权路由或写入绑定)。
                 server_addr = relay_host
                 port_num = relay_port
                 proxy_type = "http"
                 username_val = f"clash-export__node_{_encode_pinned_node(n.name)}"
                 udp_val = False
+                if export_secret:
+                    password_val = derive_export_password(export_secret, n.name)
+                    auth_scope = "pinned_export"
 
             proxy_entry = {
                 "name": n.name,
+                "display_name": _format_display_name(n),
                 "type": proxy_type,
                 "server": server_addr,
                 "port": port_num,
@@ -236,6 +270,10 @@ def build_export_router(state: Any) -> APIRouter:
             }
             if username_val:
                 proxy_entry["username"] = username_val
+            if password_val:
+                proxy_entry["password"] = password_val
+            if auth_scope:
+                proxy_entry["auth_scope"] = auth_scope
             proxies.append(proxy_entry)
         return {
             "count": len(proxies),

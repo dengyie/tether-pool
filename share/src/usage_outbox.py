@@ -72,16 +72,66 @@ def _normalized_updates(updates: Iterable[Mapping[str, Any]]) -> list[dict[str, 
         if not isinstance(item, Mapping):
             continue
         user = str(item.get("user", "")).strip().lower()
-        try:
-            up = int(item.get("up", 0) or 0)
-            down = int(item.get("down", 0) or 0)
-        except (TypeError, ValueError):
+        raw_up = item.get("up", 0)
+        raw_down = item.get("down", 0)
+        if isinstance(raw_up, bool) or isinstance(raw_down, bool):
             continue
-        if not user or up < 0 or down < 0 or up > MAX_BATCH_BYTES or down > MAX_BATCH_BYTES:
+        if raw_up is None:
+            raw_up = 0
+        if raw_down is None:
+            raw_down = 0
+        if not isinstance(raw_up, int) or not isinstance(raw_down, int):
             continue
-        if up or down:
-            normalized.append({"user": user, "up": up, "down": down})
+        if not user or raw_up < 0 or raw_down < 0 or raw_up > MAX_BATCH_BYTES or raw_down > MAX_BATCH_BYTES:
+            continue
+        if raw_up or raw_down:
+            normalized.append({"user": user, "up": raw_up, "down": raw_down})
     return sorted(normalized, key=lambda row: (str(row["user"]), int(row["up"]), int(row["down"])))
+
+
+def allowed_backbone_entries(
+    state_dir: Path,
+    env: Optional[Mapping[str, str]] = None,
+) -> Optional[set[str]]:
+    """Return known Backbone entry IDs for outbox filtering, or None when unconfigured."""
+    source = os.environ if env is None else env
+    raw_allowed = str(source.get("SHARE_USAGE_OUTBOX_ALLOWED_ENTRIES") or "").strip()
+    if raw_allowed:
+        explicit = {item.strip() for item in raw_allowed.split(",") if item.strip()}
+        if explicit:
+            return explicit
+    manifest_path = state_dir / "backbone" / "backbone-ingress.json"
+    if manifest_path.is_file():
+        try:
+            doc = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            doc = None
+        entries = doc.get("entries") if isinstance(doc, dict) else None
+        if isinstance(entries, list):
+            return {
+                str(e.get("entry_id")).strip()
+                for e in entries
+                if isinstance(e, Mapping) and isinstance(e.get("entry_id"), str) and e.get("entry_id").strip()
+            }
+    if source.get("SHARE_BACKBONE_INGRESS", "") == "1":
+        return set()
+    return None
+
+
+def should_enqueue_node(
+    state_dir: Path,
+    node: str,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+    allowed_entries: Optional[set[str]] = None,
+) -> bool:
+    clean_node = str(node or "").strip()
+    if not clean_node:
+        return False
+    allowed = allowed_entries if allowed_entries is not None else allowed_backbone_entries(state_dir, env=env)
+    if allowed is not None:
+        return clean_node in allowed
+    return clean_node != "tebi-relay"
 
 
 def deterministic_batch_id(node: str, updates: Iterable[Mapping[str, Any]], source_batch_id: Optional[str] = None) -> str:
@@ -149,12 +199,23 @@ def enqueue_after_ingest(
     node: str,
     updates: Iterable[Mapping[str, Any]],
     source_batch_id: Optional[str],
+    *,
+    now: Optional[int] = None,
+    allowed_entries: Optional[set[str]] = None,
 ) -> Optional[Path]:
     """Best-effort enqueue hook; quota writes must never fail because of it."""
     if not enabled():
         return None
+    if not should_enqueue_node(state_dir, node, allowed_entries=allowed_entries):
+        return None
     try:
-        return enqueue(config(state_dir).directory, node, updates, source_batch_id=source_batch_id)
+        return enqueue(
+            config(state_dir).directory,
+            node,
+            updates,
+            source_batch_id=source_batch_id,
+            now=now,
+        )
     except OSError as exc:
         LOGGER.warning("usage outbox write failed: %s", exc)
         return None
@@ -184,6 +245,15 @@ def pending_files(directory: Path) -> list[Path]:
     return sorted(path for path in directory.glob("share-*.json") if path.is_file())
 
 
+def _quarantine_batch(path: Path, reason: str) -> None:
+    try:
+        qdir = path.parent / "quarantine"
+        qdir.mkdir(parents=True, exist_ok=True)
+        path.replace(qdir / path.name)
+    except OSError as exc:
+        LOGGER.warning("usage outbox quarantine failed for %s (%s): %s", path.name, reason, exc)
+
+
 def flush(cfg: OutboxConfig, post: Optional[Callable[[OutboxConfig, dict[str, Any]], None]] = None) -> FlushResult:
     """Deliver pending batches; failed files remain for the next attempt."""
     if not cfg.enabled:
@@ -198,15 +268,30 @@ def flush(cfg: OutboxConfig, post: Optional[Callable[[OutboxConfig, dict[str, An
     for path in files:
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
-            if not isinstance(payload, dict) or not isinstance(payload.get("batch_id"), str):
-                skipped += 1
-                continue
+        except (OSError, ValueError) as exc:
+            LOGGER.warning("usage outbox quarantined unreadable batch %s: %s", path.name, exc)
+            _quarantine_batch(path, "unreadable")
+            skipped += 1
+            continue
+        if not isinstance(payload, dict) or not isinstance(payload.get("batch_id"), str):
+            LOGGER.warning("usage outbox quarantined malformed batch %s", path.name)
+            _quarantine_batch(path, "malformed")
+            skipped += 1
+            continue
+        try:
             response = sender(cfg, payload)
             path.unlink()
             if isinstance(response, Mapping) and response.get("duplicate") is True:
                 skipped += 1
             else:
                 delivered += 1
+        except urllib.error.HTTPError as exc:
+            if 400 <= int(exc.code) < 500 and int(exc.code) not in (408, 429):
+                LOGGER.warning("usage outbox quarantined permanent HTTP %s for %s", exc.code, path.name)
+                _quarantine_batch(path, f"http-{exc.code}")
+                skipped += 1
+            else:
+                LOGGER.warning("usage outbox delivery deferred for %s: HTTP %s", path.name, exc.code)
         except (OSError, ValueError, TypeError, urllib.error.URLError) as exc:
             LOGGER.warning("usage outbox delivery deferred for %s: %s", path.name, exc)
     return FlushResult(len(files), delivered, max(0, len(files) - delivered - skipped), skipped)

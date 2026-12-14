@@ -20,7 +20,8 @@ from typing import Optional, Tuple, Dict, List, Any
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from core.models import ProxyNode, RelayMode, ProbeResult, HealthStatus, fmt_exc
-from core.auth_utils import secret_eq
+from core.auth_utils import secret_eq, verify_export_password
+from core.export_selector import is_node_export_shareable
 from core.storage import Storage
 from core.router import Router
 from core.failover import FailureDomainIsolator, EasytierPeerMonitor
@@ -234,6 +235,7 @@ class ForwardProxyGateway:
         # 约定的 "tetherpool"，网关从不校验 —— mesh 内任意进程可用任意/空密码消费全池
         # 出口。设 GATEWAY_PASSWORD 后强制校验（空值=维持旧行为，测试/本地零成本）。
         self.password: Optional[str] = os.environ.get("GATEWAY_PASSWORD", "").strip() or None
+        self.export_secret: Optional[str] = os.environ.get("GATEWAY_EXPORT_SECRET", "").strip() or None
         # R3: one isolator per gateway; it degrades to single-node reporting for
         # domains that contain only one listener.
         self.isolator = isolator or FailureDomainIsolator(storage, router)
@@ -644,6 +646,7 @@ class ForwardProxyGateway:
         target_host: str,
         target_port: int,
         service: Optional[str],
+        scoped_export: bool = False,
     ):
         """钉住节点的单次拨号路径 (2026-12-04 clash 导出中继)。
 
@@ -670,6 +673,15 @@ class ForwardProxyGateway:
             raise UpstreamFailoverError(
                 ERR_POOL_EXHAUSTED,
                 f"Pinned node {pinned_node} not found in pool",
+            )
+        if scoped_export and not is_node_export_shareable(
+            node, exclude_cn=True, exclude_residential=True, exclude_native=True,
+        ):
+            self._record_attempts(1)
+            await self._record_pinned_refusal("export_forbidden")
+            raise UpstreamFailoverError(
+                ERR_POOL_EXHAUSTED,
+                f"Pinned node {pinned_node} is not shareable via scoped export credentials",
             )
         if node.status not in (HealthStatus.HEALTHY.value, HealthStatus.DEGRADED.value,
                                HealthStatus.HALF_OPEN.value):
@@ -778,6 +790,7 @@ class ForwardProxyGateway:
         region_strict: bool = False,
         bind_persist: bool = False,
         pinned_node: Optional[str] = None,
+        scoped_export: bool = False,
     ):
         """
         Opens the upstream SOCKS5 tunnel for an account, bounded by `max_attempts` (R1).
@@ -804,6 +817,7 @@ class ForwardProxyGateway:
         if pinned_node is not None:
             return await self._open_pinned_upstream(
                 pinned_node, target_host, target_port, service,
+                scoped_export=scoped_export,
             )
         excluded: set = set()
         last_err: Optional[Exception] = None
@@ -1097,7 +1111,7 @@ class ForwardProxyGateway:
 
     async def _open_upstream_or_respond(
         self, client_writer: asyncio.StreamWriter, route_ctx: "RoutingContext",
-        target_host: str, target_port: int,
+        target_host: str, target_port: int, scoped_export: bool = False,
     ):
         """_open_upstream + 三类异常 -> 直接向客户端写响应并返回 None。
 
@@ -1118,6 +1132,7 @@ class ForwardProxyGateway:
                 region_strict=route_ctx.region_strict,
                 bind_persist=route_ctx.bind_persist,
                 pinned_node=route_ctx.pinned_node,
+                scoped_export=scoped_export,
             )
         except NoPoolNodesError:
             # 2026-11-23 G2: 死代码通道审计发现 —— NoPoolNodesError 全仓无 raise
@@ -1163,6 +1178,30 @@ class ForwardProxyGateway:
             return False
         presented = decoded.split(":", 1)[1] if ":" in decoded else ""
         return secret_eq(presented, self.password or "")
+
+    def _authenticate_request(
+        self, auth_header: str, route_ctx: "RoutingContext"
+    ) -> Tuple[bool, bool]:
+        """Authenticate Proxy-Authorization; return `(authorized, is_scoped_export)`."""
+        if self.password and self._password_ok(auth_header):
+            return True, False
+        if self.export_secret and auth_header and auth_header.lower().startswith("basic "):
+            try:
+                decoded = _decode_basic_userpass(auth_header)
+            except Exception:
+                return False, False
+            presented = decoded.split(":", 1)[1] if ":" in decoded else ""
+            if (
+                route_ctx.pinned_node
+                and not route_ctx.force_rebind
+                and not route_ctx.bind_persist
+                and (route_ctx.service or "") in ("", "default")
+                and verify_export_password(
+                    self.export_secret, route_ctx.pinned_node, presented
+                )
+            ):
+                return True, True
+        return False, False
 
     async def handle_client(self, client_reader: asyncio.StreamReader, client_writer: asyncio.StreamWriter):
         peer = client_writer.get_extra_info("peername")
@@ -1245,8 +1284,12 @@ class ForwardProxyGateway:
             # GATEWAY_PASSWORD is set, every request (CONNECT / plain HTTP / headers-only
             # routing) must present it in Proxy-Authorization. /metrics exempt so
             # Prometheus scrapers need no proxy credentials.
-            if self.password and not self._metrics_exempt(method, target):
-                if not self._password_ok(headers_dict.get("proxy-authorization", "")):
+            is_scoped_export = False
+            if (self.password or self.export_secret) and not self._metrics_exempt(method, target):
+                ok, is_scoped_export = self._authenticate_request(
+                    headers_dict.get("proxy-authorization", ""), route_ctx
+                )
+                if not ok:
                     # 提取 presented username 做观测 (与 F1 同规: utf-8/replace 解码,
                     # 只留用户名前 40 字符, 不落密码), 用于定位无凭据/坏凭据的调用方。
                     # pre-auth 可控输入: 不可打印字符一律替 '?' —— 防日志伪造
@@ -1314,6 +1357,7 @@ class ForwardProxyGateway:
 
                 upstream = await self._open_upstream_or_respond(
                     client_writer, route_ctx, target_host, target_port,
+                    scoped_export=is_scoped_export,
                 )
                 if upstream is None:
                     return
@@ -1376,6 +1420,7 @@ class ForwardProxyGateway:
 
                 upstream = await self._open_upstream_or_respond(
                     client_writer, route_ctx, target_host, target_port,
+                    scoped_export=is_scoped_export,
                 )
                 if upstream is None:
                     return

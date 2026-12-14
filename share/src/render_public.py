@@ -21,6 +21,7 @@ from typing import Any, Dict, List, Optional, Tuple
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ingress as _ingress
 import owner_feed as _owner_feed
+import pool_feed as _pool_feed
 import render_rules as _rules
 import share_constants as _sh
 import store_io
@@ -165,6 +166,8 @@ def render_user(source_path: Path, share_nodes_path: Path, exclude_path: Path,
                 ingress_entries: Optional[List[Dict[str, Any]]] = None,
                 owner_feed_proxies: Optional[List[Dict[str, Any]]] = None,
                 owner_feed_config: Optional[_owner_feed.OwnerFeedConfig] = None,
+                pool_feed_proxies: Optional[List[Dict[str, Any]]] = None,
+                pool_feed_config: Optional[_pool_feed.PoolFeedConfig] = None,
                 config: Optional[RenderConfig] = None,
                 ) -> Dict[str, Any]:
     """Per-user render: substitute user credentials and enforce per-user leak gate."""
@@ -183,6 +186,8 @@ def render_user(source_path: Path, share_nodes_path: Path, exclude_path: Path,
                    ingress_entries=ingress_entries,
                    owner_feed_proxies=(owner_feed_proxies if include_owner_only else None),
                    owner_feed_config=(owner_feed_config if include_owner_only else None),
+                   pool_feed_proxies=pool_feed_proxies,
+                   pool_feed_config=pool_feed_config,
                    config=cfg)
 
 
@@ -240,6 +245,16 @@ def _render_full_mirror(source_path: Path, out_path: Path,
     out_bytes = source_bytes
     source_count = node_count
     exclude = list(exclude or [])
+    if os.environ.get('SHARE_POOL_FEED', '') == '1' and isinstance(doc, dict):
+        # When direct pool_feed is enabled, drop any legacy gateway [ip-pool]
+        # entries from the unauthenticated static mirror so no shared gateway
+        # password ever lands in public/mango-share.yaml.
+        exclude.extend(
+            str(p.get('name') or '')
+            for p in (doc.get('proxies') or [])
+            if isinstance(p, dict)
+            and _rules._strip_prefix(str(p.get('name') or '')).startswith(_pool_feed.POOL_PREFIX)
+        )
     eff_prefixes = _effective_owner_prefixes(cfg.owner_only_prefixes)
     if not include_owner_only and eff_prefixes:
         if not isinstance(doc, dict):
@@ -344,13 +359,42 @@ def _apply_user_overlays_stage(
     ingress_entries: Optional[List[Dict[str, Any]]],
     owner_feed_proxies: Optional[List[Dict[str, Any]]],
     owner_feed_config: Optional[_owner_feed.OwnerFeedConfig],
+    pool_feed_proxies: Optional[List[Dict[str, Any]]] = None,
+    pool_feed_config: Optional[_pool_feed.PoolFeedConfig] = None,
+    exclude: Optional[List[str]] = None,
     config: RenderConfig,
-) -> Tuple[List[Dict[str, Any]], Optional[List[Any]], Optional[List[Any]], int, bool, Optional[Dict[str, Any]], set, Optional[Dict[str, Any]], Optional[str]]:
+) -> Tuple[List[Dict[str, Any]], Optional[List[Any]], Optional[List[Any]], int, bool, Optional[Dict[str, Any]], set, Optional[Dict[str, Any]], Optional[str], Optional[Dict[str, Any]]]:
     if user_credentials is not None:
         _rules.substitute_credentials(picked, user_credentials, cred_map)
 
     final_groups = public_groups
     final_rules = public_rules
+
+    pool_group: Optional[Dict[str, Any]] = None
+    pool_added_names: set = set()
+    if pool_feed_proxies:
+        pool_cfg = pool_feed_config or _pool_feed.load_config()
+        legacy_names = {
+            str(p.get('name') or '')
+            for p in picked
+            if isinstance(p, dict)
+            and _rules._strip_prefix(str(p.get('name') or '')).startswith(pool_cfg.prefix)
+        }
+        if legacy_names:
+            picked = [p for p in picked if str(p.get('name') or '') not in legacy_names]
+            if final_groups is not None:
+                final_groups = prune_groups(final_groups, legacy_names)
+        existing_pool_names = {str(p.get('name') or '') for p in picked if isinstance(p, dict)}
+        added_pool, pool_group = _pool_feed.build_overlay(
+            pool_feed_proxies,
+            pool_cfg,
+            exclude=exclude or (),
+            existing_names=existing_pool_names,
+        )
+        if added_pool:
+            picked.extend(added_pool)
+            pool_added_names = {p['name'] for p in added_pool}
+
     relay_dropped = 0
     relay_added = False
     if config.subscriber_relay and user_credentials is not None:
@@ -366,7 +410,15 @@ def _apply_user_overlays_stage(
         if relay_dropped:
             dropped_by_relay = pre_relay_names - {p['name'] for p in picked}
             final_groups = prune_subscriber_groups(
-                public_groups or [], dropped_by_relay, final_rules or [])
+                final_groups or [], dropped_by_relay, final_rules or [])
+            if pool_group is not None and (pool_added_names & dropped_by_relay):
+                remaining_pool = [
+                    n for n in pool_group.get('proxies', []) if n not in dropped_by_relay
+                ]
+                if remaining_pool:
+                    pool_group['proxies'] = remaining_pool
+                else:
+                    pool_group = None
 
     ingress_group: Optional[Dict[str, Any]] = None
     if user_credentials is not None and ingress_entries:
@@ -412,6 +464,7 @@ def _apply_user_overlays_stage(
     return (
         picked, final_groups, final_rules, relay_dropped, relay_added,
         ingress_group, owner_feed_names, owner_feed_group, owner_feed_target,
+        pool_group,
     )
 
 
@@ -426,6 +479,7 @@ def _assemble_groups_and_rules_stage(
     owner_feed_names: set,
     owner_feed_group: Optional[Dict[str, Any]],
     owner_feed_target: Optional[str],
+    pool_group: Optional[Dict[str, Any]] = None,
     has_user_creds: bool,
 ) -> Tuple[Optional[List[Any]], Optional[List[Any]]]:
     names = [p['name'] for p in picked]
@@ -457,6 +511,17 @@ def _assemble_groups_and_rules_stage(
 
     if relay_added:
         _wire_group(relay_pool_group_for())
+    if pool_group is not None:
+        pg_name = pool_group['name']
+        existing_pg = next(
+            (g for g in (final_groups or []) if isinstance(g, dict) and g.get('name') == pg_name),
+            None,
+        )
+        if existing_pg is not None:
+            existing_pg['proxies'] = list(pool_group['proxies'])
+            _wire_target(pg_name)
+        else:
+            _wire_group(pool_group)
     if ingress_group is not None:
         _wire_group(ingress_group)
     if owner_feed_group is not None:
@@ -503,6 +568,8 @@ def _render(source_path: Path, share_nodes_path: Path, exclude_path: Path,
             ingress_entries: Optional[List[Dict[str, Any]]] = None,
             owner_feed_proxies: Optional[List[Dict[str, Any]]] = None,
             owner_feed_config: Optional[_owner_feed.OwnerFeedConfig] = None,
+            pool_feed_proxies: Optional[List[Dict[str, Any]]] = None,
+            pool_feed_config: Optional[_pool_feed.PoolFeedConfig] = None,
             config: Optional[RenderConfig] = None,
             ) -> Dict[str, Any]:
     cfg = config or current_config(scope=scope)
@@ -529,6 +596,7 @@ def _render(source_path: Path, share_nodes_path: Path, exclude_path: Path,
     (
         picked, final_groups, final_rules, relay_dropped, relay_added,
         ingress_group, owner_feed_names, owner_feed_group, owner_feed_target,
+        pool_group,
     ) = _apply_user_overlays_stage(
         picked, public_groups, public_rules,
         user_credentials=user_credentials,
@@ -539,6 +607,9 @@ def _render(source_path: Path, share_nodes_path: Path, exclude_path: Path,
         ingress_entries=ingress_entries,
         owner_feed_proxies=owner_feed_proxies,
         owner_feed_config=owner_feed_config,
+        pool_feed_proxies=pool_feed_proxies,
+        pool_feed_config=pool_feed_config,
+        exclude=exclude,
         config=cfg,
     )
     final_groups, final_rules = _assemble_groups_and_rules_stage(
@@ -549,6 +620,7 @@ def _render(source_path: Path, share_nodes_path: Path, exclude_path: Path,
         owner_feed_names=owner_feed_names,
         owner_feed_group=owner_feed_group,
         owner_feed_target=owner_feed_target,
+        pool_group=pool_group,
         has_user_creds=(user_credentials is not None),
     )
     body = _serialize_and_gate_stage(picked, final_groups, final_rules, other_secrets=other_secrets)

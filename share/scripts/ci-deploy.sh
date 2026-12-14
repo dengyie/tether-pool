@@ -102,7 +102,7 @@ import sys; sys.path.insert(0, ".")
 for m in ("mango_shared", "share_constants", "store_io", "state_backup", "auth", "traffic_ingest",
           "users_cli", "users", "tokens", "notify", "usage_stats", "relay_usage",
           "format_converters", "converters", "render_rules", "render_public",
-          "ingress", "owner_feed", "node_pool", "clients", "sync_exclude", "gateway_probe",
+          "ingress", "owner_feed", "pool_feed", "node_pool", "clients", "sync_exclude", "gateway_probe",
           "share_state", "pages", "server"):
     __import__(m)
 ' ) || die "release does not import"

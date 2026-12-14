@@ -491,12 +491,13 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    print(
-        "[bridge] DEPRECATED: share usage outbox is the preferred push path; "
-        "keep this bridge during the Phase 2 transition and disable it before "
-        "enabling outbox delivery unless both paths share the same batch IDs.",
-        file=sys.stderr,
-    )
+    if os.environ.get("IP_POOL_BRIDGE_QUIET_DEPRECATION", "").strip() != "1":
+        print(
+            "[bridge] DEPRECATED: share usage outbox is the preferred push path; "
+            "keep this bridge during the Phase 2 transition and disable it before "
+            "enabling outbox delivery unless both paths share the same batch IDs.",
+            file=sys.stderr,
+        )
     parser = build_parser()
     args = parser.parse_args(argv)
 

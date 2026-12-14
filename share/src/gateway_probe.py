@@ -195,6 +195,7 @@ def filter_pool_candidates(
     if managed is None:
         return names
     prefixes = tuple(p for p in render_public.OWNER_ONLY_PREFIXES if p)
+    skip_pool_feed = os.environ.get('SHARE_POOL_FEED', '') == '1'
     unreachable: set[str] = set()
     if render_public.SUBSCRIBER_RELAY:
         try:
@@ -205,6 +206,8 @@ def filter_pool_candidates(
             pass
     kept: List[str] = []
     for name in names:
+        if skip_pool_feed and render_public._rules._strip_prefix(name).startswith('[ip-pool] '):
+            continue
         if name not in managed and (
             (prefixes and name.startswith(prefixes))
             or name in unreachable

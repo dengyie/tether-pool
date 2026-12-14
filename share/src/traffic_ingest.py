@@ -195,6 +195,7 @@ def add_usage(
     valid_updates: List[Dict[str, Any]] = []
     duplicate = False
     outbox_batch_id: Optional[str] = None
+    outbox_enabled = False
     if batch_id:
         batch_id = str(batch_id)
         if len(updates) > max_updates:
@@ -202,10 +203,11 @@ def add_usage(
         if os.environ.get('SHARE_USAGE_OUTBOX') == '1':
             try:
                 import usage_outbox
-                outbox_batch_id = usage_outbox.deterministic_batch_id(
-                    node, updates, batch_id)
+                outbox_enabled = usage_outbox.should_enqueue_node(path.parent, node)
             except Exception:
-                outbox_batch_id = None
+                outbox_enabled = False
+
+    pending_records: List[Dict[str, Any]] = []
     with locked_fn(path):
         records = load_fn(path)
         bpath = batches_file(path) if batch_id else None
@@ -226,11 +228,9 @@ def add_usage(
                     skipped.append({'user': name, 'reason': 'invalid'})
                     continue
                 valid_updates.append({'user': name, 'up': up, 'down': down})
-                record = {'user': name, 'node': node, 'up': up,
-                          'down': down, 'at': now}
-                if outbox_batch_id:
-                    record['batch_id'] = outbox_batch_id
-                lines.append(json.dumps(record, ensure_ascii=False))
+                pending_records.append({
+                    'user': name, 'node': node, 'up': up, 'down': down, 'at': now,
+                })
                 rec = by_name.get(name)
                 if rec is None:
                     skipped.append({'user': name, 'reason': 'unknown'})
@@ -251,6 +251,17 @@ def add_usage(
                     snapshot_guard.skip = False
     if duplicate:
         return {'accepted': 0, 'skipped': [], 'duplicate': True}
+    if outbox_enabled and batch_id and valid_updates:
+        try:
+            import usage_outbox
+            outbox_batch_id = usage_outbox.deterministic_batch_id(
+                node, valid_updates, batch_id)
+        except Exception:
+            outbox_batch_id = None
+    for record in pending_records:
+        if outbox_batch_id:
+            record['batch_id'] = outbox_batch_id
+        lines.append(json.dumps(record, ensure_ascii=False))
     _append_ingest_log(path.parent / 'traffic-ingest.log', lines)
     if valid_updates:
         _record_daily_usage(
@@ -264,11 +275,11 @@ def add_usage(
         # The local quota write and JSONL append above are authoritative.  The
         # optional outbox is deliberately best-effort and cannot turn a 200
         # ingest into a failure when pool is unavailable.
-        if os.environ.get('SHARE_USAGE_OUTBOX') == '1' and batch_id:
+        if outbox_enabled and batch_id:
             try:
                 import usage_outbox
                 usage_outbox.enqueue_after_ingest(
-                    path.parent, node, valid_updates, batch_id)
+                    path.parent, node, valid_updates, batch_id, now=now)
             except Exception as exc:  # noqa: BLE001 - telemetry must not block ingest
                 sys.stderr.write(f'mango-share WARN usage outbox hook failed: {exc!r}\n')
     return {'accepted': accepted, 'skipped': skipped}

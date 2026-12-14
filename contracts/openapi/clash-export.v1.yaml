@@ -1,0 +1,80 @@
+openapi: 3.1.0
+info:
+  title: TetherPool Clash Export Contract
+  version: clash-export.v1
+paths:
+  /v1/export/clash:
+    get:
+      summary: Export quality-filtered, generation-cached Clash proxy entries
+      parameters:
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 30
+        - name: min_score
+          in: query
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 100
+            default: 65
+        - name: region
+          in: query
+          schema:
+            type: string
+            maxLength: 64
+        - name: mode
+          in: query
+          schema:
+            type: string
+            enum: [default, share]
+      responses:
+        '200':
+          description: Exported proxy generation payload
+          headers:
+            X-Contract-Version:
+              schema:
+                type: string
+                enum: [clash-export.v1]
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [count, generation, membership_hash, proxies]
+                properties:
+                  count:
+                    type: integer
+                  generation:
+                    type: integer
+                  membership_hash:
+                    type: string
+                  proxies:
+                    type: array
+                    items:
+                      type: object
+                      required: [name, display_name, type, server, port, udp, score, region, tier, egress_type]
+                      properties:
+                        name:
+                          type: string
+                        display_name:
+                          type: string
+                        type:
+                          type: string
+                          enum: [http, socks5]
+                        server:
+                          type: string
+                        port:
+                          type: integer
+                        udp:
+                          type: boolean
+                        username:
+                          type: string
+                        password:
+                          type: string
+                          description: Scoped HMAC token (`exp_<hex>`) valid only for `pinned_node`; never master `GATEWAY_PASSWORD`.
+                        auth_scope:
+                          type: string
+                          enum: [pinned_export]

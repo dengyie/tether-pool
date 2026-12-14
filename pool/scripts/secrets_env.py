@@ -19,7 +19,7 @@ from typing import Dict, Iterable, List, Optional, Tuple
 
 DEFAULT_SECRETS_FILE = "/etc/ip-pool-secrets.env"
 
-_CORE_ALLOW_EXACT = frozenset({"GATEWAY_PASSWORD"})
+_CORE_ALLOW_EXACT = frozenset({"GATEWAY_PASSWORD", "GATEWAY_EXPORT_SECRET"})
 _CORE_ALLOW_PREFIXES = ("IP_POOL_", "BACKBONE_")
 _BACKBONE_ALLOW_EXACT = frozenset({
     "IP_POOL_API_TOKEN",

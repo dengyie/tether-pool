@@ -11,8 +11,12 @@ import ast
 import sys
 from pathlib import Path
 
+import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
+if not (ROOT / "shared" / "mango_shared").is_dir() or not (ROOT / "share" / "src").is_dir():
+    pytest.skip("monorepo sibling directories shared/ and share/src/ not present", allow_module_level=True)
+
 sys.path.insert(0, str(ROOT / "shared"))
 sys.path.insert(0, str(ROOT / "share" / "src"))
 

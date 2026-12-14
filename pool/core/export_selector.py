@@ -46,9 +46,36 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 from core.models import ProxyNode
 from core.quality import IPQualityEvaluator
 from core.region_guard import is_cn_region
-from core.storage_base import regions_match
+from core.storage_base import canonical_region, regions_match
 
 _SERVABLE_STATUSES = frozenset({"healthy"})
+
+SHARE_ALLOW_TAG = "share_allow"
+SHARE_DENY_TAG = "share_deny"
+DEFAULT_EXCLUDED_TAGS = frozenset({"residential", "private", "owner_only", SHARE_DENY_TAG})
+
+
+def is_node_export_shareable(
+    node: ProxyNode,
+    *,
+    exclude_cn: bool = True,
+    exclude_residential: bool = True,
+    exclude_native: bool = True,
+) -> bool:
+    """Return True if a node passes the Clash export shareability guard."""
+    if exclude_cn and is_cn_region(node.region):
+        return False
+    tags = {str(t).strip().lower() for t in (node.tags or []) if t}
+    if SHARE_DENY_TAG in tags:
+        return False
+    if exclude_residential:
+        if (tags & DEFAULT_EXCLUDED_TAGS) and SHARE_ALLOW_TAG not in tags:
+            return False
+        if "self_hosted" in tags and SHARE_ALLOW_TAG not in tags:
+            return False
+    if exclude_native and node.egress_type in ("native_ipv4", "native_ipv6") and SHARE_ALLOW_TAG not in tags:
+        return False
+    return True
 
 
 @dataclass(frozen=True)
@@ -62,7 +89,10 @@ class SelectionConfig:
     min_score: int = 65
     region: Optional[str] = None
     exclude_cn: bool = True
+    exclude_residential: bool = True
+    exclude_native: bool = False
     fault_domain_cap: int = 8
+    region_cap: int = 0
     max_new: int = 5
     upgrade_margin: int = 0
     dedupe_endpoints: bool = True
@@ -181,7 +211,12 @@ def _eligible(node: ProxyNode, cfg: SelectionConfig) -> bool:
         return False
     if cfg.region and not regions_match(cfg.region, node.region):
         return False
-    if cfg.exclude_cn and is_cn_region(node.region):
+    if not is_node_export_shareable(
+        node,
+        exclude_cn=cfg.exclude_cn,
+        exclude_residential=bool(getattr(cfg, "exclude_residential", True)),
+        exclude_native=bool(getattr(cfg, "exclude_native", False)),
+    ):
         return False
     return export_score(node) >= cfg.min_score
 
@@ -245,22 +280,32 @@ def _apply_caps(
     """
     limit = max(0, int(cfg.limit))
     cap = int(cfg.fault_domain_cap)
+    reg_cap = int(getattr(cfg, "region_cap", 0))
     budget = int(cfg.max_new) if prev_names and int(cfg.max_new) >= 0 else -1
     chosen: List[ProxyNode] = []
     chosen_names: set = set()
     fd_counts: Counter = Counter()
+    region_counts: Counter = Counter()
     seen_exit_ip = set()
+
+    def _region_key(node: ProxyNode) -> str:
+        return canonical_region(node.region) or "unknown"
 
     def _fits(node: ProxyNode) -> bool:
         exit_ip = (node.exit_ip or "").strip()
         if cfg.dedupe_exit_ip and exit_ip and exit_ip in seen_exit_ip:
             return False
-        return not (cap > 0 and fd_counts[fault_domain_of(node)] >= cap)
+        if cap > 0 and fd_counts[fault_domain_of(node)] >= cap:
+            return False
+        if reg_cap > 0 and region_counts[_region_key(node)] >= reg_cap:
+            return False
+        return True
 
     def _add(node: ProxyNode) -> None:
         chosen.append(node)
         chosen_names.add(node.name)
         fd_counts[fault_domain_of(node)] += 1
+        region_counts[_region_key(node)] += 1
         exit_ip = (node.exit_ip or "").strip()
         if exit_ip:
             seen_exit_ip.add(exit_ip)
@@ -269,6 +314,7 @@ def _apply_caps(
         chosen.remove(node)
         chosen_names.discard(node.name)
         fd_counts[fault_domain_of(node)] -= 1
+        region_counts[_region_key(node)] -= 1
         exit_ip = (node.exit_ip or "").strip()
         if exit_ip:
             seen_exit_ip.discard(exit_ip)
@@ -309,18 +355,24 @@ def _apply_caps(
                 continue
             _add(weakest)
             fd = fault_domain_of(node)
-            if cap > 0 and fd_counts[fd] >= cap:
+            rk = _region_key(node)
+            swap_candidate: Optional[ProxyNode] = None
+            if cap > 0 and fd_counts[fd] >= cap and not (reg_cap > 0 and region_counts[rk] >= reg_cap):
                 same_fd = [c for c in chosen if fault_domain_of(c) == fd]
                 if same_fd:
-                    fd_weakest = max(same_fd, key=quality_key)
-                    if export_score(node) > export_score(fd_weakest):
-                        _drop(fd_weakest)
-                        if _fits(node):
-                            _add(node)
-                            if budget > 0:
-                                budget -= 1
-                        else:
-                            _add(fd_weakest)
+                    swap_candidate = max(same_fd, key=quality_key)
+            elif reg_cap > 0 and region_counts[rk] >= reg_cap and not (cap > 0 and fd_counts[fd] >= cap):
+                same_reg = [c for c in chosen if _region_key(c) == rk]
+                if same_reg:
+                    swap_candidate = max(same_reg, key=quality_key)
+            if swap_candidate is not None and export_score(node) > export_score(swap_candidate):
+                _drop(swap_candidate)
+                if _fits(node):
+                    _add(node)
+                    if budget > 0:
+                        budget -= 1
+                else:
+                    _add(swap_candidate)
 
     chosen.sort(key=quality_key)
     fd_max = max(fd_counts.values()) if fd_counts else 0

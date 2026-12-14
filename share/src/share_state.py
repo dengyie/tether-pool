@@ -15,6 +15,7 @@ import gateway_probe
 import ingress
 import node_pool
 import owner_feed
+import pool_feed
 import render_public
 import share_constants as const
 import users
@@ -40,6 +41,10 @@ class ShareState:
         self._owner_feed_memo: tuple = (0.0, None)  # (expires_at, proxies|None)
         self._owner_feed_memo_key: tuple = ()
         self._owner_feed_inflight: Optional[threading.Event] = None
+        self._pool_feed_memo_lock = threading.Lock()
+        self._pool_feed_memo: tuple = (0.0, None)  # (expires_at, proxies|None)
+        self._pool_feed_memo_key: tuple = ()
+        self._pool_feed_inflight: Optional[threading.Event] = None
         # Landing-page region badges cached by out (mtime_ns, size).
         self._regions_lock = threading.Lock()
         self._regions_cache: Tuple[Optional[tuple], list] = (None, [])
@@ -221,6 +226,58 @@ class ShareState:
         print(f'owner feed: no proxies ({status}: {reason})', flush=True)
         return None, cfg
 
+    def pool_feed_enabled(self) -> bool:
+        """True when SHARE_POOL_FEED=1 direct pool export overlay is active."""
+        return bool(pool_feed.load_config().enabled)
+
+    def _pool_feed_proxies(
+        self,
+    ) -> Tuple[Optional[list], Optional[pool_feed.PoolFeedConfig]]:
+        """Direct TetherPool exported proxies with TTL memo and single-flight fetch."""
+        if not self.pool_feed_enabled():
+            return None, None
+        cfg = pool_feed.load_config()
+        memo_key = (
+            cfg.api_base, cfg.service, cfg.limit, cfg.min_score,
+            cfg.ttl, cfg.stale_max, cfg.group_name,
+        )
+        now = time.time()
+        with self._pool_feed_memo_lock:
+            expires, memo = self._pool_feed_memo
+            if now < expires and self._pool_feed_memo_key == memo_key:
+                return memo, cfg
+            leader_event = self._pool_feed_inflight
+            is_leader = leader_event is None
+            if is_leader:
+                leader_event = threading.Event()
+                self._pool_feed_inflight = leader_event
+        if not is_leader:
+            leader_event.wait(min(cfg.timeout + 1.0, 15.0))
+            with self._pool_feed_memo_lock:
+                if self._pool_feed_memo_key == memo_key:
+                    return self._pool_feed_memo[1], cfg
+            return None, cfg
+        proxies: list = []
+        status, reason = 'unavailable', 'error:exception'
+        try:
+            if not os.environ.get('SHARE_POOL_STATE_DIR'):
+                cfg.state_dir = self.paths['state'] / 'pool-feed'
+            proxies, status, reason = pool_feed.fetch_feed(cfg)
+        finally:
+            now = time.time()
+            with self._pool_feed_memo_lock:
+                ttl_wait = cfg.ttl if (proxies and status == 'fresh') else min(60, cfg.ttl)
+                self._pool_feed_memo = (now + ttl_wait, proxies or None)
+                self._pool_feed_memo_key = memo_key
+                self._pool_feed_inflight = None
+            leader_event.set()
+        if proxies:
+            if status == 'stale':
+                print(f'pool feed: serving stale cache ({reason})', flush=True)
+            return proxies, cfg
+        print(f'pool feed: no proxies ({status}: {reason})', flush=True)
+        return None, cfg
+
     def ensure_user_fresh(self, user: dict) -> tuple:
         """Render (or reuse) the per-user YAML; returns (path, sha256).
         Fingerprint covers every render input plus the user's own
@@ -234,11 +291,15 @@ class ShareState:
         owner_proxies, owner_cfg = self._owner_feed_proxies(user)
         owner_digest = owner_feed.feed_digest(owner_proxies) if owner_proxies else ''
         owner_fp = owner_cfg.fingerprint() if (owner_cfg and owner_proxies) else {}
+        pool_proxies, pool_cfg = self._pool_feed_proxies()
+        pool_digest = pool_feed.feed_digest(pool_proxies) if pool_proxies else ''
+        pool_fp = pool_cfg.fingerprint() if (pool_cfg and pool_proxies) else {}
         h = hashlib.sha256()
         self._hash_inputs(h)
         h.update(hashlib.sha256(
             json.dumps({'c': creds, 'm': cred_map, 'r': user.get('role'),
-                        'i': ingress_digest, 'o': owner_digest, 'of': owner_fp},
+                        'i': ingress_digest, 'o': owner_digest, 'of': owner_fp,
+                        'p': pool_digest, 'pf': pool_fp},
                        sort_keys=True,
                        ensure_ascii=False).encode('utf-8')).digest())
         sha_in = h.hexdigest()
@@ -261,7 +322,9 @@ class ShareState:
                 pool_dead_path=self.paths['pool_dead'],
                 ingress_entries=ingress_entries,
                 owner_feed_proxies=owner_proxies,
-                owner_feed_config=owner_cfg)
+                owner_feed_config=owner_cfg,
+                pool_feed_proxies=pool_proxies,
+                pool_feed_config=pool_cfg)
             self.user_renders[uid] = (sha_in, meta['sha256'])
             return out_path, meta['sha256']
 
@@ -282,13 +345,15 @@ class ShareState:
         if user is not None and (
                 per_user_yaml or render_public.SUBSCRIBER_RELAY
                 or self.ingress_pilot(user)
-                or self.owner_feed_enabled_for(user)):
+                or self.owner_feed_enabled_for(user)
+                or self.pool_feed_enabled()):
             try:
                 cred_map = self._node_cred_map()
                 user_creds = user.get('credentials') or {}
                 provisioned = (
                     self.ingress_pilot(user)
                     or self.owner_feed_enabled_for(user)
+                    or self.pool_feed_enabled()
                     or render_public.SUBSCRIBER_RELAY
                     or (bool(cred_map) and any(
                         isinstance(m, dict) and str(m.get('key')) in user_creds

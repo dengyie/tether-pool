@@ -11,6 +11,7 @@ diagnostic; the probe does not block startup and the existing stale-cache
 behavior remains in force.
 
 - `ingress-manifest.v1.yaml`: pool public entry list consumed by share.
+- `clash-export.v1.yaml`: pool generation-cached Clash export (`GET /v1/export/clash?mode=share`) with `X-Contract-Version: clash-export.v1` and per-node scoped `exp_*` relay credentials.
 - `traffic-ingest.v1.yaml`: node-agent and relay reports consumed by share.
 - `usage-push.v1.yaml`: pool usage ledger endpoint used by the existing bridge
   and, when enabled, the Phase 2 share outbox.

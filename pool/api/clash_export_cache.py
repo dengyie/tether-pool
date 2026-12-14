@@ -105,14 +105,35 @@ def _ttl(state: Any) -> float:
     return max(_FALLBACK_TTL_SECONDS, interval * 2)
 
 
-def _config(state: Any, key: Tuple[int, int, Optional[str]]) -> SelectionConfig:
-    limit, min_score, region = key
+def _key_tuple(
+    limit: int, min_score: int, region: Optional[str], mode: Optional[str] = None
+) -> Tuple[Any, ...]:
+    norm_region = _normalize_region(region)
+    if (mode or "").strip().lower() == "share":
+        return (int(limit), int(min_score), norm_region, "share")
+    return (int(limit), int(min_score), norm_region)
+
+
+def _config(state: Any, key: Tuple[Any, ...]) -> SelectionConfig:
+    limit, min_score, region = key[0], key[1], key[2]
+    is_share = len(key) > 3 and key[3] == "share"
+    state_region_cap = int(getattr(state, "_EXPORT_CLASH_REGION_CAP", 0) or 0)
+    if region:
+        eff_region_cap = 0
+    elif is_share:
+        eff_region_cap = max(state_region_cap, 6)
+    else:
+        eff_region_cap = state_region_cap
+    eff_exclude_native = True if is_share else bool(getattr(state, "_EXPORT_CLASH_EXCLUDE_NATIVE", False))
     return SelectionConfig(
         limit=limit,
         min_score=min_score,
         region=region,
         exclude_cn=bool(getattr(state, "_EXPORT_CLASH_EXCLUDE_CN", True)),
+        exclude_residential=True,
+        exclude_native=eff_exclude_native,
         fault_domain_cap=int(getattr(state, "_EXPORT_CLASH_FD_CAP", 8)),
+        region_cap=eff_region_cap,
         max_new=int(getattr(state, "_EXPORT_CLASH_MAX_NEW", 5)),
     )
 
@@ -284,9 +305,10 @@ def get_export(
     limit: int,
     min_score: int,
     region: Optional[str],
+    mode: Optional[str] = None,
 ) -> ExportSnapshot:
     """Serve the current generation, rebuilding on miss/expiry/all-members-gone."""
-    key: Tuple[int, int, Optional[str]] = (int(limit), int(min_score), _normalize_region(region))
+    key = _key_tuple(limit, min_score, region, mode=mode)
     ttl = _ttl(state)
     with _lock(state):
         cache = _cache_map(state)
