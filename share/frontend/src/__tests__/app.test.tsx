@@ -427,6 +427,29 @@ describe("1. All 10 Pages Render Cleanly & Interactive Flows", () => {
       expect(document.querySelector('[data-mode="dark"]')).not.toBeInTheDocument();
       expect(document.querySelector('a[href="/clients"]')).not.toBeInTheDocument();
     });
+
+    it("disables the submit button after the first login submission", async () => {
+      const user = userEvent.setup();
+      render(
+        <App
+          bootstrap={{
+            page: "login",
+            csrf: "login-csrf-token",
+            error: "",
+            username: "",
+            brandName: "mango-connect",
+          }}
+        />
+      );
+
+      await user.type(document.getElementById("f-user") as HTMLInputElement, "alice");
+      await user.type(document.getElementById("f-pass") as HTMLInputElement, "password");
+      const button = screen.getByRole("button", { name: "登录" });
+      await user.click(button);
+      expect(button).toBeDisabled();
+      expect(button).toHaveAttribute("aria-busy", "true");
+      expect(button).toHaveTextContent("正在登录…");
+    });
   });
 
   describe("DashboardPage", () => {

@@ -12,6 +12,7 @@ export interface LoginPageProps {
 
 export const LoginPage: React.FC<LoginPageProps> = ({ data }) => {
   const brandTitle = data.brandName || "mango-connect";
+  const [submitting, setSubmitting] = React.useState(false);
 
   return (
     <div className="relative flex min-h-dvh items-center justify-center bg-transparent px-4 py-6 text-[var(--ink)] sm:p-6">
@@ -85,7 +86,12 @@ export const LoginPage: React.FC<LoginPageProps> = ({ data }) => {
               />
             ) : null}
 
-            <form method="post" action="/login" className="space-y-4">
+            <form
+              method="post"
+              action="/login"
+              className="space-y-4"
+              onSubmit={() => setSubmitting(true)}
+            >
               <input type="hidden" name="csrf" value={data.csrf} />
 
               <FormField label="用户名" htmlFor="f-user" required>
@@ -119,10 +125,12 @@ export const LoginPage: React.FC<LoginPageProps> = ({ data }) => {
 
               <button
                 type="submit"
+                disabled={submitting}
+                aria-busy={submitting}
                 className="flex w-full items-center justify-center gap-2 rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-semibold text-[var(--accent-fg)] shadow-xs transition-colors hover:bg-[var(--accent-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] focus-visible:ring-offset-2"
               >
                 <UiIcon name="log-in" size={16} />
-                <span>登录</span>
+                <span>{submitting ? "正在登录…" : "登录"}</span>
               </button>
             </form>
 
