@@ -1431,6 +1431,26 @@ class AccountHttpTests(AccountHarness):
         self.assertEqual(boot['username'], 'admin1')
         self.assertIn('用户名或密码错误', boot['error'])
 
+    def test_replayed_login_after_success_redirects_to_dashboard(self):
+        # The first POST rotates the session and CSRF cookies.  A replay of
+        # that same browser submission carries the now-stale form token; it
+        # must remain on the authenticated route instead of showing a 403
+        # login error after a successful login.
+        _, headers, _ = self._req('/login')
+        csrf = self._cookies(headers)['mango_csrf']
+        data = f'username=admin1&password=adminpass1&csrf={csrf}'.encode()
+        status, login_headers, _ = self._req(
+            '/login', data=data, headers={'Cookie': f'mango_csrf={csrf}'})
+        self.assertEqual(status, 303)
+        session = self._cookies(login_headers)['mango_session']
+        rotated_csrf = self._cookies(login_headers)['mango_csrf']
+
+        replay_status, replay_headers, _ = self._req(
+            '/login', data=data,
+            headers={'Cookie': f'mango_session={session}; mango_csrf={rotated_csrf}'})
+        self.assertEqual(replay_status, 303)
+        self.assertEqual(replay_headers.get('Location'), '/dashboard')
+
     def test_login_lockout_after_threshold(self):
         import users as us
         for _ in range(us.LOCK_THRESHOLD):

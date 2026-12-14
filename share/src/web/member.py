@@ -300,6 +300,14 @@ class MemberRoutesMixin:
                    headers=[('Cache-Control', 'no-store')])
 
     def _post_login(self, form: dict) -> None:
+        # A browser or edge retry can replay the login POST after the first
+        # request has already rotated both cookies.  Treat that retry as an
+        # idempotent navigation for the session that was just established;
+        # otherwise the stale form CSRF token produces a misleading 403 page
+        # even though login succeeded.
+        if self._current_user() is not None:
+            self._redirect('/dashboard')
+            return
         if not self._csrf_ok(form):
             self._send(403, b'{"error":"csrf validation failed"}')
             return
