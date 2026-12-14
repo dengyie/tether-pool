@@ -1,0 +1,39 @@
+name: Contracts CI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'contracts/**'
+      - 'shared/**'
+      - '.github/workflows/contracts.yml'
+  pull_request:
+    paths:
+      - 'contracts/**'
+      - 'shared/**'
+      - '.github/workflows/contracts.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: OpenAPI 3.1 contracts & breaking check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install validation dependency
+        run: python -m pip install pyyaml
+      - name: Validate OpenAPI 3.1.0 schemas, examples & LF hygiene
+        run: python contracts/validate_contracts.py
+      - name: Shared package & contract tests
+        run: PYTHONPATH=shared python -m unittest discover -s shared/tests -v
+      - name: Check backward compatibility against base branch
+        if: github.event_name == 'pull_request'
+        run: python contracts/check_breaking.py --base "origin/${{ github.base_ref }}" --head HEAD

@@ -455,3 +455,20 @@ Status: implemented, deployed, and verified on production (`tebi`).
     and LF compliance; `share-deploy.yml` graduated to path-scoped auto-deploy on `main`
     (gated by `Share CI`); `dengyie/mango-connect` archived; `SHARE_USAGE_OUTBOX=1` enabled on
     `tebi` in idempotent dual-write mode.
+
+## Phase 4 Observability, Contracts CI, NodeExport ETag & Cutover Closeout — 2026-12-15
+
+Status: implemented and verified (closing remaining actionable architecture TODOs).
+
+- **Phase 4 HealthEvent & Unified Observability (`pool/api/routes_observability.py`, `pool/core/metrics.py`)**:
+  - Added fail-closed `POST /v1/health-events`, `GET /v1/health-events`, and `GET /v1/observability/summary` (`X-Contract-Version: health-events.v1`), normalizing cross-service statuses via `mango_shared.health_map` and exposing non-secret pool/region/export/binding/quarantine/backbone/health-event telemetry for downstream consoles (e.g. `clash.mangoqwq.com` admin views).
+  - Extended Prometheus `/metrics` with `ip_pool_share_export_overrides` and `ip_pool_health_events_total`, and added `ops/grafana/tether-pool-unified-dashboard.json`.
+  - Updated `pool/scripts/deploy_pool.py` to bundle `shared/mango_shared/*.py` into `/opt/ip-pool/mango_shared/`.
+- **Phase 2 Outbox Cutover Gate (`pool/scripts/backbone/check_outbox_cutover.py`)**:
+  - Added automated verification CLI checking Share `/health` (`usage_outbox.enabled`, `pending`, `quarantined`, `>=48h` uptime) and Pool `/v1/backbone/reconcile?scope=backbone` (`alert=false`) across recent UTC dates before disabling `ingress_usage_bridge.py` cron.
+- **Phase 3 NodeExport ETag Conditional Sync (`share/scripts/sync-from-gateway.sh`)**:
+  - Upgraded `sync-from-gateway.sh` to send `If-None-Match`, treat HTTP `304` as a clean no-op, persist `ETag`, and support optional decoupled `SHARE_GATEWAY_SYNC_DEST` atomic writes; covered by `share/tests/test_sync_from_gateway.py`.
+- **Contracts Standardization & CI (`.github/workflows/contracts.yml`)**:
+  - Standardized all OpenAPI schemas under `contracts/openapi/*.yaml` to `3.1.0`, added `health-events.v1.yaml` and examples (`clash-export.v1.json`, `health-events.v1.json`), added `contracts/validate_contracts.py` and `contracts/check_breaking.py`, and wired `.github/workflows/contracts.yml` + `shared/tests/test_contracts.py`.
+- **Security Hygiene (`c91c075`)**:
+  - Added `.gitleaks.toml`, `.pre-commit-config.yaml`, `.env.example`, and `.env.*` `.gitignore` hardening across `dengyie/tether-pool`.

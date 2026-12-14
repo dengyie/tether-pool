@@ -23,12 +23,13 @@ regexTarget = "line"
 condition = "AND"
 
 [[allowlists]]
-description = "Allow verified synthetic secret values in pool/share test suites"
+description = "Allow verified synthetic secret values in pool/share test suites and contract examples"
 paths = [
   '''^(pool|share)/tests/.*\.py$''',
+  '''^contracts/examples/.*\.json$''',
 ]
 regexes = [
-  '''(?i)^(exp_(0123456789abcdef|fedcba9876543210)|pass-topsecret-|super-export-secret|raw-master-password|LEAKED-MASTER-PASSWORD|master-gw-secret|gov-export-secret)''',
+  '''(?i)^(exp_(0123456789abcdef|fedcba9876543210)|pass-topsecret-|super-export-secret|raw-master-password|LEAKED-MASTER-PASSWORD|master-gw-secret|gov-export-secret|obs-export-secret)''',
 ]
 condition = "AND"
 

@@ -37,6 +37,8 @@ _BACKBONE_SELF_AUTH_PATHS = frozenset({
     "/v1/backbone/usage/ingest",
     "/v1/backbone/usage/summary",
     "/v1/backbone/reconcile",
+    "/v1/health-events",
+    "/v1/observability/summary",
 })
 
 _AUTH_PEEK_BODY_LIMIT = 256 * 1024

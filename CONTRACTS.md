@@ -34,6 +34,15 @@ maps share's four states to the closest pool vocabulary and maps pool's
 `half_open` and `unprobed` states to share's `suspect` and `unmanaged` display
 states. Neither service imports this map into its state machine.
 
+`POST /v1/health-events`, `GET /v1/health-events`, and `GET /v1/observability/summary`
+send `X-Contract-Version: health-events.v1` (`contracts/openapi/health-events.v1.yaml`),
+normalizing diagnostic health events into a bounded ring buffer and exposing a strictly
+non-secret unified snapshot across pool, share export, and backbone telemetry.
+
+All OpenAPI files under `contracts/openapi/*.yaml` standardize on `3.1.0` and are
+validated by `.github/workflows/contracts.yml` (`validate_contracts.py` + PR
+`check_breaking.py`).
+
 
 The share outbox introduced in Phase 2 is opt-in and reuses
 `POST /v1/backbone/usage/ingest`. A failed push is retried and never rolls back

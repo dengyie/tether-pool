@@ -2,7 +2,8 @@
 core/metrics.py - Cloud-native Prometheus / OpenMetrics generator for IP Pool
 """
 
-from typing import List, Dict
+from typing import Any, Dict, List, Optional
+from core.export_selector import SHARE_ALLOW_TAG, SHARE_DENY_TAG
 from core.storage import Storage
 
 
@@ -17,8 +18,9 @@ def _escape_label(value) -> str:
 
 
 class MetricsCollector:
-    def __init__(self, storage: Storage):
+    def __init__(self, storage: Storage, health_event_store: Optional[Any] = None):
         self.storage = storage
+        self.health_event_store = health_event_store
 
     def generate_metrics(self) -> str:
         """
@@ -97,6 +99,8 @@ class MetricsCollector:
 
         lines.extend(self._runtime_metrics_block())
         lines.extend(self._backbone_metrics_block())
+        lines.extend(self._share_governance_metrics_block())
+        lines.extend(self._health_events_metrics_block())
 
         return "\n".join(lines) + "\n"
 
@@ -308,4 +312,48 @@ class MetricsCollector:
                     f'ip_pool_backbone_exit_bytes_total{{direction="out",entry_id="{eid}"}} {int(item.get("bytes_out", 0))}'
                 )
             lines.append("")
+        return lines
+
+    def _share_governance_metrics_block(self) -> List[str]:
+        if not hasattr(self.storage, "list_nodes"):
+            return []
+        try:
+            nodes = self.storage.list_nodes()
+        except Exception:
+            return []
+        allow_cnt = 0
+        deny_cnt = 0
+        for n in nodes:
+            tags = getattr(n, "tags", None) or []
+            if SHARE_ALLOW_TAG in tags:
+                allow_cnt += 1
+            if SHARE_DENY_TAG in tags:
+                deny_cnt += 1
+        return [
+            "# HELP ip_pool_share_export_overrides Admin override counts for share-mode Clash export",
+            "# TYPE ip_pool_share_export_overrides gauge",
+            f'ip_pool_share_export_overrides{{policy="allow"}} {allow_cnt}',
+            f'ip_pool_share_export_overrides{{policy="deny"}} {deny_cnt}',
+            "",
+        ]
+
+    def _health_events_metrics_block(self) -> List[str]:
+        store = self.health_event_store
+        if store is None or not hasattr(store, "counts_snapshot"):
+            return []
+        try:
+            counts = store.counts_snapshot()
+        except Exception:
+            return []
+        if not counts:
+            return []
+        lines: List[str] = [
+            "# HELP ip_pool_health_events_total Buffered health events normalized by source and mapped share state",
+            "# TYPE ip_pool_health_events_total counter",
+        ]
+        for (src, st), cnt in sorted(counts.items()):
+            lines.append(
+                f'ip_pool_health_events_total{{source="{_escape_label(src)}",status="{_escape_label(st)}"}} {int(cnt)}'
+            )
+        lines.append("")
         return lines

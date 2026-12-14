@@ -1,0 +1,37 @@
+{
+  "count": 1,
+  "truncated": false,
+  "total_qualified": 1,
+  "min_score": 65,
+  "limit": 30,
+  "generation": 42,
+  "generated_at": "2026-12-15T01:00:00Z",
+  "membership_hash": "0123456789abcdef0123456789abcdef",
+  "eligible": 1,
+  "composition": {
+    "regions": {
+      "hk": 1
+    }
+  },
+  "proxies": [
+    {
+      "name": "example-hk-exit-01",
+      "display_name": "HK · example-hk-exit-01",
+      "type": "http",
+      "server": "198.51.100.10",
+      "port": 9101,
+      "udp": false,
+      "username": "clash-export__node_example-hk-exit-01",
+      "password": "exp_0123456789abcdef0123456789abcdef",
+      "auth_scope": "pinned_export",
+      "score": 83,
+      "region": "hk",
+      "tier": "standard",
+      "egress_type": "clash_proxy",
+      "exit_ip": "198.51.100.20",
+      "fault_domain": "example-fd",
+      "status": "healthy",
+      "latency_ms": 48.0
+    }
+  ]
+}

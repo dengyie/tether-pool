@@ -1,0 +1,137 @@
+{
+  "title": "TetherPool Unified Egress & Backbone Observability",
+  "uid": "tetherpool-unified-v1",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "30s",
+  "time": {
+    "from": "now-6h",
+    "to": "now"
+  },
+  "tags": ["tether-pool", "ip-pool", "mango-share", "backbone"],
+  "templating": {
+    "list": [
+      {
+        "name": "datasource",
+        "type": "datasource",
+        "query": "prometheus",
+        "current": {},
+        "hide": 0
+      },
+      {
+        "name": "region",
+        "type": "query",
+        "datasource": "${datasource}",
+        "query": "label_values(ip_pool_node_count, region)",
+        "includeAll": true,
+        "multi": true
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Pool Control Plane Up",
+      "gridPos": {"h": 4, "w": 4, "x": 0, "y": 0},
+      "datasource": "${datasource}",
+      "targets": [
+        {"expr": "max(ip_pool_up)", "refId": "A"}
+      ]
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Healthy vs Dead Nodes (Pool)",
+      "gridPos": {"h": 4, "w": 6, "x": 4, "y": 0},
+      "datasource": "${datasource}",
+      "targets": [
+        {"expr": "sum by (status) (ip_pool_node_count)", "legendFormat": "{{status}}", "refId": "A"}
+      ]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Share Export Members & Eligible",
+      "gridPos": {"h": 4, "w": 7, "x": 10, "y": 0},
+      "datasource": "${datasource}",
+      "targets": [
+        {"expr": "ip_pool_export_members", "legendFormat": "members ({{mode}})", "refId": "A"},
+        {"expr": "ip_pool_export_eligible", "legendFormat": "eligible ({{mode}})", "refId": "B"}
+      ]
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Share Policy Overrides (allow / deny)",
+      "gridPos": {"h": 4, "w": 7, "x": 17, "y": 0},
+      "datasource": "${datasource}",
+      "targets": [
+        {"expr": "ip_pool_share_export_overrides", "legendFormat": "{{policy}}", "refId": "A"}
+      ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Nodes by Status & Region",
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 4},
+      "datasource": "${datasource}",
+      "targets": [
+        {"expr": "sum by (region, status) (ip_pool_node_count{region=~\"$region\"})", "legendFormat": "{{region}} · {{status}}", "refId": "A"}
+      ]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Probe Latency Avg & Max (seconds)",
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 4},
+      "datasource": "${datasource}",
+      "targets": [
+        {"expr": "ip_pool_probe_latency_seconds_avg{region=~\"$region\"}", "legendFormat": "avg {{region}}/{{egress_type}}", "refId": "A"},
+        {"expr": "ip_pool_probe_latency_seconds_max{region=~\"$region\"}", "legendFormat": "max {{region}}/{{egress_type}}", "refId": "B"}
+      ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Circuit Breaker Transitions (rate 5m)",
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 12},
+      "datasource": "${datasource}",
+      "targets": [
+        {"expr": "sum by (from_state, to_state) (rate(ip_pool_circuit_transitions_total[5m]))", "legendFormat": "{{from_state}} -> {{to_state}}", "refId": "A"}
+      ]
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Backbone Exit Traffic by Entry (bytes/s)",
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 12},
+      "datasource": "${datasource}",
+      "targets": [
+        {"expr": "rate(ip_pool_backbone_exit_bytes_total[5m])", "legendFormat": "{{entry_id}} ({{direction}})", "refId": "A"}
+      ]
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "Account Bindings & Active Quarantines",
+      "gridPos": {"h": 7, "w": 12, "x": 0, "y": 20},
+      "datasource": "${datasource}",
+      "targets": [
+        {"expr": "sum by (region) (ip_pool_account_bindings{region=~\"$region\"})", "legendFormat": "bindings {{region}}", "refId": "A"},
+        {"expr": "ip_pool_quarantine_active", "legendFormat": "quarantine {{service}}", "refId": "B"}
+      ]
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "Unified Health Events (by source & mapped share status)",
+      "gridPos": {"h": 7, "w": 12, "x": 12, "y": 20},
+      "datasource": "${datasource}",
+      "targets": [
+        {"expr": "ip_pool_health_events_total", "legendFormat": "{{source}} / {{status}}", "refId": "A"},
+        {"expr": "ip_pool_backbone_entries_published", "legendFormat": "published entries", "refId": "B"}
+      ]
+    }
+  ]
+}

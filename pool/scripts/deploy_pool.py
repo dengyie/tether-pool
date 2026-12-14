@@ -62,7 +62,7 @@ def build_archive(repo_root: Path) -> Tuple[bytes, int, List[str], str]:
         text=True,
     ).strip()
     ls_out = subprocess.check_output(
-        ["git", "-C", str(repo_root), "ls-files", "-s", "--", "pool/"],
+        ["git", "-C", str(repo_root), "ls-files", "-s", "--", "pool/", "shared/mango_shared/"],
         text=True,
     )
     buf = io.BytesIO()
@@ -74,9 +74,12 @@ def build_archive(repo_root: Path) -> Tuple[bytes, int, List[str], str]:
             if len(parts) != 4:
                 continue
             mode_str, _, _, git_path = parts
-            if not git_path.startswith("pool/"):
+            if git_path.startswith("pool/"):
+                rel = git_path[len("pool/"):]
+            elif git_path.startswith("shared/mango_shared/"):
+                rel = git_path[len("shared/"):]
+            else:
                 continue
-            rel = git_path[len("pool/"):]
             if _should_skip(rel):
                 skipped.append(rel)
                 continue

@@ -1,0 +1,96 @@
+{
+  "generated_at": "2026-12-15T01:00:00Z",
+  "contract_version": "health-events.v1",
+  "pool_health": {
+    "total_nodes": 12,
+    "by_status": {
+      "healthy": 10,
+      "degraded": 1,
+      "half_open": 0,
+      "dead": 1,
+      "unprobed": 0,
+      "disabled": 0
+    },
+    "share_mapped": {
+      "alive": 10,
+      "suspect": 1,
+      "dead": 1,
+      "unmanaged": 0
+    }
+  },
+  "regions": {
+    "hk": {
+      "total": 4,
+      "healthy": 4,
+      "avg_latency_ms": 45.2
+    }
+  },
+  "egress_types": {
+    "clash_proxy": 10,
+    "native_ipv4": 2
+  },
+  "tiers": {
+    "standard": 10,
+    "premium": 2
+  },
+  "share_export": {
+    "count": 8,
+    "eligible": 10,
+    "qualified": 10,
+    "generation": 42,
+    "membership_hash": "0123456789abcdef0123456789abcdef",
+    "regions": {
+      "hk": 4,
+      "jp": 4
+    },
+    "share_allow_nodes": [],
+    "share_deny_nodes": []
+  },
+  "bindings": {
+    "total": 3,
+    "by_region": {
+      "hk": 2,
+      "us-west": 1
+    }
+  },
+  "quarantines": {
+    "active_nodes": 0,
+    "by_service": {}
+  },
+  "backbone": {
+    "entries_total": 2,
+    "entries_published": 2,
+    "latency_pairs": 20,
+    "reconcile": {
+      "date_utc": "2026-12-15",
+      "reconcile_scope": "backbone",
+      "ingress_total_bytes": 102400,
+      "exit_total_bytes": 102400,
+      "drift_bytes": 0,
+      "drift_ratio": 0.0,
+      "alert": false
+    }
+  },
+  "health_events": {
+    "buffered": 1,
+    "capacity": 500,
+    "counts_by_source": {
+      "pool": {
+        "alive": 1
+      }
+    },
+    "recent": [
+      {
+        "name": "example-hk-exit-01",
+        "source": "pool",
+        "status": "healthy",
+        "pool_status": "healthy",
+        "share_status": "alive",
+        "at": "2026-12-15T01:00:00Z",
+        "recorded_at": "2026-12-15T01:00:00Z",
+        "latency_ms": 45.2,
+        "reason": "scheduled_probe"
+      }
+    ]
+  }
+}

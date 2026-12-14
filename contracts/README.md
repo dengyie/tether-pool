@@ -12,12 +12,16 @@ behavior remains in force.
 
 - `ingress-manifest.v1.yaml`: pool public entry list consumed by share.
 - `clash-export.v1.yaml`: pool generation-cached Clash export (`GET /v1/export/clash?mode=share`) with `X-Contract-Version: clash-export.v1` and per-node scoped `exp_*` relay credentials.
+- `health-events.v1.yaml`: diagnostic health-event stream (`POST`/`GET /v1/health-events`) and unified non-secret telemetry (`GET /v1/observability/summary`) with `X-Contract-Version: health-events.v1`.
 - `traffic-ingest.v1.yaml`: node-agent and relay reports consumed by share.
 - `usage-push.v1.yaml`: pool usage ledger endpoint used by the existing bridge
   and, when enabled, the Phase 2 share outbox.
-- `node-export.v1.yaml`: the gateway-owned Clash YAML source. Phase 1 and 2 keep
-  `/personal/clash/airports/mango-clash.yaml`; the ETag API is a Phase 3 task in
-  the separate gateway repository.
+- `node-export.v1.yaml`: the gateway-owned Clash YAML source (`GET /sub/clash`) with
+  `ETag` / `If-None-Match` (`304`) conditional sync in `share/scripts/sync-from-gateway.sh`
+  alongside co-located `/personal/clash/airports/mango-clash.yaml`.
+
+All specs under `contracts/openapi/` target OpenAPI `3.1.0` and are checked by
+`validate_contracts.py` and `check_breaking.py` in `.github/workflows/contracts.yml`.
 
 `up` means client-to-entry bytes and maps to pool `bytes_out`; `down` means
 entry-to-client bytes and maps to pool `bytes_in`. Examples contain only fake

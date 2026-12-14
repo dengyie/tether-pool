@@ -1,12 +1,41 @@
-openapi: 3.0.3
+openapi: 3.1.0
 info:
   title: Gateway Public Clash Node Export Contract
-  version: 1.0.0
-  description: Phase 1-2 contract for the gateway-owned YAML source; the API is a Phase 3 gateway change.
+  version: 1.1.0
+  description: >-
+    NodeExport contract covering both the gateway-owned YAML file source and the
+    live ETag / If-None-Match (HTTP 304) conditional export served at GET /sub/clash.
 paths:
+  /sub/clash:
+    get:
+      operationId: getPublicClashSubExport
+      parameters:
+        - name: token
+          in: query
+          required: true
+          schema: {type: string, minLength: 1}
+        - name: If-None-Match
+          in: header
+          required: false
+          schema: {type: string}
+      responses:
+        '200':
+          description: Gateway-produced Clash YAML equivalent to airports/mango-clash.yaml.
+          headers:
+            ETag: {schema: {type: string}}
+            X-Mango-Clash-Stale:
+              description: Present (`"1"`) when serving cached last-good YAML after upstream refresh error.
+              schema: {type: string}
+          content:
+            text/yaml: {schema: {type: string}}
+        '304': {description: Export unchanged (ETag matched If-None-Match)}
+        '401': {description: Missing or invalid gateway client-export token}
+        '500': {description: Gateway export invalid or unavailable}
   /export/public-clash:
     get:
+      deprecated: true
       operationId: getPublicClashExport
+      description: Legacy Phase 3 proposal alias superseded by /sub/clash with ETag support.
       responses:
         '200':
           description: Gateway-produced Clash YAML equivalent to airports/mango-clash.yaml.
@@ -22,5 +51,9 @@ x-source:
     owner: zashboard-gateway
     consumer: share/src/render_public.py
     refresh: share/scripts/sync-from-gateway.sh
-  phase_1_2: Keep the file source and document path, permissions, fingerprint, and refresh interval.
-  phase_3: Gateway repository may add this ETag API; do not substitute pool /v1/export/clash.
+    etag_supported: true
+  phase_3_sync: >-
+    sync-from-gateway.sh sends If-None-Match when an ETag is cached, handles
+    304 as a no-op, and optionally writes decoupable output atomically to
+    SHARE_GATEWAY_SYNC_DEST. Do not substitute pool /v1/export/clash for the
+    self-hosted base pool; pool /v1/export/clash?mode=share serves the overlay.
