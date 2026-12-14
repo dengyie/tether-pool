@@ -285,7 +285,7 @@ describe("Isolated IP-Pool Console & Relative Clash Isolation", () => {
 
     // Isolated shell brand + back link to Clash site
     expect(document.querySelector("[data-pool-console]")).toBeInTheDocument();
-    expect(screen.getByText("IP-Pool 自治维护与可视化控制台")).toBeInTheDocument();
+    expect(screen.getByText("IP-Pool 运维控制台")).toBeInTheDocument();
     expect(document.querySelector('a[href="/admin"]')).toBeInTheDocument();
 
     // Overview charts rendered cleanly with CSS var colors

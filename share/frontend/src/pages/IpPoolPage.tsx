@@ -152,9 +152,51 @@ async function apiJson<T>(
 }
 
 export const IpPoolPage: React.FC<IpPoolPageProps> = ({ data }) => {
-  const { pushToast } = useToast();
   const [section, setSection] = useState<IpPoolSectionId>("overview");
   const [overview, setOverview] = useState<PoolAdminOverview>(data.overview);
+
+  const subWarningCount = overview.subscriptions?.summary.warning_sources || 0;
+  const runningJobFlag = Boolean(overview.jobs?.running);
+
+  return (
+    <PoolConsoleShell
+      activeSection={section}
+      onSectionChange={setSection}
+      warningCount={subWarningCount}
+      runningJob={runningJobFlag}
+      logoutCsrf={data.logoutCsrf}
+      actor={data.actor}
+    >
+      <IpPoolContent
+        data={data}
+        section={section}
+        setSection={setSection}
+        overview={overview}
+        setOverview={setOverview}
+        runningJobFlag={runningJobFlag}
+      />
+    </PoolConsoleShell>
+  );
+};
+
+interface IpPoolContentProps {
+  data: IpPoolBootstrap;
+  section: IpPoolSectionId;
+  setSection: React.Dispatch<React.SetStateAction<IpPoolSectionId>>;
+  overview: PoolAdminOverview;
+  setOverview: React.Dispatch<React.SetStateAction<PoolAdminOverview>>;
+  runningJobFlag: boolean;
+}
+
+const IpPoolContent: React.FC<IpPoolContentProps> = ({
+  data,
+  section,
+  setSection,
+  overview,
+  setOverview,
+  runningJobFlag,
+}) => {
+  const { pushToast } = useToast();
   const [reloading, setReloading] = useState(false);
 
   // Subscription filters & drawers
@@ -242,7 +284,6 @@ export const IpPoolPage: React.FC<IpPoolPageProps> = ({ data }) => {
   }, [section, nodesPage, nodeRegion, nodeStatus, nodePolicy, nodeSource, loadNodes]);
 
   // Poll job progress every 3s when a refresh job is active
-  const runningJobFlag = Boolean(overview.jobs?.running);
   const wasRunningRef = useRef(runningJobFlag);
   useEffect(() => {
     if (!runningJobFlag) {
@@ -589,18 +630,11 @@ export const IpPoolPage: React.FC<IpPoolPageProps> = ({ data }) => {
   };
 
   return (
-    <PoolConsoleShell
-      activeSection={section}
-      onSectionChange={setSection}
-      warningCount={subWarningCount}
-      runningJob={runningJobFlag}
-      logoutCsrf={data.logoutCsrf}
-      actor={data.actor}
-    >
+    <>
       <div className="space-y-6">
         <PageHeader
-          title="IP-Pool 自治维护与可视化控制台"
-          description="统一观测全局出口池健康度、订阅源自动预检导入、死链淘汰与 Clash mode=share 共享出口联动"
+          title="IP-Pool 运维控制台"
+          description="全局出口池健康度可视化、订阅源自动预检导入、死链淘汰与 Clash mode=share 共享出口联动"
           statusText={overview.pool_reachable ? "控制面在线" : undefined}
           actions={headerActions}
           onAction={onHeaderAction}
@@ -1437,7 +1471,7 @@ export const IpPoolPage: React.FC<IpPoolPageProps> = ({ data }) => {
           }
         }}
       />
-    </PoolConsoleShell>
+    </>
   );
 };
 

@@ -39,16 +39,15 @@ export const ToastProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   );
 };
 
+const NOOP_TOAST: ToastContextValue = {
+  pushToast: () => undefined,
+  dismissToast: () => undefined,
+};
+
 /**
- * Accesses the global toast dispatcher. Falls back to a no-op if used outside ToastProvider.
+ * Accesses the global toast dispatcher. Falls back to a stable no-op if used outside ToastProvider.
  */
 export function useToast(): ToastContextValue {
   const ctx = useContext(ToastContext);
-  if (!ctx) {
-    return {
-      pushToast: () => undefined,
-      dismissToast: () => undefined,
-    };
-  }
-  return ctx;
+  return ctx ?? NOOP_TOAST;
 }

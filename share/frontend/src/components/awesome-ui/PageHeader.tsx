@@ -51,7 +51,7 @@ export const PageHeader: React.FC<PageHeaderProps> = ({
         <div className="flex items-center gap-2.5">
           <h2 className="font-serif-display truncate text-xl font-semibold tracking-tight text-[var(--ink)] sm:text-2xl">{title}</h2>
           {statusText ? (
-            <span className="flex items-center gap-1.5 rounded-full bg-[var(--ok-wash)] px-2.5 py-0.5 text-[11px] font-semibold text-[var(--ok)]">
+            <span className="flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full bg-[var(--ok-wash)] px-2.5 py-0.5 text-[11px] font-semibold text-[var(--ok)]">
               <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-[var(--ok)]" />
               {statusText}
             </span>

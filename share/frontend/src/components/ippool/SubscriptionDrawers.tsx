@@ -123,7 +123,7 @@ export const ImportSubscriptionDrawer: React.FC<ImportDrawerProps> = ({
       onClose={onClose}
       size="lg"
       title="自动导入动态订阅源"
-      description="写入独立凭据库 (/etc/ip-pool-secrets.env SUB<N>_URL)，支持 SSRF 校验与上线前格式预检"
+      description="安全写入控制面动态订阅槽位 (SUB<N>_URL)，支持 SSRF 校验与上线前格式预检"
       footer={
         <div className="flex flex-wrap items-center justify-end gap-2">
           <button
