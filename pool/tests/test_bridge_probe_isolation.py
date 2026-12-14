@@ -220,16 +220,18 @@ def test_probe_socket_has_timeout_during_socks_handshake(monkeypatch):
 
 
 def test_sem_limit_for_bucket_balances_http_small_reality_and_large_domains():
-    # HTTP / SOCKS5 proxy gateway pool (e.g. superproxy.io 166 entries) scales up to 8
-    http_pool = [{"name": f"h-{i}", "type": "http", "server": f"s{i}.superproxy.io"} for i in range(166)]
-    assert bridge_probe._sem_key(http_pool[0]) == "superproxy.io"
-    assert bridge_probe._sem_limit_for_bucket(http_pool, max_workers=50) == 8
-    assert bridge_probe._sem_limit_for_bucket([{"name": "s1", "type": "socks5", "server": "a.b.com"}], max_workers=4) == 4
-
-    # Small VLESS/REALITY server bucket (<= 30) stays strictly serialized (SUB10 protection)
+    # Small buckets (<= 30), regardless of protocol (e.g. socks5 / vless), stay strictly 1
+    small_socks = [{"name": f"s-{i}", "type": "socks5", "server": f"x{i}.e.yuetong.online"} for i in range(2)]
+    assert bridge_probe._sem_key(small_socks[0]) == "yuetong.online"
+    assert bridge_probe._sem_limit_for_bucket(small_socks, max_workers=3) == 1
     small_vless = [{"name": f"v-{i}", "type": "vless", "server": "1.2.3.4"} for i in range(17)]
     assert bridge_probe._sem_key(small_vless[0]) == "1.2.3.4"
     assert bridge_probe._sem_limit_for_bucket(small_vless, max_workers=50) == 1
+
+    # Huge HTTP / SOCKS5 proxy gateway pool (e.g. superproxy.io 166 entries) scales up to 8
+    http_pool = [{"name": f"h-{i}", "type": "http", "server": f"s{i}.superproxy.io"} for i in range(166)]
+    assert bridge_probe._sem_key(http_pool[0]) == "superproxy.io"
+    assert bridge_probe._sem_limit_for_bucket(http_pool, max_workers=50) == 8
 
     # Huge VLESS apex-domain bucket (> 30) scales gently to avoid multi-hour retry stalls
     large_vless = [{"name": f"lv-{i}", "type": "vless", "server": f"n{i}.big.example"} for i in range(180)]

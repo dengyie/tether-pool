@@ -58,13 +58,11 @@ def _sem_key(p: dict) -> str:
 
 def _sem_limit_for_bucket(bucket_proxies, max_workers: int = 50) -> int:
     """Return per-bucket semaphore limit balancing REALITY throttling with probe throughput."""
-    if not bucket_proxies:
+    if not bucket_proxies or len(bucket_proxies) <= 30:
         return 1
     worker_cap = max(1, int(max_workers or 1))
     if all(str(p.get("type") or "").lower() in _PROXY_GATEWAY_TYPES for p in bucket_proxies):
         return min(worker_cap, 8)
-    if len(bucket_proxies) <= 30:
-        return 1
     return min(worker_cap, min(6, max(2, len(bucket_proxies) // 30)))
 
 
