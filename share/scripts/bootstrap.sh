@@ -43,6 +43,11 @@ run chown root:"$SERVICE_USER" "$STATE"
 run chmod 0770 "$STATE"
 run chown -R "$SERVICE_USER":"$SERVICE_USER" "$STATE"/public "$STATE"/logs "$STATE"/backups 2>/dev/null || true
 [[ -d $STATE/backbone ]] && run chown -R "$SERVICE_USER":"$SERVICE_USER" "$STATE"/backbone 2>/dev/null || true
+if [[ -d $STATE/owner-feed ]]; then
+  run chown -R "$SERVICE_USER":"$SERVICE_USER" "$STATE"/owner-feed 2>/dev/null || true
+  run chmod 0700 "$STATE"/owner-feed 2>/dev/null || true
+  run bash -c 'chmod 0600 "$1"/* 2>/dev/null || true' _ "$STATE/owner-feed"
+fi
 run chmod 0750 "$STATE"/logs
 for f in tokens.json users.json usage.log audit.log traffic-ingest.log notify.log notify_state.json nodes.json secret.key usage-daily.json node-pool.json pool-dead.json clients-manifest.json traffic-batches.json; do
   [[ -f $STATE/$f ]] && run chown "$SERVICE_USER":"$SERVICE_USER" "$STATE/$f" && run chmod 0640 "$STATE/$f"
@@ -72,7 +77,7 @@ open(p, 'w', encoding='utf-8').write(s2)
 PYEOF
   fi
 fi
-run cp "$CONF_SRC" "$CONF_DST"
+run install -m 0600 "$CONF_SRC" "$CONF_DST"
 run supervisorctl reread
 run supervisorctl update
 
