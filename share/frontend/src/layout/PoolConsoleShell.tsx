@@ -199,7 +199,7 @@ const PoolConsoleShellInner: React.FC<PoolConsoleShellProps> = ({
         </aside>
 
         <div className="min-w-0">
-          <header className="sticky top-0 z-20 flex items-center justify-between gap-3 border-b border-[var(--line)] bg-[var(--surface)]/80 px-4 py-3 mc-glass-chrome lg:hidden">
+          <header className="sticky top-0 z-20 flex items-center justify-between gap-3 border-b border-[var(--line)] bg-[var(--paper-solid)] px-4 py-3 shadow-xs lg:hidden">
             {renderBrand()}
             <div className="flex items-center gap-2">
               <a

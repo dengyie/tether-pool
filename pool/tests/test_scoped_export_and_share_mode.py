@@ -3,11 +3,13 @@
 import asyncio
 import base64
 import itertools
+import math
 
 import pytest
 from starlette.testclient import TestClient
 
 import api.server
+from api import clash_export_cache
 from core.auth_utils import (
     EXPORT_TOKEN_PREFIX,
     derive_export_password,
@@ -18,9 +20,12 @@ from core.export_selector import (
     SHARE_ALLOW_TAG,
     SHARE_DENY_TAG,
     SelectionConfig,
+    diversity_key_of,
     is_node_export_shareable,
     select_nodes,
+    source_bucket_of,
 )
+from core.metrics import MetricsCollector
 from core.models import HealthStatus, ProxyNode
 from core.router import Router
 from core.storage import Storage
@@ -242,3 +247,260 @@ async def test_gateway_enforces_scoped_export_credentials(tmp_path, monkeypatch)
         server.close()
         await server.wait_closed()
         storage.close()
+
+
+def test_shareability_guard_warp_and_source_bucket_diversity():
+    warp = _node("warp-jp", region="jp", egress_type="warp_ipv6", tags=["warp"])
+    warp_allow = _node("warp-ok", region="jp", egress_type="warp_ipv6", tags=["warp", SHARE_ALLOW_TAG])
+    warp_deny = _node("warp-deny", region="jp", egress_type="warp_ipv6", tags=[SHARE_ALLOW_TAG, SHARE_DENY_TAG])
+
+    assert is_node_export_shareable(warp) is True
+    assert is_node_export_shareable(warp, exclude_warp=False) is True
+    assert is_node_export_shareable(warp, exclude_warp=True) is False
+    assert is_node_export_shareable(warp_allow, exclude_warp=True) is True
+    assert is_node_export_shareable(warp_deny, exclude_warp=True) is False
+
+    n_slot = _node("sub-1", tags=["clash", "sub", "s8"], fault_domain="huawei-sub-bridge")
+    n_named = _node("sky-1", tags=["clash", "skyward"], fault_domain="huawei-sub-bridge")
+    n_prefix_sub = _node("pref-1", tags=["sub:partner-a"], fault_domain="fd-x")
+    n_prefix_src = _node("pref-2", tags=["source:vendor-b"], fault_domain="fd-y")
+    n_plain = _node("plain-1", tags=["clash"], fault_domain="huawei-sub-bridge")
+
+    assert source_bucket_of(n_slot) == "sub:s8"
+    assert source_bucket_of(n_named) == "sub:skyward"
+    assert source_bucket_of(n_prefix_sub) == "sub:partner-a"
+    assert source_bucket_of(n_prefix_src) == "source:vendor-b"
+    assert source_bucket_of(n_plain) == "fd:huawei-sub-bridge"
+
+    assert diversity_key_of(n_slot, use_source_diversity=False) == "huawei-sub-bridge"
+    assert diversity_key_of(n_slot, use_source_diversity=True) == "sub:s8"
+
+
+def test_share_mode_source_diversity_expands_beyond_30_and_caps_same_source_flood(tmp_path):
+    regions = ["jp", "hk", "sg", "us-west", "de"]
+    sources = ["s8", "s28", "skyward", "teleapisub"]
+
+    # 80 clash_proxy nodes sharing one bridge fault_domain across 4 sources & 5 regions
+    nodes = []
+    for src in sources:
+        for i in range(20):
+            nodes.append(
+                _node(
+                    f"{src}-{i:02d}",
+                    region=regions[i % len(regions)],
+                    egress_type="clash_proxy",
+                    tags=["clash", src],
+                    fault_domain="huawei-sub-bridge",
+                    latency_ms=150.0 + i,
+                )
+            )
+    # Excluded nodes + 1 share_allow warp_ipv6 override
+    nodes.extend([
+        _node("warp-blocked", region="jp", egress_type="warp_ipv6", tags=["warp"], latency_ms=120.0),
+        _node("warp-allowed", region="de", egress_type="warp_ipv6", tags=["warp", SHARE_ALLOW_TAG], fault_domain="fd-warp", latency_ms=120.0),
+        _node("priv-blocked", region="jp", tags=["private"], egress_type="clash_proxy", latency_ms=110.0),
+        _node("res-blocked", region="jp", tags=["residential"], egress_type="clash_proxy", latency_ms=110.0),
+        _node("self-blocked", region="jp", tags=["self_hosted"], egress_type="clash_proxy", latency_ms=110.0),
+        _node("nat-blocked", region="jp", egress_type="native_ipv4", tags=["native"], latency_ms=110.0),
+        _node("cn-blocked", region="cn", tags=["clash", "s8"], egress_type="clash_proxy", latency_ms=110.0),
+    ])
+
+    st = Storage(str(tmp_path / "share_expand.db"))
+    try:
+        st.upsert_nodes(nodes)
+        state = type("_S", (), {"storage": st, "PROBE_INTERVAL_SECONDS": 300})()
+        snap = clash_export_cache.get_export(state, limit=100, min_score=65, region=None, mode="share")
+        names = {n.name for n in snap.nodes}
+        assert len(snap.nodes) > 30
+        assert len(snap.nodes) == 81
+        assert "warp-allowed" in names
+        for blocked in (
+            "warp-blocked",
+            "priv-blocked",
+            "res-blocked",
+            "self-blocked",
+            "nat-blocked",
+            "cn-blocked",
+        ):
+            assert blocked not in names
+        for src in sources:
+            assert snap.composition["sources"][f"sub:{src}"] <= math.ceil(100 * 0.22)
+        for reg, cnt in snap.composition["regions"].items():
+            assert cnt <= math.ceil(100 * 0.20), reg
+
+        # Same-source flood: 40 s8 nodes + 10 s28 nodes at limit=100 -> s8 capped at 22
+        flood_nodes = [
+            _node(
+                f"flood-s8-{i:02d}",
+                region=regions[i % len(regions)],
+                egress_type="clash_proxy",
+                tags=["clash", "s8"],
+                fault_domain="huawei-sub-bridge",
+                latency_ms=150.0 + i,
+            )
+            for i in range(40)
+        ] + [
+            _node(
+                f"other-s28-{i:02d}",
+                region=regions[i % len(regions)],
+                egress_type="clash_proxy",
+                tags=["clash", "s28"],
+                fault_domain="huawei-sub-bridge",
+                latency_ms=150.0 + i,
+            )
+            for i in range(10)
+        ] + [
+            _node("cn-200", region="cn", tags=["clash", "s8"], egress_type="clash_proxy", latency_ms=100.0),
+            _node("priv-200", region="jp", tags=["private"], egress_type="clash_proxy", latency_ms=100.0),
+            _node("res-200", region="jp", tags=["residential"], egress_type="clash_proxy", latency_ms=100.0),
+            _node("self-200", region="jp", tags=["self_hosted"], egress_type="clash_proxy", latency_ms=100.0),
+            _node("nat-200", region="jp", egress_type="native_ipv4", tags=["native"], latency_ms=100.0),
+        ]
+        st_flood = Storage(str(tmp_path / "flood.db"))
+        try:
+            st_flood.upsert_nodes(flood_nodes)
+            state_flood = type("_S", (), {"storage": st_flood, "PROBE_INTERVAL_SECONDS": 300})()
+            snap_flood = clash_export_cache.get_export(state_flood, limit=100, min_score=65, region=None, mode="share")
+            assert snap_flood.composition["sources"]["sub:s8"] == 22
+            assert snap_flood.composition["sources"]["sub:s28"] == 10
+            assert len(snap_flood.nodes) == 32
+
+            # At limit=200, blocked categories remain strictly excluded
+            snap_200 = clash_export_cache.get_export(state_flood, limit=200, min_score=65, region=None, mode="share")
+            names_200 = {n.name for n in snap_200.nodes}
+            for blocked in ("cn-200", "priv-200", "res-200", "self-200", "nat-200"):
+                assert blocked not in names_200
+        finally:
+            st_flood.close()
+    finally:
+        st.close()
+
+
+def test_api_export_clash_share_limit_150_and_observability_summary_100(tmp_path, monkeypatch):
+    st = Storage(str(tmp_path / "track_c_api.db"))
+    try:
+        regions = ["jp", "hk", "sg", "tw", "us-west", "us-east", "de", "gb"]
+        sources = ["s8", "s12", "s28", "skyward", "teleapisub", "freebatch"]
+        nodes = []
+        for idx in range(160):
+            nodes.append(
+                _node(
+                    f"sub-node-{idx:03d}",
+                    region=regions[idx % len(regions)],
+                    egress_type="clash_proxy",
+                    tags=["clash", sources[idx % len(sources)]],
+                    fault_domain="huawei-sub-bridge",
+                    latency_ms=140.0 + (idx % 30),
+                )
+            )
+        nodes.extend([
+            _node("api-warp-01", region="jp", egress_type="warp_ipv6", tags=["warp"], latency_ms=110.0),
+            _node("api-nat-01", region="jp", egress_type="native_ipv4", tags=["native"], latency_ms=110.0),
+            _node("api-res-01", region="jp", egress_type="clash_proxy", tags=["residential"], latency_ms=110.0),
+            _node("api-priv-01", region="jp", egress_type="clash_proxy", tags=["private"], latency_ms=110.0),
+            _node("api-self-01", region="jp", egress_type="clash_proxy", tags=["self_hosted"], latency_ms=110.0),
+            _node("api-cn-01", region="cn", egress_type="clash_proxy", tags=["clash", "s8"], latency_ms=110.0),
+        ])
+        st.upsert_nodes(nodes)
+
+        rt = Router(st)
+        mc = MetricsCollector(st)
+        monkeypatch.setattr(api.server, "storage", st)
+        monkeypatch.setattr(api.server, "router", rt)
+        monkeypatch.setattr(api.server, "metrics_collector", mc)
+        monkeypatch.setattr(api.server, "API_TOKEN", "")
+        monkeypatch.setattr(api.server, "ADMIN_TOKEN", "admin-tok-c")
+        monkeypatch.setattr(api.server, "SERVICE_TOKENS", {"backbone": "bb-tok-c"})
+        monkeypatch.setattr(api.server, "_EXPORT_RELAY_HOST", "10.144.144.32")
+        monkeypatch.setattr(api.server, "_EXPORT_RELAY_PORT", 9101)
+        monkeypatch.setattr(api.server, "_EXPORT_SECRET", "track-c-secret-0123456789abcdef")
+        monkeypatch.setattr(api.server, "_clash_export_cache", {}, raising=False)
+
+        client = TestClient(api.server.app)
+
+        # Share policy endpoint marks warp_ipv6 unshareable in share mode unless allow
+        pol_auto = client.post(
+            "/v1/nodes/api-warp-01/share-policy",
+            json={"policy": "auto"},
+            headers={"Authorization": "Bearer admin-tok-c"},
+        )
+        assert pol_auto.status_code == 200
+        assert pol_auto.json()["shareable_share_mode"] is False
+
+        res_150 = client.get("/v1/export/clash", params={"mode": "share", "limit": 150})
+        assert res_150.status_code == 200
+        d150 = res_150.json()
+        assert d150["count"] > 30
+        assert d150["count"] == 150
+        assert d150["composition"]["sources"]
+        for cnt in d150["composition"]["sources"].values():
+            assert cnt <= math.ceil(150 * 0.22)
+        for cnt in d150["composition"]["regions"].values():
+            assert cnt <= math.ceil(150 * 0.20)
+        exported_names = {p["name"] for p in d150["proxies"]}
+        for excluded in ("api-warp-01", "api-nat-01", "api-res-01", "api-priv-01", "api-self-01", "api-cn-01"):
+            assert excluded not in exported_names
+
+        assert client.get("/v1/export/clash", params={"mode": "share", "limit": 201}).status_code == 422
+
+        obs_100 = client.get(
+            "/v1/observability/summary?share_limit=100",
+            headers={"Authorization": "Bearer bb-tok-c"},
+        )
+        assert obs_100.status_code == 200
+        sh = obs_100.json()["share_export"]
+        assert sh["limit"] == 100
+        assert sh["count"] == 100
+        assert sh["sources"]
+        assert sum(sh["sources"].values()) == 100
+
+        assert client.get(
+            "/v1/observability/summary?share_limit=201",
+            headers={"Authorization": "Bearer bb-tok-c"},
+        ).status_code == 422
+    finally:
+        st.close()
+
+
+def test_source_diversity_upgrade_swap_and_share_env_overrides(tmp_path):
+    # Pass 3 upgrade swap under use_source_diversity=True replaces weakest node in same source bucket
+    s8_a = _node("s8-a", region="jp", tags=["clash", "s8"], fault_domain="huawei-sub-bridge", latency_ms=500.0)
+    s8_b = _node("s8-b", region="hk", tags=["clash", "s8"], fault_domain="huawei-sub-bridge", latency_ms=550.0)
+    s28_a = _node("s28-a", region="sg", tags=["clash", "s28"], fault_domain="huawei-sub-bridge", latency_ms=600.0)
+    s28_b = _node("s28-b", region="de", tags=["clash", "s28"], fault_domain="huawei-sub-bridge", latency_ms=650.0)
+    cfg = SelectionConfig(limit=4, fault_domain_cap=2, max_new=2, use_source_diversity=True)
+    gen1 = select_nodes([s8_a, s8_b, s28_a, s28_b], cfg)
+    assert [n.name for n in gen1.nodes] == ["s8-a", "s8-b", "s28-a", "s28-b"]
+
+    # s8-fast (score 92) beats weakest (s28-b, score 83), must displace s8-b inside sub:s8 rather than s28-b
+    s8_fast = _node("s8-fast", region="tw", tags=["clash", "s8"], fault_domain="huawei-sub-bridge", latency_ms=100.0)
+    gen2 = select_nodes([s8_a, s8_b, s28_a, s28_b, s8_fast], cfg, prev_names=gen1.names)
+    assert {n.name for n in gen2.nodes} == {"s8-fast", "s8-a", "s28-a", "s28-b"}
+    assert gen2.composition["sources"] == {"sub:s8": 2, "sub:s28": 2}
+
+    # State-level _EXPORT_CLASH_SHARE_SOURCE_CAP & _EXPORT_CLASH_SHARE_EXCLUDE_WARP overrides
+    st = Storage(str(tmp_path / "share_overrides.db"))
+    try:
+        st.upsert_nodes([
+            _node("s8-0", region="jp", tags=["clash", "s8"], latency_ms=150.0),
+            _node("s8-1", region="hk", tags=["clash", "s8"], latency_ms=160.0),
+            _node("s8-2", region="sg", tags=["clash", "s8"], latency_ms=170.0),
+            _node("warp-0", region="de", egress_type="warp_ipv6", tags=["warp"], latency_ms=120.0),
+        ])
+        state = type(
+            "_S",
+            (),
+            {
+                "storage": st,
+                "PROBE_INTERVAL_SECONDS": 300,
+                "_EXPORT_CLASH_SHARE_SOURCE_CAP": 2,
+                "_EXPORT_CLASH_SHARE_EXCLUDE_WARP": False,
+            },
+        )()
+        snap = clash_export_cache.get_export(state, limit=30, min_score=65, region=None, mode="share")
+        names = {n.name for n in snap.nodes}
+        assert "warp-0" in names
+        assert snap.composition["sources"]["sub:s8"] == 2
+        assert len(snap.nodes) == 3
+    finally:
+        st.close()

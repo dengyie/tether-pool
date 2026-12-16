@@ -84,14 +84,17 @@ export default function MetricLineChart({
   const [hover, setHover] = useState<number | null>(null);
 
   const n = labels.length;
-  const allValues = series.flatMap((s) => s.values);
-  const rawMax = allValues.length > 0 ? Math.max(...allValues, 0) : 0;
-  const max = rawMax > 0 ? rawMax : 1;
+  const finiteValues = series.flatMap((s) =>
+    s.values.filter((v): v is number => typeof v === "number" && Number.isFinite(v))
+  );
+  const rawMax = finiteValues.length > 0 ? Math.max(...finiteValues, 0) : 0;
+  const max = rawMax > 0 ? rawMax : 2;
   const hasData = n > 0 && series.some((s) => s.values.length > 0);
   const plotH = HEIGHT - PAD_BOTTOM - 8;
 
   const xAt = (i: number) => PAD_LEFT + (n > 1 ? (PLOT_W * i) / (n - 1) : PLOT_W / 2);
-  const yAt = (v: number) => 8 + plotH - (v / max) * plotH;
+  const yAt = (v: number) =>
+    8 + plotH - ((typeof v === "number" && Number.isFinite(v) ? v : 0) / max) * plotH;
 
   const pickRange = (next: string) => {
     if (next === range || !rangeList.includes(next)) return;
@@ -186,7 +189,10 @@ export default function MetricLineChart({
           })}
 
           {series.map((s) => {
-            const pts: Array<[number, number]> = s.values.map((v, i) => [xAt(i), yAt(v)]);
+            const pts: Array<[number, number]> = s.values.map((v, i) => [
+              xAt(i),
+              yAt(typeof v === "number" && Number.isFinite(v) ? v : 0),
+            ]);
             return (
               <path
                 key={s.name}
@@ -213,18 +219,23 @@ export default function MetricLineChart({
                 strokeDasharray="2 3"
                 vectorEffect="non-scaling-stroke"
               />
-              {series.map((s) => (
-                <circle
-                  key={s.name}
-                  cx={xAt(hover)}
-                  cy={yAt(s.values[hover] ?? 0)}
-                  r={3}
-                  fill={s.color}
-                  stroke="var(--surface)"
-                  strokeWidth={1.5}
-                  vectorEffect="non-scaling-stroke"
-                />
-              ))}
+              {series.map((s) => {
+                const rawHover = s.values[hover];
+                const safeHover =
+                  typeof rawHover === "number" && Number.isFinite(rawHover) ? rawHover : 0;
+                return (
+                  <circle
+                    key={s.name}
+                    cx={xAt(hover)}
+                    cy={yAt(safeHover)}
+                    r={3}
+                    fill={s.color}
+                    stroke="var(--surface)"
+                    strokeWidth={1.5}
+                    vectorEffect="non-scaling-stroke"
+                  />
+                );
+              })}
             </g>
           ) : null}
         </svg>
@@ -247,19 +258,25 @@ export default function MetricLineChart({
 
         {/* text labels as HTML overlay so preserveAspectRatio never stretches them */}
         <div className="pointer-events-none absolute inset-0">
-          {[0, 0.5, 1].map((f) => {
-            const y = 8 + plotH * f;
-            const t = Math.round(max * (1 - f));
-            return (
-              <span
-                key={f}
-                className="tabular absolute -translate-y-1/2 text-[9px] leading-none text-[var(--ink-3)]"
-                style={{ top: `${(y / HEIGHT) * 100}%`, right: `${((PLOT_W + 6) / VIEW_W) * 100}%` }}
-              >
-                {t}
-              </span>
-            );
-          })}
+          {(() => {
+            const seenTicks = new Set<number>();
+            return [0, 0.5, 1].map((f) => {
+              const y = 8 + plotH * f;
+              const t = Math.round(max * (1 - f));
+              if (seenTicks.has(t)) return null;
+              seenTicks.add(t);
+              return (
+                <span
+                  key={f}
+                  data-metric-line-y-tick
+                  className="tabular absolute -translate-y-1/2 text-[9px] leading-none text-[var(--ink-3)]"
+                  style={{ top: `${(y / HEIGHT) * 100}%`, right: `${((PLOT_W + 6) / VIEW_W) * 100}%` }}
+                >
+                  {t}
+                </span>
+              );
+            });
+          })()}
           {labels.map((label, i) => {
             const every = Math.ceil(n / 7);
             if (!(n <= 7 || i % every === 0 || i === n - 1)) return null;
@@ -291,7 +308,10 @@ export default function MetricLineChart({
                   <span className="inline-block h-1.5 w-1.5 rounded-full" style={{ background: s.color }} />
                   <span className="text-[var(--ink-2)]">{s.name}</span>
                   <span className="font-mono-code tabular ml-auto font-medium text-[var(--ink)]">
-                    {s.values[hover] ?? 0}{unit}
+                    {typeof s.values[hover] === "number" && Number.isFinite(s.values[hover])
+                      ? s.values[hover]
+                      : 0}
+                    {unit}
                   </span>
                 </p>
               ))}

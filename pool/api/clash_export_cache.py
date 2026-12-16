@@ -19,6 +19,7 @@ Policy lives in `core/export_selector.py`; this layer is only state + metrics.
 
 import asyncio
 import logging
+import math
 import threading
 import time
 from dataclasses import dataclass, field
@@ -118,20 +119,38 @@ def _config(state: Any, key: Tuple[Any, ...]) -> SelectionConfig:
     limit, min_score, region = key[0], key[1], key[2]
     is_share = len(key) > 3 and key[3] == "share"
     state_region_cap = int(getattr(state, "_EXPORT_CLASH_REGION_CAP", 0) or 0)
-    if region:
-        eff_region_cap = 0
-    elif is_share:
-        eff_region_cap = max(state_region_cap, 6)
-    else:
-        eff_region_cap = state_region_cap
-    eff_exclude_native = True if is_share else bool(getattr(state, "_EXPORT_CLASH_EXCLUDE_NATIVE", False))
+    if is_share:
+        eff_region_cap = (
+            0
+            if region
+            else (state_region_cap if state_region_cap > 0 else max(6, math.ceil(limit * 0.20)))
+        )
+        state_share_src_cap = int(getattr(state, "_EXPORT_CLASH_SHARE_SOURCE_CAP", 0) or 0)
+        eff_fd_cap = state_share_src_cap if state_share_src_cap > 0 else max(8, math.ceil(limit * 0.22))
+        eff_exclude_warp = bool(getattr(state, "_EXPORT_CLASH_SHARE_EXCLUDE_WARP", True))
+        base_max_new = int(getattr(state, "_EXPORT_CLASH_MAX_NEW", 5))
+        eff_max_new = max(base_max_new, math.ceil(limit * 0.15))
+        return SelectionConfig(
+            limit=limit,
+            min_score=min_score,
+            region=region,
+            exclude_cn=bool(getattr(state, "_EXPORT_CLASH_EXCLUDE_CN", True)),
+            exclude_residential=True,
+            exclude_native=True,
+            exclude_warp=eff_exclude_warp,
+            fault_domain_cap=eff_fd_cap,
+            region_cap=eff_region_cap,
+            max_new=eff_max_new,
+            use_source_diversity=True,
+        )
+    eff_region_cap = 0 if region else state_region_cap
     return SelectionConfig(
         limit=limit,
         min_score=min_score,
         region=region,
         exclude_cn=bool(getattr(state, "_EXPORT_CLASH_EXCLUDE_CN", True)),
         exclude_residential=True,
-        exclude_native=eff_exclude_native,
+        exclude_native=bool(getattr(state, "_EXPORT_CLASH_EXCLUDE_NATIVE", False)),
         fault_domain_cap=int(getattr(state, "_EXPORT_CLASH_FD_CAP", 8)),
         region_cap=eff_region_cap,
         max_new=int(getattr(state, "_EXPORT_CLASH_MAX_NEW", 5)),

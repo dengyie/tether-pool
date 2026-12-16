@@ -423,6 +423,43 @@ components:
         started_at: {type: string}
         finished_at: {type: [string, 'null']}
         log_lines: {type: array, items: {type: string}}
+    RefreshRunSummary:
+      type: object
+      required:
+        - finished_at
+        - mode
+        - sources_count
+        - proxies_merged
+        - alive_count
+        - deployed_count
+        - reused
+        - new
+        - released
+        - geo_fixed
+        - dangling_cleaned
+        - duration_s
+        - rc
+        - zero_alive_slots
+      properties:
+        finished_at: {type: string}
+        mode: {type: string, enum: [targeted, full]}
+        target_slots:
+          type: [array, 'null']
+          items: {type: integer}
+        sources_count: {type: integer}
+        proxies_merged: {type: integer}
+        alive_count: {type: integer}
+        deployed_count: {type: integer}
+        reused: {type: integer}
+        new: {type: integer}
+        released: {type: integer}
+        geo_fixed: {type: integer}
+        dangling_cleaned: {type: integer}
+        duration_s: {type: number}
+        rc: {type: integer}
+        zero_alive_slots:
+          type: array
+          items: {type: integer}
     SubscriptionJobsResponse:
       type: object
       required: [contract_version, running, jobs, cron_log_tail]
@@ -433,6 +470,9 @@ components:
         jobs:
           type: array
           items: {$ref: '#/components/schemas/RefreshJob'}
+        recent_runs:
+          type: array
+          items: {$ref: '#/components/schemas/RefreshRunSummary'}
         cron_log_tail:
           type: array
           items: {type: string}

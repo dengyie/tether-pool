@@ -82,7 +82,7 @@ paths:
           schema: {type: integer, minimum: 1, maximum: 100, default: 20}
         - name: share_limit
           in: query
-          schema: {type: integer, minimum: 1, maximum: 100, default: 30}
+          schema: {type: integer, minimum: 1, maximum: 200, default: 30}
         - name: share_min_score
           in: query
           schema: {type: integer, minimum: 0, maximum: 100, default: 65}
@@ -99,6 +99,71 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/ObservabilitySummary'}
         '401': {description: Unauthorized}
+  /v1/observability/nodes:
+    get:
+      operationId: listObservabilityNodes
+      security: [{bearerAuth: []}]
+      parameters:
+        - name: q
+          in: query
+          schema: {type: string, default: ''}
+        - name: region
+          in: query
+          schema: {type: string, default: ''}
+        - name: status
+          in: query
+          schema: {type: string, default: ''}
+        - name: policy
+          in: query
+          schema: {type: string, enum: ['', auto, allow, deny], default: ''}
+        - name: source
+          in: query
+          schema: {type: string, default: ''}
+        - name: preset
+          in: query
+          schema: {type: string, enum: ['', residential_standalone, bound, degraded, disabled], default: ''}
+        - name: sort
+          in: query
+          schema: {type: string, enum: [policy, score, latency, bindings, failures, name], default: policy}
+        - name: page
+          in: query
+          schema: {type: integer, minimum: 1, default: 1}
+        - name: page_size
+          in: query
+          schema: {type: integer, minimum: 5, maximum: 100, default: 25}
+      responses:
+        '200':
+          description: Server-side filtered, sorted, paginated non-secret node telemetry
+          headers:
+            X-Contract-Version:
+              schema: {type: string, enum: [health-events.v1]}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ObservabilityNodesResponse'}
+        '401': {description: Unauthorized}
+        '422': {description: Invalid query parameters}
+  /v1/observability/trends:
+    get:
+      operationId: getObservabilityTrends
+      security: [{bearerAuth: []}]
+      parameters:
+        - name: hours
+          in: query
+          schema: {type: integer, minimum: 1, maximum: 168, default: 24}
+        - name: bucket_minutes
+          in: query
+          schema: {type: integer, minimum: 15, maximum: 360, default: 60}
+      responses:
+        '200':
+          description: Cached bucketed pool health, latency, and circuit-flap trends
+          headers:
+            X-Contract-Version:
+              schema: {type: string, enum: [health-events.v1]}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ObservabilityTrendsResponse'}
+        '401': {description: Unauthorized}
+        '422': {description: Invalid trend window or bucket size}
 components:
   securitySchemes:
     bearerAuth: {type: http, scheme: bearer}
@@ -156,12 +221,14 @@ components:
     ShareExportSummary:
       type: object
       properties:
+        limit: {type: integer}
         count: {type: integer}
         eligible: {type: integer}
         qualified: {type: integer}
         generation: {type: integer}
         membership_hash: {type: string}
         regions: {type: object, additionalProperties: {type: integer}}
+        sources: {type: object, additionalProperties: {type: integer}}
         share_allow_nodes:
           type: array
           items: {type: string}
@@ -171,6 +238,160 @@ components:
         selected_nodes:
           type: array
           items: {$ref: '#/components/schemas/ShareExportSelectedNode'}
+    ObservabilityNodeItem:
+      type: object
+      description: Strictly non-secret enriched node telemetry item (never exposes host, port, credentials, or server)
+      required:
+        - name
+        - region
+        - status
+        - share_status
+        - egress_type
+        - tier
+        - quality_score
+        - consecutive_failures
+        - share_policy
+        - source
+        - bindings_count
+        - is_quarantined
+      properties:
+        name: {type: string}
+        region: {type: string}
+        status: {type: string}
+        share_status: {type: string, enum: [alive, suspect, dead, unmanaged]}
+        egress_type: {type: string}
+        tier: {type: string}
+        quality_score: {type: number}
+        latency_ms: {type: [number, 'null']}
+        consecutive_failures: {type: integer}
+        share_policy: {type: string, enum: [allow, deny, auto]}
+        source: {type: string}
+        exit_ip: {type: string}
+        vendor_name: {type: string}
+        tags:
+          type: array
+          items: {type: string}
+        bindings_count: {type: integer, minimum: 0}
+        relay_mode: {type: string}
+        fault_domain: {type: string}
+        circuit_state: {type: string}
+        last_error: {type: [string, 'null']}
+        last_probed_at: {type: [string, 'null']}
+        is_quarantined: {type: boolean}
+    ObservabilityNodesResponse:
+      type: object
+      required: [ok, total, page, page_size, total_pages, regions, sources, items]
+      properties:
+        ok: {type: boolean}
+        total: {type: integer, minimum: 0}
+        page: {type: integer, minimum: 1}
+        page_size: {type: integer, minimum: 5, maximum: 100}
+        total_pages: {type: integer, minimum: 1}
+        regions:
+          type: array
+          items: {type: string}
+        sources:
+          type: array
+          items: {type: string}
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/ObservabilityNodeItem'}
+    ObservabilityTrendsSummary:
+      type: object
+      required:
+        - hours
+        - bucket_minutes
+        - current_health_rate_pct
+        - delta_health_rate_pct
+        - current_avg_latency_ms
+        - total_probes
+        - total_circuit_transitions
+        - total_circuit_opens
+      properties:
+        hours: {type: integer}
+        bucket_minutes: {type: integer}
+        current_health_rate_pct: {type: number}
+        delta_health_rate_pct: {type: number}
+        current_avg_latency_ms: {type: number}
+        total_probes: {type: integer}
+        total_circuit_transitions: {type: integer}
+        total_circuit_opens: {type: integer}
+    ObservabilityTrendsResponse:
+      type: object
+      required:
+        - ok
+        - contract_version
+        - generated_at
+        - labels
+        - probe_total
+        - probe_ok
+        - health_rate_pct
+        - avg_latency_ms
+        - circuit_transitions
+        - circuit_opens
+        - summary
+      properties:
+        ok: {type: boolean}
+        contract_version: {type: string}
+        generated_at: {type: string}
+        labels:
+          type: array
+          items: {type: string}
+        probe_total:
+          type: array
+          items: {type: integer}
+        probe_ok:
+          type: array
+          items: {type: integer}
+        health_rate_pct:
+          type: array
+          items: {type: number}
+        avg_latency_ms:
+          type: array
+          items: {type: number}
+        circuit_transitions:
+          type: array
+          items: {type: integer}
+        circuit_opens:
+          type: array
+          items: {type: integer}
+        summary: {$ref: '#/components/schemas/ObservabilityTrendsSummary'}
+    TombstoneRecord:
+      type: object
+      required: [name, reason, evicted_at]
+      properties:
+        name: {type: string}
+        reason: {type: string}
+        evicted_at: {type: string}
+    TombstonesSummary:
+      type: object
+      required: [total, recent]
+      properties:
+        total: {type: integer, minimum: 0}
+        recent:
+          type: array
+          items: {$ref: '#/components/schemas/TombstoneRecord'}
+    BackboneEntrySummary:
+      type: object
+      description: Strictly non-secret entry summary (excludes mesh_ip, server, public_key, short_id)
+      required: [entry_id, region, protocol, enabled, health, published]
+      properties:
+        entry_id: {type: string}
+        region: {type: string}
+        protocol: {type: string}
+        enabled: {type: boolean}
+        health: {type: string}
+        health_checked_at: {type: [string, 'null']}
+        published: {type: boolean}
+    BackboneLatencyPair:
+      type: object
+      required: [entry_id, exit_node, rtt_ms, loss_rate]
+      properties:
+        entry_id: {type: string}
+        exit_node: {type: string}
+        rtt_ms: {type: number}
+        loss_rate: {type: number}
+        measured_at: {type: [string, 'null']}
     ObservabilitySummary:
       type: object
       required: [generated_at, contract_version, pool_health, regions, egress_types, tiers, share_export, bindings, quarantines, backbone, health_events]
@@ -182,7 +403,25 @@ components:
         egress_types: {type: object}
         tiers: {type: object}
         share_export: {$ref: '#/components/schemas/ShareExportSummary'}
-        bindings: {type: object}
+        bindings:
+          type: object
+          properties:
+            total: {type: integer}
+            by_region: {type: object, additionalProperties: {type: integer}}
+            by_service: {type: object, additionalProperties: {type: integer}}
         quarantines: {type: object}
-        backbone: {type: object}
+        tombstones: {$ref: '#/components/schemas/TombstonesSummary'}
+        backbone:
+          type: object
+          properties:
+            entries_total: {type: integer}
+            entries_published: {type: integer}
+            latency_pairs: {type: integer}
+            reconcile: {type: [object, 'null']}
+            entries:
+              type: array
+              items: {$ref: '#/components/schemas/BackboneEntrySummary'}
+            top_latency:
+              type: array
+              items: {$ref: '#/components/schemas/BackboneLatencyPair'}
         health_events: {type: object}

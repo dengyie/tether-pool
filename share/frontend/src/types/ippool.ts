@@ -16,11 +16,118 @@ export interface ExportSelectedNode {
   status: string;
   share_status?: string;
   quality_score: number;
+  export_score?: number;
   latency_ms?: number | null;
   egress_type?: string;
   tier?: string;
   source?: string;
   share_policy?: "allow" | "deny" | "auto" | string;
+}
+
+export interface PoolTrendsPayload {
+  ok?: boolean;
+  contract_version?: string;
+  generated_at?: string;
+  hours?: number;
+  bucket_minutes?: number;
+  labels: string[];
+  probe_total: number[];
+  probe_ok: number[];
+  health_rate_pct: number[];
+  avg_latency_ms: Array<number | null>;
+  circuit_transitions: number[];
+  circuit_opens: number[];
+  summary?: {
+    hours?: number;
+    bucket_minutes?: number;
+    current_health_rate_pct?: number;
+    delta_health_rate_pct?: number;
+    current_avg_latency_ms?: number | null;
+    total_probes?: number;
+    total_circuit_transitions?: number;
+    total_circuit_opens?: number;
+    ok_probes?: number;
+    avg_health_rate_pct?: number;
+    avg_latency_ms?: number | null;
+  } & Record<string, unknown>;
+}
+
+export interface RefreshRunSummary {
+  run_id?: string;
+  finished_at?: string;
+  timestamp?: string;
+  mode: string;
+  target_slots?: number[] | null;
+  sources_count?: number;
+  proxies_merged?: number;
+  alive_count?: number;
+  deployed_count?: number;
+  alive?: number;
+  merged?: number;
+  duration_s?: number | null;
+  reused?: number;
+  new?: number;
+  released?: number;
+  geo_fixed?: number;
+  dangling_cleaned?: number;
+  rc?: number | null;
+  zero_alive_slots?: number[];
+}
+
+export interface BackboneEntrySummary {
+  entry_id: string;
+  region?: string;
+  protocol?: string;
+  health?: string;
+  enabled?: boolean;
+  published?: boolean;
+  health_checked_at?: string | null;
+  latency_ms?: number | null;
+  weight?: number;
+  tags?: string[];
+}
+
+export interface BackboneLatencyPair {
+  entry_id: string;
+  exit_node?: string;
+  target?: string;
+  region?: string;
+  rtt_ms?: number | null;
+  loss_rate?: number | null;
+  latency_ms?: number | null;
+  measured_at?: string | null;
+}
+
+export interface TombstoneRecord {
+  name?: string;
+  node_name?: string;
+  reason?: string;
+  evicted_at?: string | null;
+  created_at?: string | null;
+}
+
+export type NodeSortOption =
+  | "policy"
+  | "score"
+  | "latency"
+  | "bindings"
+  | "failures"
+  | "name";
+
+export type NodePresetOption = "" | "residential_standalone" | "bound" | "degraded" | "disabled";
+
+export interface ShareExportSummary {
+  count: number;
+  eligible: number;
+  qualified: number;
+  limit?: number;
+  generation: number;
+  membership_hash: string;
+  regions: Record<string, number>;
+  sources?: Record<string, number>;
+  share_allow_nodes: string[];
+  share_deny_nodes: string[];
+  selected_nodes?: ExportSelectedNode[];
 }
 
 export interface PoolObservabilitySummary {
@@ -34,29 +141,26 @@ export interface PoolObservabilitySummary {
   regions: Record<string, { total: number; healthy: number; avg_latency_ms: number | null }>;
   egress_types: Record<string, number>;
   tiers: Record<string, number>;
-  share_export: {
-    count: number;
-    eligible: number;
-    qualified: number;
-    generation: number;
-    membership_hash: string;
-    regions: Record<string, number>;
-    share_allow_nodes: string[];
-    share_deny_nodes: string[];
-    selected_nodes?: ExportSelectedNode[];
-  };
+  share_export: ShareExportSummary;
   bindings: {
     total: number;
     by_region: Record<string, number>;
+    by_service?: Record<string, number>;
   };
   quarantines: {
     active_nodes: number;
     by_service: Record<string, number>;
   };
+  tombstones?: {
+    total: number;
+    recent: TombstoneRecord[];
+  };
   backbone: {
     entries_total: number;
     entries_published: number;
     latency_pairs: number;
+    entries?: BackboneEntrySummary[];
+    top_latency?: BackboneLatencyPair[];
     reconcile: {
       date_utc?: string | null;
       reconcile_scope?: string;
@@ -219,6 +323,7 @@ export interface QuarantinesPayload {
 
 export interface SingleProbeResult {
   node_name: string;
+  target_url?: string | null;
   success: boolean;
   exit_ip?: string | null;
   latency_ms: number;
@@ -226,12 +331,26 @@ export interface SingleProbeResult {
   country_code?: string | null;
 }
 
+export type ProbeResult = SingleProbeResult;
+
+export interface RehomeNodeResult {
+  ok?: boolean;
+  node_name: string;
+  rehomed_count: number;
+  leases_rehomed_count?: number;
+  allocations_rehomed_count?: number;
+  rehome_blocked_count?: number;
+}
+
 export interface SubscriptionJobsPayload {
   running: boolean;
   active_job: SubscriptionRefreshJob | null;
   jobs: SubscriptionRefreshJob[];
   cron_log_tail: string[];
+  recent_runs?: RefreshRunSummary[];
 }
+
+export type PoolJobsPayload = SubscriptionJobsPayload;
 
 export interface PoolAdminOverview {
   ok: boolean;
@@ -244,7 +363,16 @@ export interface PoolAdminOverview {
   jobs: SubscriptionJobsPayload | null;
   local: {
     uptime_s?: number;
-    pool_feed?: Record<string, unknown>;
+    pool_feed?: {
+      enabled?: boolean;
+      status?: string;
+      count?: number;
+      limit?: number;
+      min_score?: number;
+      contract?: string;
+      fetched_at?: string | null;
+      error?: string;
+    } & Record<string, unknown>;
     node_pool?: Record<string, unknown>;
     usage_outbox?: {
       enabled?: boolean;
@@ -272,6 +400,13 @@ export interface PoolManageNode {
   exit_ip: string;
   vendor_name: string;
   tags: string[];
+  bindings_count?: number;
+  relay_mode?: string;
+  fault_domain?: string;
+  circuit_state?: string;
+  last_error?: string | null;
+  last_probed_at?: string | null;
+  is_quarantined?: boolean;
 }
 
 export interface IpPoolBootstrap {

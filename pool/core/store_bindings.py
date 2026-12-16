@@ -337,6 +337,23 @@ class BindingStore:
             """, (service,)).fetchall()
             return {r["node_name"]: r["cnt"] for r in rows}
 
+    def count_all_allocations_by_node(self) -> Dict[str, int]:
+        """Return {node_name: allocation_count} aggregated across all services."""
+        with self._get_conn() as conn:
+            rows = conn.execute(
+                "SELECT node_name, COUNT(*) AS cnt FROM account_allocations GROUP BY node_name"
+            ).fetchall()
+            return {str(r["node_name"]): int(r["cnt"]) for r in rows if r["node_name"]}
+
+    def count_all_allocations_by_service(self) -> Dict[str, int]:
+        """Return {service: allocation_count} ordered by count DESC, service ASC."""
+        with self._get_conn() as conn:
+            rows = conn.execute(
+                "SELECT service, COUNT(*) AS cnt FROM account_allocations "
+                "GROUP BY service ORDER BY COUNT(*) DESC, service ASC"
+            ).fetchall()
+            return {str(r["service"]): int(r["cnt"]) for r in rows if r["service"]}
+
     def list_bound_node_names(self) -> Set[str]:
         """DISTINCT node_name 集合 (target 探活定向用, 2026-12-05):
         目标类 steer 只对"实际承载账号"的节点有意义 —— 全池 1311 healthy ×

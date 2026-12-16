@@ -12,7 +12,7 @@ paths:
           schema:
             type: integer
             minimum: 1
-            maximum: 100
+            maximum: 200
             default: 30
         - name: min_score
           in: query
@@ -78,6 +78,18 @@ paths:
                         auth_scope:
                           type: string
                           enum: [pinned_export]
+                        score:
+                          type: integer
+                        region:
+                          type: string
+                        tier:
+                          type: string
+                        egress_type:
+                          type: string
+                        exit_ip:
+                          type: string
+                        fault_domain:
+                          type: string
                         status:
                           type: string
                           enum: [healthy, degraded, half_open, dead, unprobed, disabled]
@@ -92,7 +104,7 @@ paths:
           schema:
             type: integer
             minimum: 1
-            maximum: 100
+            maximum: 200
             default: 30
         - name: min_score
           in: query

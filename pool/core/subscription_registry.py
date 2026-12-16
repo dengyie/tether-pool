@@ -1392,11 +1392,13 @@ class SubscriptionJobManager:
         self,
         *,
         jobs_file: Optional[Path] = None,
+        runs_file: Optional[Path] = None,
         cron_log_file: Optional[Path] = None,
         secrets_file: Optional[Path] = None,
     ) -> None:
         self._lock = threading.Lock()
         self._jobs_file = jobs_file
+        self._runs_file = runs_file
         self._cron_log_file = cron_log_file
         self._secrets_file = secrets_file
         self._active_id: Optional[str] = None
@@ -1411,6 +1413,20 @@ class SubscriptionJobManager:
     def jobs_file(self) -> Path:
         default_dir = Path(os.environ.get("IP_POOL_DATA_DIR") or "/opt/ip-pool/data")
         return Path(self._jobs_file or os.environ.get("IP_POOL_SUB_JOBS_FILE") or (default_dir / "sub_refresh_jobs.json"))
+
+    @property
+    def runs_file(self) -> Path:
+        if self._runs_file is not None:
+            return Path(self._runs_file)
+        env_runs = os.environ.get("IP_POOL_SUB_RUNS_FILE", "").strip()
+        if env_runs:
+            return Path(env_runs)
+        env_data = os.environ.get("IP_POOL_DATA_DIR", "").strip()
+        if env_data:
+            return Path(env_data) / "sub_refresh_runs.jsonl"
+        if self._jobs_file is not None:
+            return Path(self._jobs_file).with_name("sub_refresh_runs.jsonl")
+        return Path("/opt/ip-pool/data/sub_refresh_runs.jsonl")
 
     @property
     def cron_log_file(self) -> Path:
@@ -1592,6 +1608,40 @@ class SubscriptionJobManager:
         lines = text.splitlines()[-limit:]
         return [redact_secrets(line) for line in lines]
 
+    def _read_recent_runs(self, limit: int = 15) -> List[Dict[str, Any]]:
+        path = self.runs_file
+        if not path.is_file():
+            return []
+        try:
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            return []
+
+        def _sanitize_val(val: Any) -> Any:
+            if isinstance(val, str):
+                return redact_secrets(val)
+            if isinstance(val, list):
+                return [_sanitize_val(v) for v in val]
+            if isinstance(val, dict):
+                return {str(k): _sanitize_val(v) for k, v in val.items()}
+            return val
+
+        out: List[Dict[str, Any]] = []
+        for raw in reversed(lines):
+            stripped = raw.strip()
+            if not stripped:
+                continue
+            try:
+                parsed = json.loads(stripped)
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(parsed, dict):
+                continue
+            out.append(_sanitize_val(parsed))
+            if len(out) >= limit:
+                break
+        return out
+
     def get_jobs(self) -> Dict[str, Any]:
         """Return current active job, recent job history, and redacted cron log tail."""
         with self._lock:
@@ -1610,5 +1660,6 @@ class SubscriptionJobManager:
             "running": running,
             "active_job": active,
             "jobs": jobs_copy,
+            "recent_runs": self._read_recent_runs(15),
             "cron_log_tail": self._read_cron_log_tail(80),
         }

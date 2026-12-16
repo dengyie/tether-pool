@@ -2,7 +2,7 @@
 
 Updated: 2026-12-16 (Asia/Singapore)
 
-> **Wave 4 / v2.0 Deep Iteration Active (2026-12-16)**: Live task tracking, subagent ownership matrix, API/contract deltas, and acceptance gates for the current deep-iteration wave are maintained in [深度迭代开发文档.md](./深度迭代开发文档.md).
+> **Wave 5 / v2.1 Deep Iteration + Track C Active (2026-12-16)**: Wave 4 / v2.0 shipped at `4807c6b` (docs `90f01b0`). Wave 5 + Track C (Clash × IP-Pool quality-node expansion from 30 → ~100 & regional `lazy` `url-test` groups) and Track A (`JP-Tokyo` `:11486` VM-only onboarding) are tracked in [深度迭代开发文档.md](./深度迭代开发文档.md).
 
 ## Phase 0 — design and source verification
 

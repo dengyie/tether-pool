@@ -34,6 +34,7 @@
     "premium": 2
   },
   "share_export": {
+    "limit": 30,
     "count": 8,
     "eligible": 10,
     "qualified": 10,
@@ -42,6 +43,9 @@
     "regions": {
       "hk": 4,
       "jp": 4
+    },
+    "sources": {
+      "sub:s12": 8
     },
     "share_allow_nodes": [],
     "share_deny_nodes": [],
@@ -66,11 +70,18 @@
     "by_region": {
       "hk": 2,
       "us-west": 1
+    },
+    "by_service": {
+      "example-svc": 3
     }
   },
   "quarantines": {
     "active_nodes": 0,
     "by_service": {}
+  },
+  "tombstones": {
+    "total": 0,
+    "recent": []
   },
   "backbone": {
     "entries_total": 2,
@@ -84,7 +95,27 @@
       "drift_bytes": 0,
       "drift_ratio": 0.0,
       "alert": false
-    }
+    },
+    "entries": [
+      {
+        "entry_id": "entry-hk-1",
+        "region": "hk",
+        "protocol": "vless_reality",
+        "enabled": true,
+        "health": "healthy",
+        "health_checked_at": "2026-12-15T01:00:00Z",
+        "published": true
+      }
+    ],
+    "top_latency": [
+      {
+        "entry_id": "entry-hk-1",
+        "exit_node": "example-hk-exit-01",
+        "rtt_ms": 22.4,
+        "loss_rate": 0.0,
+        "measured_at": "2026-12-15T01:00:00Z"
+      }
+    ]
   },
   "health_events": {
     "buffered": 2,

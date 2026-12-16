@@ -174,6 +174,7 @@ class Handler(SubRoutesMixin, MemberRoutesMixin, AdminRoutesMixin, IpPoolRoutesM
         '/ippool': lambda h: h._serve_ippool(),
         '/ippool/api/overview': lambda h: h._serve_ippool_overview(),
         '/ippool/api/nodes': lambda h: h._serve_ippool_nodes(),
+        '/ippool/api/trends': lambda h: h._serve_ippool_trends(),
         '/ippool/api/jobs': lambda h: h._serve_ippool_jobs(),
         '/ippool/api/quarantines': lambda h: h._serve_ippool_quarantines(),
         '/nodes': lambda h: h._serve_nodes(),

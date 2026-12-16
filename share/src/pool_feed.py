@@ -45,8 +45,8 @@ except ImportError:
     def canonical_region(value: Optional[str]) -> str:
         return (value or "").strip().lower()
 
-_MAX_FEED_BYTES = 512 * 1024
-_MAX_PROXIES = 100
+_MAX_FEED_BYTES = 1024 * 1024
+_MAX_PROXIES = 200
 POOL_PREFIX = "[ip-pool] "
 DEFAULT_GROUP_NAME = "IP-Pool"
 VALID_TYPES = frozenset({"http", "socks5"})
@@ -58,6 +58,48 @@ _REGION_FLAGS = {
     "fr": "🇫🇷 FR", "ca": "🇨🇦 CA", "au": "🇦🇺 AU", "in": "🇮🇳 IN",
     "th": "🇹🇭 TH", "vn": "🇻🇳 VN", "id": "🇮🇩 ID", "ph": "🇵🇭 PH",
 }
+_REGIONAL_GROUP_ORDER: Tuple[str, ...] = (
+    "🇭🇰 香港",
+    "🇯🇵 日本",
+    "🇸🇬 新加坡",
+    "🇺🇸 美国",
+    "🇹🇼 台湾",
+    "🇰🇷 韩国",
+    "🇪🇺 欧洲",
+)
+_EU_FLAGS: Tuple[str, ...] = (
+    "🇩🇪", "🇬🇧", "🇳🇱", "🇫🇷", "🇨🇭", "🇮🇹", "🇪🇸", "🇵🇱",
+    "🇸🇪", "🇫🇮", "🇳🇴", "🇷🇴", "🇨🇿", "🇱🇻", "🇺🇦",
+)
+_EU_ISOS: Tuple[str, ...] = (
+    "DE", "GB", "NL", "FR", "CH", "IT", "ES", "PL",
+    "SE", "FI", "NO", "RO", "CZ", "LV", "UA",
+)
+_FLAG_TO_REGIONAL_LABEL: Dict[str, str] = {
+    "🇭🇰": "🇭🇰 香港",
+    "🇯🇵": "🇯🇵 日本",
+    "🇸🇬": "🇸🇬 新加坡",
+    "🇺🇸": "🇺🇸 美国",
+    "🇹🇼": "🇹🇼 台湾",
+    "🇰🇷": "🇰🇷 韩国",
+    **{flag: "🇪🇺 欧洲" for flag in _EU_FLAGS},
+}
+_ISO_TO_REGIONAL_LABEL: Dict[str, str] = {
+    "HK": "🇭🇰 香港",
+    "JP": "🇯🇵 日本",
+    "SG": "🇸🇬 新加坡",
+    "US": "🇺🇸 美国",
+    "TW": "🇹🇼 台湾",
+    "KR": "🇰🇷 韩国",
+    **{code: "🇪🇺 欧洲" for code in _EU_ISOS},
+}
+_FLAG_SEARCH_RE = re.compile("|".join(re.escape(k) for k in _FLAG_TO_REGIONAL_LABEL))
+_LEADING_ISO_RE = re.compile(
+    r"^(" + "|".join(_ISO_TO_REGIONAL_LABEL) + r")(?=$|[\s·\-_/:.])"
+)
+_BOUNDED_ISO_RE = re.compile(
+    r"(?<![A-Za-z0-9])(" + "|".join(_ISO_TO_REGIONAL_LABEL) + r")(?=$|[\s·\-_/:.])"
+)
 
 
 @dataclass
@@ -121,7 +163,7 @@ def load_config(env: Optional[Dict[str, str]] = None) -> PoolFeedConfig:
         or ""
     ).strip()
     service = (env.get("SHARE_POOL_SERVICE") or "backbone").strip() or "backbone"
-    limit = _env_number(env, "SHARE_POOL_LIMIT", 30, int, 1, _MAX_PROXIES)
+    limit = _env_number(env, "SHARE_POOL_LIMIT", 100, int, 1, _MAX_PROXIES)
     min_score = _env_number(env, "SHARE_POOL_MIN_SCORE", 65, int, 0, 100)
     ttl = _env_number(env, "SHARE_POOL_TTL", 300, int, 30, 86400)
     stale_max = _env_number(env, "SHARE_POOL_STALE_MAX", 3600, int, ttl, 7 * 86400)
@@ -358,6 +400,8 @@ def status_snapshot(
             "enabled": False,
             "status": "disabled",
             "count": 0,
+            "limit": cfg.limit,
+            "min_score": cfg.min_score,
             "contract": "",
             "fetched_at": None,
             "error": "",
@@ -373,6 +417,8 @@ def status_snapshot(
         "enabled": True,
         "status": str(info.get("status") or ("fresh" if disk_count else "cold")),
         "count": int(info.get("count") if info.get("count") is not None else disk_count),
+        "limit": cfg.limit,
+        "min_score": cfg.min_score,
         "contract": str(info.get("contract") or cfg.last_contract_version or disk_contract or ""),
         "fetched_at": info.get("fetched_at") or (disk_fetched or None),
         "error": str(info.get("error") or ""),
@@ -428,6 +474,8 @@ def fetch_feed(
     cfg: PoolFeedConfig,
     now: Optional[float] = None,
     urlopen=None,
+    *,
+    force: bool = False,
 ) -> Tuple[List[Dict[str, Any]], str, str]:
     """Fetch pool clash export with TTL cache and bounded stale fallback."""
     if not cfg.enabled:
@@ -436,7 +484,7 @@ def fetch_feed(
     current = time.time() if now is None else float(now)
     state_path = cfg.state_dir / "pool-feed.json"
     cache = _read_cache(state_path)
-    if cache is not None and current - cache[1] < cfg.ttl:
+    if not force and cache is not None and current - cache[1] < cfg.ttl:
         return cache[0], "fresh", "cache_hit"
 
     query = urlencode({
@@ -540,6 +588,63 @@ def build_overlay(
         "url": "http://www.gstatic.com/generate_204",
         "interval": 300,
         "tolerance": 80,
+        "lazy": True,
         "proxies": [p["name"] for p in added],
     }
     return added, group
+
+
+def _classify_proxy_region(name: str, prefix: str = POOL_PREFIX) -> Optional[str]:
+    text = str(name or "").strip()
+    if not text:
+        return None
+    flag_match = _FLAG_SEARCH_RE.search(text)
+    if flag_match:
+        return _FLAG_TO_REGIONAL_LABEL.get(flag_match.group(0))
+    body = text[len(prefix):].strip() if prefix and text.startswith(prefix) else text
+    if body.startswith(POOL_PREFIX):
+        body = body[len(POOL_PREFIX):].strip()
+    if body.startswith("🌐"):
+        body = body[1:].strip()
+    lead_match = _LEADING_ISO_RE.match(body)
+    if lead_match:
+        return _ISO_TO_REGIONAL_LABEL.get(lead_match.group(1))
+    bounded_match = _BOUNDED_ISO_RE.search(body)
+    if bounded_match:
+        return _ISO_TO_REGIONAL_LABEL.get(bounded_match.group(1))
+    return None
+
+
+def build_regional_groups(
+    proxies: List[Dict[str, Any]],
+    cfg: PoolFeedConfig,
+    *,
+    min_nodes: int = 2,
+) -> List[Dict[str, Any]]:
+    """Build deterministic per-region url-test groups preserving feed proxy order."""
+    threshold = max(1, int(min_nodes))
+    buckets: Dict[str, List[str]] = {label: [] for label in _REGIONAL_GROUP_ORDER}
+    for p in proxies:
+        if not isinstance(p, dict):
+            continue
+        name = str(p.get("name") or "").strip()
+        if not name:
+            continue
+        label = _classify_proxy_region(name, cfg.prefix)
+        if label in buckets:
+            buckets[label].append(name)
+    groups: List[Dict[str, Any]] = []
+    for label in _REGIONAL_GROUP_ORDER:
+        members = buckets[label]
+        if len(members) < threshold:
+            continue
+        groups.append({
+            "name": f"{cfg.group_name} · {label}",
+            "type": "url-test",
+            "url": "http://www.gstatic.com/generate_204",
+            "interval": 300,
+            "tolerance": 80,
+            "lazy": True,
+            "proxies": members,
+        })
+    return groups

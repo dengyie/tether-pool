@@ -363,17 +363,27 @@ def _apply_user_overlays_stage(
     pool_feed_config: Optional[_pool_feed.PoolFeedConfig] = None,
     exclude: Optional[List[str]] = None,
     config: RenderConfig,
-) -> Tuple[List[Dict[str, Any]], Optional[List[Any]], Optional[List[Any]], int, bool, Optional[Dict[str, Any]], set, Optional[Dict[str, Any]], Optional[str], Optional[Dict[str, Any]]]:
+) -> Tuple[List[Dict[str, Any]], Optional[List[Any]], Optional[List[Any]], int, bool, Optional[Dict[str, Any]], set, Optional[Dict[str, Any]], Optional[str], Optional[Dict[str, Any]], List[Dict[str, Any]]]:
     if user_credentials is not None:
         _rules.substitute_credentials(picked, user_credentials, cred_map)
 
     final_groups = public_groups
     final_rules = public_rules
 
+    pool_cfg = pool_feed_config or _pool_feed.load_config()
+    pool_feed_active = (
+        bool(pool_feed_proxies)
+        or (pool_feed_config is not None and bool(pool_feed_config.enabled))
+        or os.environ.get('SHARE_POOL_FEED', '') == '1'
+    )
+    added_pool: List[Dict[str, Any]] = []
     pool_group: Optional[Dict[str, Any]] = None
     pool_added_names: set = set()
-    if pool_feed_proxies:
-        pool_cfg = pool_feed_config or _pool_feed.load_config()
+    rule_targets: set = set()
+    for r in (final_rules or []):
+        parts = [x.strip() for x in str(r).split(',')]
+        rule_targets.update(parts[1:])
+    if pool_feed_active:
         legacy_names = {
             str(p.get('name') or '')
             for p in picked
@@ -382,18 +392,35 @@ def _apply_user_overlays_stage(
         }
         if legacy_names:
             picked = [p for p in picked if str(p.get('name') or '') not in legacy_names]
-            if final_groups is not None:
-                final_groups = prune_groups(final_groups, legacy_names)
-        existing_pool_names = {str(p.get('name') or '') for p in picked if isinstance(p, dict)}
-        added_pool, pool_group = _pool_feed.build_overlay(
-            pool_feed_proxies,
-            pool_cfg,
-            exclude=exclude or (),
-            existing_names=existing_pool_names,
-        )
-        if added_pool:
-            picked.extend(added_pool)
-            pool_added_names = {p['name'] for p in added_pool}
+        if final_groups is not None:
+            regional_prefix = f"{pool_cfg.group_name} · "
+            stale_regional = {
+                str(g.get('name') or '')
+                for g in final_groups
+                if isinstance(g, dict)
+                and str(g.get('name') or '').startswith(regional_prefix)
+                and str(g.get('name') or '') not in rule_targets
+            }
+            if stale_regional:
+                final_groups = [
+                    g for g in final_groups
+                    if not (isinstance(g, dict) and str(g.get('name') or '') in stale_regional)
+                ]
+            drop_items = legacy_names | stale_regional
+            if drop_items:
+                final_groups = prune_subscriber_groups(
+                    final_groups, drop_items, final_rules or [])
+        if pool_feed_proxies:
+            existing_pool_names = {str(p.get('name') or '') for p in picked if isinstance(p, dict)}
+            added_pool, pool_group = _pool_feed.build_overlay(
+                pool_feed_proxies,
+                pool_cfg,
+                exclude=exclude or (),
+                existing_names=existing_pool_names,
+            )
+            if added_pool:
+                picked.extend(added_pool)
+                pool_added_names = {p['name'] for p in added_pool}
 
     relay_dropped = 0
     relay_added = False
@@ -419,6 +446,33 @@ def _apply_user_overlays_stage(
                     pool_group['proxies'] = remaining_pool
                 else:
                     pool_group = None
+
+    kept_names_after_relay = {p['name'] for p in picked}
+    surviving_pool_proxies = [
+        p for p in added_pool if p['name'] in kept_names_after_relay
+    ]
+    pool_regional_groups = (
+        _pool_feed.build_regional_groups(surviving_pool_proxies, pool_cfg)
+        if pool_group is not None and surviving_pool_proxies
+        else []
+    )
+    if pool_feed_active and pool_group is None and final_groups is not None:
+        pg_name = pool_cfg.group_name
+        if pg_name not in rule_targets:
+            empty_pg = any(
+                isinstance(g, dict)
+                and g.get('name') == pg_name
+                and not g.get('use')
+                and [str(m) for m in (g.get('proxies') or [])] == ['DIRECT']
+                for g in final_groups
+            )
+            if empty_pg:
+                final_groups = [
+                    g for g in final_groups
+                    if not (isinstance(g, dict) and g.get('name') == pg_name)
+                ]
+                final_groups = prune_subscriber_groups(
+                    final_groups, {pg_name}, final_rules or [])
 
     ingress_group: Optional[Dict[str, Any]] = None
     if user_credentials is not None and ingress_entries:
@@ -461,10 +515,13 @@ def _apply_user_overlays_stage(
             if srv and srv in blocked_servers:
                 raise ValueError('owner-feed server survived render for non-admin recipient')
 
+    if not [p['name'] for p in picked]:
+        raise ValueError('render produced zero nodes; refusing to publish an empty subscription')
+
     return (
         picked, final_groups, final_rules, relay_dropped, relay_added,
         ingress_group, owner_feed_names, owner_feed_group, owner_feed_target,
-        pool_group,
+        pool_group, pool_regional_groups,
     )
 
 
@@ -480,6 +537,7 @@ def _assemble_groups_and_rules_stage(
     owner_feed_group: Optional[Dict[str, Any]],
     owner_feed_target: Optional[str],
     pool_group: Optional[Dict[str, Any]] = None,
+    pool_regional_groups: Optional[List[Dict[str, Any]]] = None,
     has_user_creds: bool,
 ) -> Tuple[Optional[List[Any]], Optional[List[Any]]]:
     names = [p['name'] for p in picked]
@@ -502,6 +560,21 @@ def _assemble_groups_and_rules_stage(
                     and g.get('name') == target and member_name not in g['proxies']):
                 g['proxies'].append(member_name)
 
+    def _wire_target_after_auto(member_names: List[str]) -> None:
+        clean_names = [n for n in dict.fromkeys(member_names) if n]
+        if not clean_names:
+            return
+        member_set = set(clean_names)
+        target = _match_target(final_rules or [])
+        for g in final_groups or []:
+            if not (isinstance(g, dict) and isinstance(g.get('proxies'), list)
+                    and g.get('name') == target):
+                continue
+            cleaned = [m for m in g['proxies'] if m not in member_set]
+            insert_at = cleaned.index('AUTO') + 1 if 'AUTO' in cleaned else 0
+            cleaned[insert_at:insert_at] = clean_names
+            g['proxies'] = cleaned
+
     def _wire_group(grp: Dict[str, Any]) -> None:
         nonlocal final_groups
         gname = grp['name']
@@ -509,19 +582,31 @@ def _assemble_groups_and_rules_stage(
             final_groups = (final_groups or []) + [grp]
         _wire_target(gname)
 
+    def _upsert_url_test_group(grp: Dict[str, Any]) -> None:
+        nonlocal final_groups
+        gname = grp['name']
+        existing = next(
+            (g for g in (final_groups or []) if isinstance(g, dict) and g.get('name') == gname),
+            None,
+        )
+        if existing is not None:
+            existing['type'] = grp.get('type', 'url-test')
+            existing['url'] = grp.get('url', 'http://www.gstatic.com/generate_204')
+            existing['interval'] = grp.get('interval', 300)
+            existing['tolerance'] = grp.get('tolerance', 80)
+            existing['lazy'] = bool(grp.get('lazy', True))
+            existing['proxies'] = list(grp['proxies'])
+        else:
+            final_groups = (final_groups or []) + [grp]
+
     if relay_added:
         _wire_group(relay_pool_group_for())
     if pool_group is not None:
-        pg_name = pool_group['name']
-        existing_pg = next(
-            (g for g in (final_groups or []) if isinstance(g, dict) and g.get('name') == pg_name),
-            None,
-        )
-        if existing_pg is not None:
-            existing_pg['proxies'] = list(pool_group['proxies'])
-            _wire_target(pg_name)
-        else:
-            _wire_group(pool_group)
+        _upsert_url_test_group(pool_group)
+        regional = list(pool_regional_groups or [])
+        for rg in regional:
+            _upsert_url_test_group(rg)
+        _wire_target_after_auto([pool_group['name']] + [rg['name'] for rg in regional])
     if ingress_group is not None:
         _wire_group(ingress_group)
     if owner_feed_group is not None:
@@ -596,7 +681,7 @@ def _render(source_path: Path, share_nodes_path: Path, exclude_path: Path,
     (
         picked, final_groups, final_rules, relay_dropped, relay_added,
         ingress_group, owner_feed_names, owner_feed_group, owner_feed_target,
-        pool_group,
+        pool_group, pool_regional_groups,
     ) = _apply_user_overlays_stage(
         picked, public_groups, public_rules,
         user_credentials=user_credentials,
@@ -621,6 +706,7 @@ def _render(source_path: Path, share_nodes_path: Path, exclude_path: Path,
         owner_feed_group=owner_feed_group,
         owner_feed_target=owner_feed_target,
         pool_group=pool_group,
+        pool_regional_groups=pool_regional_groups,
         has_user_creds=(user_credentials is not None),
     )
     body = _serialize_and_gate_stage(picked, final_groups, final_rules, other_secrets=other_secrets)

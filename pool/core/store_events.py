@@ -4,6 +4,7 @@ core/storage.py - SQLite storage engine for IP Pool System with Circuit Breaker 
 
 import sqlite3
 import json
+import math
 import os
 import logging
 import threading
@@ -117,3 +118,137 @@ class EventStore:
             except sqlite3.OperationalError:
                 pass
         return counts
+
+    def get_telemetry_trends(
+        self,
+        hours: int = 24,
+        bucket_minutes: int = 60,
+        *,
+        now: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        """Aggregate probe_history & circuit_events into continuous local-time buckets."""
+        h = max(1, min(168, int(hours)))
+        bm = max(15, min(360, int(bucket_minutes)))
+        ref_now = now if now is not None else datetime.now()
+        if ref_now.tzinfo is not None:
+            ref_now = ref_now.astimezone().replace(tzinfo=None)
+
+        def _floor_to_bucket(dt: datetime) -> datetime:
+            midnight = dt.replace(hour=0, minute=0, second=0, microsecond=0)
+            total_mins = dt.hour * 60 + dt.minute
+            return midnight + timedelta(minutes=(total_mins // bm) * bm)
+
+        end_bucket = _floor_to_bucket(ref_now)
+        start_dt = _floor_to_bucket(ref_now - timedelta(hours=h))
+        bucket_delta = timedelta(minutes=bm)
+        bucket_starts: List[datetime] = []
+        cur = start_dt
+        while cur <= end_bucket:
+            bucket_starts.append(cur)
+            cur += bucket_delta
+        if not bucket_starts:
+            bucket_starts = [end_bucket]
+
+        n_buckets = len(bucket_starts)
+        bucket_seconds = bm * 60
+        sql_cutoff = start_dt.strftime("%Y-%m-%d")
+
+        probe_total = [0] * n_buckets
+        probe_ok = [0] * n_buckets
+        lat_sum = [0.0] * n_buckets
+        lat_cnt = [0] * n_buckets
+        circuit_transitions = [0] * n_buckets
+        circuit_opens = [0] * n_buckets
+
+        def _parse_bucket_index(raw_ts: Any) -> Optional[int]:
+            if not raw_ts:
+                return None
+            text = str(raw_ts).strip()
+            if len(text) < 10:
+                return None
+            try:
+                dt = datetime.fromisoformat(text[:19])
+            except ValueError:
+                return None
+            if dt > ref_now:
+                return None
+            idx = int((dt - start_dt).total_seconds() // bucket_seconds)
+            if 0 <= idx < n_buckets:
+                return idx
+            return None
+
+        with self._get_telemetry_conn() as tconn:
+            probe_rows = tconn.execute(
+                "SELECT probed_at, success, latency_ms FROM probe_history WHERE probed_at >= ?",
+                (sql_cutoff,),
+            ).fetchall()
+            circuit_rows = tconn.execute(
+                "SELECT created_at, to_state FROM circuit_events WHERE created_at >= ?",
+                (sql_cutoff,),
+            ).fetchall()
+
+        for row in probe_rows:
+            idx = _parse_bucket_index(row["probed_at"])
+            if idx is None:
+                continue
+            probe_total[idx] += 1
+            if row["success"]:
+                probe_ok[idx] += 1
+                lat = row["latency_ms"]
+                if lat is not None:
+                    try:
+                        lat_f = float(lat)
+                    except (TypeError, ValueError):
+                        lat_f = -1.0
+                    if math.isfinite(lat_f) and lat_f >= 0.0:
+                        lat_sum[idx] += lat_f
+                        lat_cnt[idx] += 1
+
+        for row in circuit_rows:
+            idx = _parse_bucket_index(row["created_at"])
+            if idx is None:
+                continue
+            circuit_transitions[idx] += 1
+            if str(row["to_state"] or "").strip().lower() == "dead":
+                circuit_opens[idx] += 1
+
+        label_fmt = "%H:%M" if h <= 24 else "%m-%d %H:%M"
+        labels = [dt.strftime(label_fmt) for dt in bucket_starts]
+        health_rate_pct = [
+            round((probe_ok[i] * 100.0) / probe_total[i], 1) if probe_total[i] > 0 else 0.0
+            for i in range(n_buckets)
+        ]
+        avg_latency_ms = [
+            round(lat_sum[i] / lat_cnt[i], 1) if lat_cnt[i] > 0 else 0.0
+            for i in range(n_buckets)
+        ]
+
+        non_empty_health = [i for i in range(n_buckets) if probe_total[i] > 0]
+        non_empty_lat = [i for i in range(n_buckets) if lat_cnt[i] > 0]
+        current_health = health_rate_pct[non_empty_health[-1]] if non_empty_health else 0.0
+        delta_health = (
+            round(health_rate_pct[non_empty_health[-1]] - health_rate_pct[non_empty_health[0]], 1)
+            if non_empty_health
+            else 0.0
+        )
+        current_lat = avg_latency_ms[non_empty_lat[-1]] if non_empty_lat else 0.0
+
+        return {
+            "labels": labels,
+            "probe_total": probe_total,
+            "probe_ok": probe_ok,
+            "health_rate_pct": health_rate_pct,
+            "avg_latency_ms": avg_latency_ms,
+            "circuit_transitions": circuit_transitions,
+            "circuit_opens": circuit_opens,
+            "summary": {
+                "hours": h,
+                "bucket_minutes": bm,
+                "current_health_rate_pct": current_health,
+                "delta_health_rate_pct": delta_health,
+                "current_avg_latency_ms": current_lat,
+                "total_probes": sum(probe_total),
+                "total_circuit_transitions": sum(circuit_transitions),
+                "total_circuit_opens": sum(circuit_opens),
+            },
+        }

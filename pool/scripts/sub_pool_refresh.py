@@ -107,6 +107,8 @@ PROBE_POOL = 61001
 KEEP_BACKUPS = 7
 _DEFAULT_SUB_META_STATE = Path("/opt/ip-pool/data/sub_sources_meta.json")
 SUB_META_STATE = _DEFAULT_SUB_META_STATE
+_DEFAULT_SUB_RUNS_STATE = Path("/opt/ip-pool/data/sub_refresh_runs.jsonl")
+SUB_RUNS_STATE = _DEFAULT_SUB_RUNS_STATE
 _DEFAULT_FAILS_STATE = Path("/opt/ip-pool/data/sub_source_fails.json")
 FAILS_STATE = _DEFAULT_FAILS_STATE
 _DEFAULT_SECRETS_FILE = Path("/etc/ip-pool-secrets.env")
@@ -165,6 +167,25 @@ def _resolve_meta_path(meta_path=None):
     if env_data:
         return Path(env_data) / "sub_sources_meta.json"
     return Path(SUB_META_STATE)
+
+
+def _resolve_runs_path(runs_path=None):
+    if runs_path is not None:
+        return Path(runs_path)
+    if SUB_RUNS_STATE != _DEFAULT_SUB_RUNS_STATE:
+        return Path(SUB_RUNS_STATE)
+    env_runs = os.environ.get("IP_POOL_SUB_RUNS_FILE", "").strip()
+    if env_runs:
+        return Path(env_runs)
+    if SUB_META_STATE != _DEFAULT_SUB_META_STATE:
+        return Path(SUB_META_STATE).with_name("sub_refresh_runs.jsonl")
+    env_data = os.environ.get("IP_POOL_DATA_DIR", "").strip()
+    if env_data:
+        return Path(env_data) / "sub_refresh_runs.jsonl"
+    env_meta = os.environ.get("IP_POOL_SUB_META_FILE", "").strip()
+    if env_meta:
+        return Path(env_meta).with_name("sub_refresh_runs.jsonl")
+    return Path(SUB_RUNS_STATE)
 
 
 def _resolve_secrets_path(secrets_path=None):
@@ -298,6 +319,72 @@ def _best_effort_update_meta(alive_counts):
         update_meta_after_refresh(alive_counts)
     except Exception as meta_err:
         print(f"[SUB_META_WARN] failed updating sub_sources_meta: {redact_secrets(meta_err)}", file=sys.stderr)
+
+
+def _redact_json_value(val):
+    if isinstance(val, str):
+        return redact_secrets(val)
+    if isinstance(val, list):
+        return [_redact_json_value(v) for v in val]
+    if isinstance(val, dict):
+        return {str(k): _redact_json_value(v) for k, v in val.items()}
+    return val
+
+
+def record_refresh_run_summary(summary, *, runs_path=None, max_entries=50):
+    """Append 1 redacted JSON summary line under _sub_registry_lock(), capped to newest 50 lines."""
+    target = _resolve_runs_path(runs_path)
+    lock_hint = (
+        target.with_name("sub_sources_meta.json")
+        if (runs_path is not None or target != _DEFAULT_SUB_RUNS_STATE)
+        else None
+    )
+    clean = _redact_json_value(dict(summary or {}))
+    line = redact_secrets(json.dumps(clean, ensure_ascii=False, sort_keys=True))
+    cap = max(1, int(max_entries))
+
+    with _sub_registry_lock(lock_hint):
+        existing = []
+        if target.is_file():
+            try:
+                existing = [
+                    ln for ln in target.read_text(encoding="utf-8", errors="replace").splitlines()
+                    if ln.strip()
+                ]
+            except OSError:
+                existing = []
+        kept = (existing + [line])[-cap:]
+        text = "\n".join(kept) + "\n"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_name(f".{target.name}.tmp.{os.getpid()}")
+        fd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write(text)
+                handle.flush()
+                try:
+                    os.fsync(handle.fileno())
+                except OSError:
+                    pass
+            os.replace(tmp, target)
+            try:
+                os.chmod(target, 0o600)
+            except OSError:
+                pass
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+    return clean
+
+
+def _best_effort_record_run_summary(summary):
+    try:
+        record_refresh_run_summary(summary)
+    except Exception as run_err:
+        print(f"[SUB_RUN_WARN] failed recording sub_refresh_runs.jsonl: {redact_secrets(run_err)}", file=sys.stderr)
 
 # --- 粘性槽位台账 (2026-12-10 F9 根修) -------------------------------------
 # 旧实现在 alive 顺序上编号 (port=BASE+i, name=clash-<port>-sub-<i>): 某个上游
@@ -786,6 +873,22 @@ def main(argv=None):
     cfg_before = nodes_before = slots_before = None
     old_ports = []
     refresh_written = False
+    run_t0 = time.perf_counter()
+    run_rc = 1
+    run_summary = {
+        "mode": "targeted" if target_slots is not None else "full",
+        "target_slots": list(target_slots) if target_slots is not None else None,
+        "sources_count": 0,
+        "proxies_merged": 0,
+        "alive_count": 0,
+        "deployed_count": 0,
+        "reused": 0,
+        "new": 0,
+        "released": 0,
+        "geo_fixed": 0,
+        "dangling_cleaned": 0,
+        "zero_alive_slots": list(target_slots) if target_slots is not None else [],
+    }
     try:
         merge_meta_region_overrides()
         sources = _sub_sources()
@@ -808,6 +911,9 @@ def main(argv=None):
                 )
                 return 1
             print("[SUB_REFRESH_TARGETED] refreshing slot(s): %s" % ",".join(str(s) for s, _ in sources))
+
+        run_summary["sources_count"] = len(sources)
+        run_summary["zero_alive_slots"] = sorted(s for s, _ in sources)
 
         main = yaml_safe_load(CFG.read_text())
         old_sub = [p for p in main.get("proxies", []) if is_sub_proxy_name(p.get("name"))]
@@ -912,6 +1018,7 @@ def main(argv=None):
         except Exception as e:
             print(f"[SUB_SOURCE_STATE] 失效计数落盘失败: {redact_secrets(e)}", file=sys.stderr)
 
+        run_summary["proxies_merged"] = len(proxies)
         targeted_slot_ids = {s for s, _ in sources} if target_slots is not None else set()
         retire_disabled_only = bool(
             target_slots is not None
@@ -970,6 +1077,13 @@ def main(argv=None):
             for item in alive:
                 _alive_by_name.setdefault(item[1]["name"], item)
             alive = list(_alive_by_name.values())
+            run_summary["alive_count"] = len(alive)
+            _alive_by_slot = {src_idx: 0 for src_idx, _ in sources}
+            for _, _p, _, _ in alive:
+                _sid = _proxy_slot_id(_p.get("name"))
+                if _sid is not None and _sid in _alive_by_slot:
+                    _alive_by_slot[_sid] += 1
+            run_summary["zero_alive_slots"] = sorted(s for s, cnt in _alive_by_slot.items() if cnt == 0)
             min_alive = 1 if target_slots is not None else 5
             if len(alive) < min_alive:
                 if target_slots is not None:
@@ -1086,6 +1200,7 @@ def main(argv=None):
                 return 1
             assign, next_seq = {}, int(slot_state.get("next_seq") or 0)
             deploy = []
+            run_summary["released"] = len(old_node_names)
             print(
                 "[SUB_SOURCE_RETIRE] retiring stale nodes for permanently disabled slot(s): %s"
                 % ",".join(str(s) for s in sorted(disabled_slots_now)),
@@ -1098,6 +1213,9 @@ def main(argv=None):
                 base_next_seq,
                 occupied_ports=occupied_ports,
             )
+            run_summary["reused"] = int(slot_stats.get("reused") or 0)
+            run_summary["new"] = int(slot_stats.get("new") or 0)
+            run_summary["released"] = int(slot_stats.get("released") or 0)
             if slot_stats["dropped"]:
                 print("[SUB_REFRESH_WARN] %d alive node(s) dropped (all %d slots occupied)"
                       % (slot_stats["dropped"], MAX_PORT - BASE_PORT + 1), file=sys.stderr)
@@ -1143,6 +1261,7 @@ def main(argv=None):
             sample = ", ".join(f"{n}->{r}" for n, r in geo_fixed[:5])
             print("[SUB_GEO_FIX] %d node(s) region corrected by measured exit (%s%s)"
                   % (len(geo_fixed), sample, ", ..." if len(geo_fixed) > 5 else ""))
+        run_summary["geo_fixed"] = len(geo_fixed)
         for _src in sorted(cc_by_src):
             if override_cc_disagrees(_src, cc_by_src[_src]):
                 _want = SOURCE_REGION_OVERRIDE[_src]
@@ -1269,6 +1388,9 @@ def main(argv=None):
         # 到这里 CFG/NODES/runtime/slots 与 dangling DB 清理均已提交；后续只做
         # best-effort 日志/临时文件清理，不能因清理失败把已提交部署误判成可回滚事务。
         refresh_written = False
+        run_summary["deployed_count"] = len(new_nodes)
+        run_summary["dangling_cleaned"] = int(n_alloc)
+        run_rc = 0
         print("deployed: %d sub nodes, bridge listeners=%d, nodes=%d, verified listening=%d" % (len(alive), len(main["listeners"]), len(nl), listening))
         # 2026-11-23 S2: 部署成功后清理失败转储 (转储含全部订阅凭据, URL 即凭据
         # 铁律 —— 只在排障窗口期保留, 成功即删; 上次失败后不再留凭据在 /tmp)
@@ -1294,6 +1416,10 @@ def main(argv=None):
         print(redact_secrets(traceback.format_exc()), file=sys.stderr)
         return 1
     finally:
+        run_summary["rc"] = run_rc
+        run_summary["duration_s"] = round(max(0.0, time.perf_counter() - run_t0), 2)
+        run_summary["finished_at"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        _best_effort_record_run_summary(run_summary)
         # 2026-11-28 review P1: 异常路径也清理失败转储 —— 旧版只在成功路径
         # (:770) unlink, raise/回滚路径凭据会永久留在 /tmp。best-effort。
         try:

@@ -55,6 +55,34 @@ rc_skyward=0
 rc_teleapi=0
 
 run_step "sub" "sub_pool_refresh.py" "$LOG_DIR/sub_pool_refresh.log" || rc_sub=$?
+
+SUB_OVERNIGHT_HYGIENE="${SUB_OVERNIGHT_HYGIENE:-dry_run}"
+if [ "$SUB_OVERNIGHT_HYGIENE" = "dry_run" ] || [ "$SUB_OVERNIGHT_HYGIENE" = "apply" ]; then
+  hygiene_flag="--dry-run"
+  if [ "$SUB_OVERNIGHT_HYGIENE" = "apply" ]; then
+    hygiene_flag="--apply"
+  fi
+  hygiene_rc=0
+  printf '[%s] [overnight] starting sub_hygiene mode=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$SUB_OVERNIGHT_HYGIENE" >> "$LOG_DIR/sub_pool_refresh.log"
+  if [ -f "$REPO_DIR/scripts/secrets_env.py" ]; then
+    (
+      cd "$REPO_DIR" && "$PYTHON_BIN" "$REPO_DIR/scripts/secrets_env.py" \
+        --scope refresh --secrets-file "$SECRETS_FILE" \
+        -- "$PYTHON_BIN" "$REPO_DIR/scripts/sub_hygiene_cli.py" \
+        --secrets-file "$SECRETS_FILE" "$hygiene_flag"
+    ) >> "$LOG_DIR/sub_pool_refresh.log" 2>&1 || hygiene_rc=$?
+  else
+    (
+      cd "$REPO_DIR" && "$PYTHON_BIN" "$REPO_DIR/scripts/sub_hygiene_cli.py" \
+        --secrets-file "$SECRETS_FILE" "$hygiene_flag"
+    ) >> "$LOG_DIR/sub_pool_refresh.log" 2>&1 || hygiene_rc=$?
+  fi
+  printf '[%s] [overnight] finished sub_hygiene rc=%d\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$hygiene_rc" >> "$LOG_DIR/sub_pool_refresh.log"
+  if [ "$SUB_OVERNIGHT_HYGIENE" = "apply" ] && [ "$hygiene_rc" -ne 0 ] && [ "$rc_sub" -eq 0 ]; then
+    rc_sub="$hygiene_rc"
+  fi
+fi
+
 run_step "pigeonw" "pigeonw_pool_refresh.py" "$LOG_DIR/pigeonw_pool_refresh.log" || rc_pigeonw=$?
 run_step "skyward" "skyward_pool_refresh.py" "$LOG_DIR/skyward_pool_refresh.log" || rc_skyward=$?
 run_step "teleapi" "teleapi_pool_refresh.py" "$LOG_DIR/teleapisub_pool_refresh.log" || rc_teleapi=$?

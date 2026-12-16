@@ -262,6 +262,7 @@ def build_nodes_router(state: Any) -> APIRouter:
                 exclude_cn=True,
                 exclude_residential=True,
                 exclude_native=True,
+                exclude_warp=True,
             ),
         }
 

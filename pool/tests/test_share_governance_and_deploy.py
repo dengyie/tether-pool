@@ -150,6 +150,73 @@ def test_share_policy_admin_toggle_and_cache_invalidation(tmp_path, monkeypatch)
     assert auto_resp.json()["shareable_share_mode"] is True
 
 
+def test_share_summary_fail_closed_auth(tmp_path, monkeypatch):
+    clash = ProxyNode(
+        name="clash-jp-auth-01",
+        host="10.144.144.9",
+        port=3101,
+        region="jp",
+        egress_type="clash_proxy",
+        tags=["clash", "s8"],
+        status=HealthStatus.HEALTHY.value,
+        latency_ms=90.0,
+        fault_domain="fd-jp",
+        exit_ip="203.0.113.20",
+    )
+    st, client = _setup_app(tmp_path, monkeypatch, [clash])
+    try:
+        monkeypatch.setattr(api.server, "API_TOKEN", "")
+        monkeypatch.setattr(api.server, "ADMIN_TOKEN", "admin-tok")
+        monkeypatch.setattr(
+            api.server,
+            "SERVICE_TOKENS",
+            {"backbone": "bb-tok", "other": "other-tok"},
+        )
+
+        # Anonymous, wrong token, and non-backbone service token all fail closed with 401
+        assert client.get("/v1/export/clash/share-summary").status_code == 401
+        assert client.get("/v1/export/clash/share-summary?service=backbone").status_code == 401
+        assert client.get(
+            "/v1/export/clash/share-summary",
+            headers={"Authorization": "Bearer wrong-token"},
+        ).status_code == 401
+        assert client.get(
+            "/v1/export/clash/share-summary",
+            headers={"Authorization": "Bearer other-tok"},
+        ).status_code == 401
+
+        # ADMIN_TOKEN accepted with and without ?service=backbone
+        r_admin_bare = client.get(
+            "/v1/export/clash/share-summary",
+            headers={"Authorization": "Bearer admin-tok"},
+        )
+        assert r_admin_bare.status_code == 200
+        assert r_admin_bare.json()["count"] == 1
+
+        r_admin_svc = client.get(
+            "/v1/export/clash/share-summary?service=backbone",
+            headers={"Authorization": "Bearer admin-tok"},
+        )
+        assert r_admin_svc.status_code == 200
+        assert r_admin_svc.json()["count"] == 1
+
+        # SERVICE_TOKENS["backbone"] accepted
+        r_bb = client.get(
+            "/v1/export/clash/share-summary",
+            headers={"Authorization": "Bearer bb-tok"},
+        )
+        assert r_bb.status_code == 200
+        assert r_bb.json()["count"] == 1
+
+        # Empty token configuration fails closed with 503
+        monkeypatch.setattr(api.server, "API_TOKEN", "")
+        monkeypatch.setattr(api.server, "ADMIN_TOKEN", "")
+        monkeypatch.setattr(api.server, "SERVICE_TOKENS", {})
+        assert client.get("/v1/export/clash/share-summary").status_code == 503
+    finally:
+        st.close()
+
+
 def test_deploy_pool_build_archive_is_clean_and_safe():
     repo_root = Path(__file__).resolve().parents[2]
     if not (repo_root / ".git").exists() or not (repo_root / "pool").is_dir():

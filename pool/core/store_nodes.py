@@ -789,6 +789,29 @@ class NodeStore:
                 return set()
             raise
 
+    def list_tombstones(self, limit: int = 50) -> List[Dict[str, Any]]:
+        """List recent evicted node tombstones newest-first; tolerates absent table."""
+        bounded_limit = max(1, min(int(limit), 500))
+        try:
+            with self._get_conn() as conn:
+                rows = conn.execute(
+                    "SELECT node_name, reason, created_at FROM node_tombstones "
+                    "ORDER BY created_at DESC, node_name ASC LIMIT ?",
+                    (bounded_limit,),
+                ).fetchall()
+                return [
+                    {
+                        "name": row[0],
+                        "reason": row[1] or "",
+                        "evicted_at": row[2] or "",
+                    }
+                    for row in rows
+                ]
+        except sqlite3.OperationalError as e:
+            if "no such table" in str(e):
+                return []
+            raise
+
     def revive_tombstoned(self, node_name: str) -> bool:
         """人工复活: 清 tombstone (管理员判断节点真的回来了)。"""
         with self._get_conn() as conn:

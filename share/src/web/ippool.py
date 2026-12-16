@@ -76,9 +76,26 @@ class IpPoolRoutesMixin:
             policy=(q.get("policy") or [""])[0],
             source=(q.get("source") or [""])[0],
             preset=(q.get("preset") or [""])[0],
+            sort=(q.get("sort") or ["policy"])[0],
             page=page,
             page_size=page_size,
         )
+        self._send_json_no_store(code, payload)
+
+    def _serve_ippool_trends(self) -> None:
+        admin = self._require_admin_api()
+        if admin is None:
+            return
+        q = parse_qs(urlsplit(self.path).query)
+        try:
+            hours = int((q.get("hours") or ["24"])[0])
+        except ValueError:
+            hours = 24
+        try:
+            bucket_minutes = int((q.get("bucket_minutes") or ["60"])[0])
+        except ValueError:
+            bucket_minutes = 60
+        code, payload = pool_admin.fetch_trends(hours=hours, bucket_minutes=bucket_minutes)
         self._send_json_no_store(code, payload)
 
     def _serve_ippool_jobs(self) -> None:
@@ -262,6 +279,79 @@ class IpPoolRoutesMixin:
             code, payload = pool_admin.reset_node_circuit(name)
             if code == 200:
                 self._audit(actor, "ippool.node.reset_circuit", target=name)
+            self._send_json_no_store(code, payload)
+            return
+
+        if path == "/ippool/api/nodes/probe-target":
+            name = str(body.get("name") or body.get("node_name") or "").strip()
+            target_url = str(body.get("target_url") or "").strip()
+            if not name:
+                self._send_json_no_store(422, {"error": "node name is required"})
+                return
+            if not target_url:
+                self._send_json_no_store(422, {"error": "target_url is required"})
+                return
+            code, payload = pool_admin.probe_node_target(name, target_url)
+            if code == 200:
+                self._audit(
+                    actor,
+                    "ippool.node.probe_target",
+                    target=name,
+                    target_url=target_url,
+                    success=bool(payload.get("success")),
+                    latency_ms=payload.get("latency_ms"),
+                )
+            self._send_json_no_store(code, payload)
+            return
+
+        if path == "/ippool/api/nodes/toggle":
+            name = str(body.get("name") or body.get("node_name") or "").strip()
+            enabled_raw = body.get("enabled")
+            if not name:
+                self._send_json_no_store(422, {"error": "node name is required"})
+                return
+            if not isinstance(enabled_raw, bool):
+                self._send_json_no_store(422, {"error": "enabled must be a boolean"})
+                return
+            code, payload = pool_admin.set_node_enabled(name, enabled_raw)
+            if code == 200:
+                sync_status = {}
+                if hasattr(self._ctx.state, "invalidate_pool_feed_cache"):
+                    sync_status = self._ctx.state.invalidate_pool_feed_cache(refresh=True)
+                payload["pool_feed"] = sync_status
+                self._audit(
+                    actor,
+                    "ippool.node.enable" if enabled_raw else "ippool.node.disable",
+                    target=name,
+                )
+            self._send_json_no_store(code, payload)
+            return
+
+        if path == "/ippool/api/nodes/rehome":
+            name = str(body.get("name") or body.get("node_name") or "").strip()
+            if not name:
+                self._send_json_no_store(422, {"error": "node name is required"})
+                return
+            code, payload = pool_admin.rehome_node_leases(name)
+            if code == 200:
+                self._audit(
+                    actor,
+                    "ippool.node.rehome",
+                    target=name,
+                    rehomed_count=int(payload.get("rehomed_count") or 0),
+                    blocked_count=int(payload.get("rehome_blocked_count") or 0),
+                )
+            self._send_json_no_store(code, payload)
+            return
+
+        if path == "/ippool/api/nodes/revive":
+            name = str(body.get("name") or body.get("node_name") or "").strip()
+            if not name:
+                self._send_json_no_store(422, {"error": "node name is required"})
+                return
+            code, payload = pool_admin.revive_tombstoned_node(name)
+            if code == 200:
+                self._audit(actor, "ippool.node.revive", target=name)
             self._send_json_no_store(code, payload)
             return
 

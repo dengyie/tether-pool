@@ -49,6 +49,13 @@ class _FakeJsonResponse:
     def close(self):
         return None
 
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        self.close()
+        return False
+
 
 def _sample_export_payload():
     return {
@@ -251,6 +258,273 @@ class PoolFeedTests(unittest.TestCase):
             self.assertNotIn("[ip-pool] legacy-node", full_names)
             groups_full = {g["name"]: g["proxies"] for g in rendered_full["proxy-groups"]}
             self.assertEqual(groups_full["IP-Pool"], ["[ip-pool] 🇭🇰 HK · skyward-hk-01"])
+            ip_pool_grp_full = next(g for g in rendered_full["proxy-groups"] if g["name"] == "IP-Pool")
+            self.assertEqual(ip_pool_grp_full["type"], "url-test")
+            self.assertEqual(ip_pool_grp_full["interval"], 300)
+            self.assertEqual(ip_pool_grp_full["tolerance"], 80)
+            self.assertTrue(ip_pool_grp_full["lazy"])
+
+    def test_pool_feed_defaults_regional_groups_and_relay_pruning(self):
+        # 1. load_config defaults limit=100, _MAX_PROXIES=200, _MAX_FEED_BYTES=1MiB, status_snapshot exposes limit/min_score
+        self.assertEqual(pool_feed._MAX_PROXIES, 200)
+        self.assertEqual(pool_feed._MAX_FEED_BYTES, 1024 * 1024)
+        cfg = pool_feed.load_config({})
+        self.assertEqual(cfg.limit, 100)
+        self.assertEqual(cfg.min_score, 65)
+        snap = pool_feed.status_snapshot(cfg)
+        self.assertEqual(snap["limit"], 100)
+        self.assertEqual(snap["min_score"], 65)
+
+        cfg_over = pool_feed.load_config({"SHARE_POOL_FEED": "1", "SHARE_POOL_LIMIT": "250"})
+        self.assertEqual(cfg_over.limit, 200)
+        snap_on = pool_feed.status_snapshot(cfg_over)
+        self.assertEqual(snap_on["limit"], 200)
+        self.assertEqual(snap_on["min_score"], 65)
+
+        # 2. build_overlay has lazy=True & build_regional_groups builds deterministic groups (>=2 nodes)
+        proxies = [
+            {"name": "[ip-pool] 🇯🇵 JP · tokyo-1", "type": "socks5", "server": "jp1.example.com", "port": 1080},
+            {"name": "[ip-pool] 🇭🇰 HK · hk-1", "type": "socks5", "server": "hk1.example.com", "port": 1080},
+            {"name": "[ip-pool] 🌐 PL · warsaw-1", "type": "socks5", "server": "pl1.example.com", "port": 1080},
+            {"name": "[ip-pool] 🇩🇪 DE · fra-1", "type": "socks5", "server": "de1.example.com", "port": 1080},
+            {"name": "[ip-pool] 🇭🇰 HK · hk-2", "type": "socks5", "server": "hk2.example.com", "port": 1080},
+            {"name": "[ip-pool] 🇯🇵 JP · tokyo-2", "type": "socks5", "server": "jp2.example.com", "port": 1080},
+            {"name": "[ip-pool] 🇸🇬 SG · sg-singleton", "type": "socks5", "server": "sg1.example.com", "port": 1080},
+        ]
+        added, main_grp = pool_feed.build_overlay(proxies, cfg)
+        self.assertIsNotNone(main_grp)
+        self.assertTrue(main_grp["lazy"])
+        reg_groups = pool_feed.build_regional_groups(added, cfg)
+        self.assertEqual(
+            [g["name"] for g in reg_groups],
+            ["IP-Pool · 🇭🇰 香港", "IP-Pool · 🇯🇵 日本", "IP-Pool · 🇪🇺 欧洲"],
+        )
+        for rg in reg_groups:
+            self.assertEqual(rg["type"], "url-test")
+            self.assertEqual(rg["interval"], 300)
+            self.assertEqual(rg["tolerance"], 80)
+            self.assertTrue(rg["lazy"])
+        self.assertEqual(reg_groups[0]["proxies"], ["[ip-pool] 🇭🇰 HK · hk-1", "[ip-pool] 🇭🇰 HK · hk-2"])
+        self.assertEqual(reg_groups[1]["proxies"], ["[ip-pool] 🇯🇵 JP · tokyo-1", "[ip-pool] 🇯🇵 JP · tokyo-2"])
+        self.assertEqual(reg_groups[2]["proxies"], ["[ip-pool] 🌐 PL · warsaw-1", "[ip-pool] 🇩🇪 DE · fra-1"])
+
+        # 3. render_user places [IP-Pool, IP-Pool · ...] right after AUTO at top of PROXY,
+        # and drops regional groups when relay-pruned below min_nodes
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "mango-clash.yaml"
+            wl = root / "share-nodes.json"
+            excl = root / "exclude.json"
+            src_doc = {
+                "proxies": [
+                    {"name": "[自建] 🇺🇸 US-Base", "type": "vless", "server": "us-base.example.com", "port": 443, "uuid": "u1"},
+                    {"name": "[ip-pool] legacy-tw", "type": "http", "server": "10.144.144.32", "port": 9101, "username": "clash-export__node_legacy-tw", "password": "BAD"},
+                ],
+                "proxy-groups": [
+                    {"name": "PROXY", "type": "select", "proxies": ["AUTO", "IP-Pool", "IP-Pool · 🇹🇼 台湾", "[自建] 🇺🇸 US-Base", "DIRECT"]},
+                    {"name": "AUTO", "type": "url-test", "proxies": ["[自建] 🇺🇸 US-Base"]},
+                    {"name": "IP-Pool", "type": "fallback", "proxies": ["[ip-pool] legacy-tw"]},
+                    {"name": "IP-Pool · 🇹🇼 台湾", "type": "url-test", "proxies": ["[ip-pool] legacy-tw"]},
+                ],
+                "rules": ["MATCH,PROXY"],
+            }
+            src.write_text(yaml.safe_dump(src_doc, allow_unicode=True), encoding="utf-8")
+            wl.write_text(json.dumps(["[自建] 🇺🇸 US-Base"]), encoding="utf-8")
+            excl.write_text(json.dumps([]), encoding="utf-8")
+
+            mixed_pool_proxies = [
+                # 2 HK nodes on mesh -> dropped when user has no relay creds!
+                {
+                    "name": "[ip-pool] 🇭🇰 HK · mesh-hk-1",
+                    "type": "http",
+                    "server": "10.144.144.32",
+                    "port": 9101,
+                    "username": "clash-export__node_mesh-hk-1",
+                    "password": "exp_1111111111111111",
+                },
+                {
+                    "name": "[ip-pool] 🇭🇰 HK · mesh-hk-2",
+                    "type": "http",
+                    "server": "10.144.144.32",
+                    "port": 9101,
+                    "username": "clash-export__node_mesh-hk-2",
+                    "password": "exp_2222222222222222",
+                },
+                # 2 JP public socks5 nodes -> survive without relay!
+                {"name": "[ip-pool] 🇯🇵 JP · pub-jp-1", "type": "socks5", "server": "jp1.example.com", "port": 1080},
+                {"name": "[ip-pool] 🇯🇵 JP · pub-jp-2", "type": "socks5", "server": "jp2.example.com", "port": 1080},
+            ]
+
+            # User WITH relay creds in whitelist scope gets both HK & JP regional groups after AUTO
+            out_wl = root / "wl-relay.yaml"
+            rp.render_user(
+                src, wl, excl, out_wl, None,
+                user={"id": "u1", "username": "alice", "role": "member", "credentials": {"MANGO-RELAY": {"uuid": "r1"}}},
+                cred_map=[], other_secrets=[],
+                pool_feed_proxies=mixed_pool_proxies, pool_feed_config=cfg,
+                config=rp.RenderConfig(scope="whitelist", subscriber_relay=True, owner_only_prefixes=("[owner]",), relay_host="relay.example.com", relay_port=20540),
+            )
+            doc_wl = yaml.safe_load(out_wl.read_text(encoding="utf-8"))
+            grps_wl = {g["name"]: g for g in doc_wl["proxy-groups"]}
+            self.assertEqual(
+                grps_wl["PROXY"]["proxies"][:4],
+                ["AUTO", "IP-Pool", "IP-Pool · 🇭🇰 香港", "IP-Pool · 🇯🇵 日本"],
+            )
+            self.assertIn("[ip-pool] 🇭🇰 HK · mesh-hk-1", grps_wl["AUTO"]["proxies"])
+            self.assertIn("[ip-pool] 🇯🇵 JP · pub-jp-1", grps_wl["AUTO"]["proxies"])
+
+            # User WITHOUT relay creds in full scope loses HK mesh nodes -> stale 🇹🇼 & pruned 🇭🇰 are absent, 🇯🇵 stays after AUTO
+            out_full_norelay = root / "full-norelay.yaml"
+            rp.render_user(
+                src, wl, excl, out_full_norelay, None,
+                user={"id": "u2", "username": "bob", "role": "member", "credentials": {}},
+                cred_map=[], other_secrets=[],
+                pool_feed_proxies=mixed_pool_proxies, pool_feed_config=cfg,
+                config=rp.RenderConfig(scope="full", subscriber_relay=True, owner_only_prefixes=("[owner]",), relay_host="relay.example.com", relay_port=20540),
+            )
+            doc_nr = yaml.safe_load(out_full_norelay.read_text(encoding="utf-8"))
+            grps_nr = {g["name"]: g for g in doc_nr["proxy-groups"]}
+            self.assertNotIn("IP-Pool · 🇭🇰 香港", grps_nr)
+            self.assertNotIn("IP-Pool · 🇹🇼 台湾", grps_nr)
+            self.assertIn("IP-Pool · 🇯🇵 日本", grps_nr)
+            self.assertEqual(grps_nr["PROXY"]["proxies"][:3], ["AUTO", "IP-Pool", "IP-Pool · 🇯🇵 日本"])
+            self.assertNotIn("IP-Pool · 🇹🇼 台湾", grps_nr["PROXY"]["proxies"])
+
+    def test_fetch_feed_force_bypasses_ttl_and_full_render_fail_closes_legacy(self):
+        # 1. fetch_feed(..., force=True) bypasses fresh disk cache (< ttl) while retaining stale_max fallback
+        with tempfile.TemporaryDirectory() as td:
+            cfg = pool_feed.PoolFeedConfig(
+                enabled=True,
+                api_base="http://127.0.0.1:9100",
+                token="tok-bb",
+                ttl=300,
+                stale_max=3600,
+                state_dir=Path(td) / "pool-feed",
+            )
+            calls = []
+
+            def _open_seq(req_url, headers=None, timeout=None):
+                calls.append(req_url)
+                if len(calls) == 1:
+                    return _FakeJsonResponse(_sample_export_payload())
+                updated = _sample_export_payload()
+                updated["proxies"][0]["name"] = "skyward-hk-02"
+                updated["proxies"][0]["display_name"] = "🇭🇰 HK · skyward-hk-02"
+                return _FakeJsonResponse(updated)
+
+            p1, st1, _ = pool_feed.fetch_feed(cfg, now=1000.0, urlopen=_open_seq)
+            self.assertEqual(st1, "fresh")
+            self.assertEqual(len(calls), 1)
+
+            # Within TTL without force -> cache_hit, no upstream call
+            p2, st2, rsn2 = pool_feed.fetch_feed(cfg, now=1050.0, urlopen=_open_seq)
+            self.assertEqual((st2, rsn2), ("fresh", "cache_hit"))
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(p2[0]["name"], p1[0]["name"])
+
+            # Within TTL WITH force=True -> hits upstream immediately
+            p3, st3, rsn3 = pool_feed.fetch_feed(cfg, now=1050.0, urlopen=_open_seq, force=True)
+            self.assertEqual((st3, rsn3), ("fresh", "fetched"))
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(p3[0]["name"], "[ip-pool] 🇭🇰 HK · skyward-hk-02")
+
+            # On HTTP outage during force=True, still serves bounded stale cache
+            p4, st4, _ = pool_feed.fetch_feed(
+                cfg,
+                now=1100.0,
+                urlopen=lambda *_a, **_kw: (_ for _ in ()).throw(URLError("down")),
+                force=True,
+            )
+            self.assertEqual(st4, "stale")
+            self.assertEqual(p4[0]["name"], "[ip-pool] 🇭🇰 HK · skyward-hk-02")
+
+        # 2. render_user(..., scope="full") fail-closes legacy [ip-pool] nodes & empty groups even when feed is None or all excluded
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "mango-clash.yaml"
+            wl = root / "share-nodes.json"
+            excl = root / "exclude.json"
+            src_doc = {
+                "proxies": [
+                    {"name": "[自建] 🇯🇵 Tokyo-VLESS", "type": "vless", "server": "jp.example.com", "port": 443, "uuid": "u1"},
+                    {
+                        "name": "[ip-pool] legacy-node",
+                        "type": "http",
+                        "server": "10.144.144.32",
+                        "port": 9101,
+                        "username": "clash-export__node_legacy-node",
+                        "password": "LEAKED-MASTER-PASSWORD",
+                    },
+                ],
+                "proxy-groups": [
+                    {"name": "PROXY", "type": "select", "proxies": ["AUTO", "IP-Pool", "IP-Pool · 🇭🇰 香港", "[自建] 🇯🇵 Tokyo-VLESS", "DIRECT"]},
+                    {"name": "AUTO", "type": "url-test", "proxies": ["[自建] 🇯🇵 Tokyo-VLESS"]},
+                    {"name": "IP-Pool", "type": "fallback", "proxies": ["[ip-pool] legacy-node"]},
+                    {"name": "IP-Pool · 🇭🇰 香港", "type": "url-test", "proxies": ["[ip-pool] legacy-node"]},
+                ],
+                "rules": ["MATCH,PROXY"],
+            }
+            src.write_text(yaml.safe_dump(src_doc, allow_unicode=True), encoding="utf-8")
+            wl.write_text(json.dumps(["[自建] 🇯🇵 Tokyo-VLESS"]), encoding="utf-8")
+            excl.write_text(json.dumps([]), encoding="utf-8")
+
+            user = {"id": "u1", "username": "alice", "role": "member", "credentials": {"MANGO-RELAY": {"uuid": "r1"}}}
+            cfg_full = rp.RenderConfig(
+                scope="full",
+                subscriber_relay=True,
+                owner_only_prefixes=("[owner]",),
+                relay_host="relay.example.com",
+                relay_port=20540,
+            )
+
+            # Case A: pool_feed_proxies=None with PoolFeedConfig(enabled=True) -> legacy stripped, empty IP-Pool collapsed
+            out_none = root / "full-none.yaml"
+            rp.render_user(
+                src, wl, excl, out_none, None,
+                user=user, cred_map=[], other_secrets=[],
+                pool_feed_proxies=None, pool_feed_config=pool_feed.PoolFeedConfig(enabled=True),
+                config=cfg_full,
+            )
+            txt_none = out_none.read_text(encoding="utf-8")
+            self.assertNotIn("LEAKED-MASTER-PASSWORD", txt_none)
+            self.assertNotIn("[ip-pool] legacy-node", txt_none)
+            doc_none = yaml.safe_load(txt_none)
+            grps_none = {g["name"]: g["proxies"] for g in doc_none["proxy-groups"]}
+            self.assertNotIn("IP-Pool", grps_none)
+            self.assertNotIn("IP-Pool · 🇭🇰 香港", grps_none)
+            self.assertNotIn("IP-Pool", grps_none["PROXY"])
+            self.assertNotIn("IP-Pool · 🇭🇰 香港", grps_none["PROXY"])
+
+            # Case B: all feed nodes excluded by exclude.json (even when source IP-Pool was type: select) -> no ['DIRECT'] IP-Pool left
+            src_sel = dict(src_doc)
+            src_sel["proxy-groups"] = [
+                {"name": "PROXY", "type": "select", "proxies": ["AUTO", "IP-Pool", "[自建] 🇯🇵 Tokyo-VLESS", "DIRECT"]},
+                {"name": "AUTO", "type": "url-test", "proxies": ["[自建] 🇯🇵 Tokyo-VLESS"]},
+                {"name": "IP-Pool", "type": "select", "proxies": ["[ip-pool] legacy-node"]},
+            ]
+            src.write_text(yaml.safe_dump(src_sel, allow_unicode=True), encoding="utf-8")
+            excl.write_text(json.dumps(["[ip-pool] 🇭🇰 HK · only-feed-node"]), encoding="utf-8")
+            out_excl = root / "full-excl.yaml"
+            rp.render_user(
+                src, wl, excl, out_excl, None,
+                user=user, cred_map=[], other_secrets=[],
+                pool_feed_proxies=[
+                    {
+                        "name": "[ip-pool] 🇭🇰 HK · only-feed-node",
+                        "type": "socks5",
+                        "server": "hk1.example.com",
+                        "port": 1080,
+                    },
+                ],
+                pool_feed_config=pool_feed.PoolFeedConfig(enabled=True),
+                config=cfg_full,
+            )
+            txt_excl = out_excl.read_text(encoding="utf-8")
+            self.assertNotIn("LEAKED-MASTER-PASSWORD", txt_excl)
+            doc_excl = yaml.safe_load(txt_excl)
+            grps_excl = {g["name"]: g["proxies"] for g in doc_excl["proxy-groups"]}
+            self.assertNotIn("IP-Pool", grps_excl)
+            self.assertNotIn("IP-Pool", grps_excl["PROXY"])
 
 
 class UsageOutboxFilteringAndQuarantineTests(unittest.TestCase):
@@ -481,6 +755,32 @@ class UsageOutboxAndUnifiedStateTests(unittest.TestCase):
                 pf_stat = st.pool_feed_status()
                 self.assertTrue(pf_stat["enabled"])
                 self.assertEqual(pf_stat["contract"], "clash-export.v1")
+
+                # invalidate_pool_feed_cache(refresh=True) bypasses BOTH in-memory memo AND < TTL disk cache
+                updated_doc = {
+                    "count": 1,
+                    "proxies": [
+                        {
+                            "name": "refreshed-sg-01",
+                            "display_name": "🇸🇬 SG · refreshed-sg-01",
+                            "type": "socks5",
+                            "server": "sg-new.example.com",
+                            "port": 1080,
+                            "udp": True,
+                            "status": "healthy",
+                            "latency_ms": 38.0,
+                            "region": "sg",
+                            "score": 96,
+                        },
+                    ],
+                }
+                with patch("urllib.request.urlopen", return_value=_FakeJsonResponse(updated_doc)) as m_open:
+                    refreshed_stat = st.invalidate_pool_feed_cache(refresh=True)
+                self.assertEqual(m_open.call_count, 1)
+                self.assertEqual(refreshed_stat["status"], "fresh")
+                self.assertEqual(refreshed_stat["count"], 1)
+                new_proxies, _ = st._pool_feed_proxies()
+                self.assertEqual([p["name"] for p in new_proxies], ["[ip-pool] 🇸🇬 SG · refreshed-sg-01"])
 
 
 if __name__ == "__main__":

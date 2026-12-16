@@ -9,10 +9,14 @@ membership), which is what makes the churn/diversity rules testable in isolation
 import itertools
 
 from core.export_selector import (
+    SHARE_ALLOW_TAG,
+    SHARE_DENY_TAG,
     SelectionConfig,
     effective_latency,
     export_score,
+    is_node_export_shareable,
     select_nodes,
+    source_bucket_of,
 )
 from core.models import HealthStatus, ProxyNode
 
@@ -32,6 +36,7 @@ def _n(
     port=None,
     consecutive_failures=0,
     latency_ewma=None,
+    tags=None,
 ):
     i = next(_HOST_SEQ)
     if exit_ip is _AUTO:
@@ -42,6 +47,7 @@ def _n(
         port=port or 10000 + i,
         region=region,
         egress_type=egress_type,
+        tags=list(tags or []),
         status=status,
         latency_ms=latency,
         latency_ewma=latency_ewma,
@@ -340,3 +346,46 @@ def test_ipv4_capable_counts_verified_dotted_quad_exits():
 
     sel = select_nodes([clash_v4, clash_v6, warp, native], SelectionConfig(limit=5))
     assert sel.composition["ipv4_capable"] == 2
+
+
+def test_share_warp_guard_source_bucket_and_dual_cap_upgrade_swap():
+    warp = _n("warp-node", egress_type="warp_ipv6", tags=["warp"], latency=200)
+    warp_allow = _n("warp-allow", egress_type="warp_ipv6", tags=["warp", SHARE_ALLOW_TAG], latency=200)
+    warp_deny = _n("warp-deny", egress_type="warp_ipv6", tags=[SHARE_ALLOW_TAG, SHARE_DENY_TAG], latency=200)
+    assert is_node_export_shareable(warp, exclude_warp=False) is True
+    assert is_node_export_shareable(warp, exclude_warp=True) is False
+    assert is_node_export_shareable(warp_allow, exclude_warp=True) is True
+    assert is_node_export_shareable(warp_deny, exclude_warp=True) is False
+
+    assert source_bucket_of(_n("a", tags=["clash", "S12"], fault_domain="bridge")) == "sub:s12"
+    assert source_bucket_of(_n("b", tags=["freebatch"], fault_domain="bridge")) == "sub:freebatch"
+    assert source_bucket_of(_n("c", tags=["proxya"], fault_domain="bridge")) == "sub:proxya"
+    assert source_bucket_of(_n("d", tags=["source:vendor-1"], fault_domain="bridge")) == "source:vendor-1"
+    assert source_bucket_of(_n("e", tags=["clash"], fault_domain="bridge")) == "fd:bridge"
+
+    # Source diversity splits a shared fault_domain across sources
+    s8_a = _n("s8-a", region="jp", egress_type="clash_proxy", tags=["s8"], fault_domain="bridge", latency=500)
+    s8_b = _n("s8-b", region="hk", egress_type="clash_proxy", tags=["s8"], fault_domain="bridge", latency=520)
+    s28_a = _n("s28-a", region="jp", egress_type="clash_proxy", tags=["s28"], fault_domain="bridge", latency=530)
+    s28_b = _n("s28-b", region="sg", egress_type="clash_proxy", tags=["s28"], fault_domain="bridge", latency=540)
+    cfg_div = SelectionConfig(limit=4, fault_domain_cap=2, region_cap=2, max_new=2, use_source_diversity=True)
+    gen1 = select_nodes([s8_a, s8_b, s28_a, s28_b], cfg_div)
+    assert _names(gen1) == ["s8-a", "s8-b", "s28-a", "s28-b"]
+    assert gen1.composition["sources"] == {"sub:s8": 2, "sub:s28": 2}
+
+    # Simultaneous dual-cap swap: challenger is in sub:s8 AND region=jp (both at cap=2).
+    # Must displace s8-a (which shares BOTH sub:s8 and jp) so both caps stay <= 2.
+    s8_jp_fast = _n("s8-jp-fast", region="jp", egress_type="clash_proxy", tags=["s8"], fault_domain="bridge", latency=100)
+    gen2 = select_nodes([s8_a, s8_b, s28_a, s28_b, s8_jp_fast], cfg_div, prev_names=gen1.names)
+    assert set(_names(gen2)) == {"s8-jp-fast", "s8-b", "s28-a", "s28-b"}
+    assert gen2.composition["sources"] == {"sub:s8": 2, "sub:s28": 2}
+    assert gen2.composition["regions"]["jp"] == 2
+
+    # When BOTH caps are full and NO single member shares both div_key and rk, challenger cannot swap in.
+    # Setup: chosen = [s8@hk, s28@jp]; cap=1, reg_cap=1; challenger s8@jp hits both caps across two different incumbents.
+    s8_hk = _n("s8-hk", region="hk", egress_type="clash_proxy", tags=["s8"], fault_domain="bridge", latency=500)
+    s28_jp = _n("s28-jp", region="jp", egress_type="clash_proxy", tags=["s28"], fault_domain="bridge", latency=510)
+    cfg_tight = SelectionConfig(limit=2, fault_domain_cap=1, region_cap=1, max_new=1, use_source_diversity=True)
+    tight1 = select_nodes([s8_hk, s28_jp], cfg_tight)
+    tight2 = select_nodes([s8_hk, s28_jp, s8_jp_fast], cfg_tight, prev_names=tight1.names)
+    assert _names(tight2) == ["s8-hk", "s28-jp"]

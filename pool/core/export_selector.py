@@ -39,6 +39,7 @@ a slot.
 """
 
 import hashlib
+import re
 from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
@@ -61,6 +62,7 @@ def is_node_export_shareable(
     exclude_cn: bool = True,
     exclude_residential: bool = True,
     exclude_native: bool = True,
+    exclude_warp: bool = False,
 ) -> bool:
     """Return True if a node passes the Clash export shareability guard."""
     if exclude_cn and is_cn_region(node.region):
@@ -75,7 +77,33 @@ def is_node_export_shareable(
             return False
     if exclude_native and node.egress_type in ("native_ipv4", "native_ipv6") and SHARE_ALLOW_TAG not in tags:
         return False
+    if exclude_warp and node.egress_type == "warp_ipv6" and SHARE_ALLOW_TAG not in tags:
+        return False
     return True
+
+
+_NAMED_SUB_SOURCES = ("skyward", "teleapisub", "pigeonw", "freebatch", "proxya")
+_SUB_SLOT_TAG_RE = re.compile(r"s\d+")
+
+
+def source_bucket_of(node: ProxyNode) -> str:
+    """Return upstream source bucket key for per-source diversity capping."""
+    tags = [str(t).strip().lower() for t in (node.tags or []) if t]
+    for tag in tags:
+        if _SUB_SLOT_TAG_RE.fullmatch(tag):
+            return f"sub:{tag}"
+    for tag in tags:
+        if tag in _NAMED_SUB_SOURCES:
+            return f"sub:{tag}"
+    for tag in tags:
+        if tag.startswith(("sub:", "source:")):
+            return tag
+    return f"fd:{fault_domain_of(node)}"
+
+
+def diversity_key_of(node: ProxyNode, *, use_source_diversity: bool = False) -> str:
+    """Return the grouping key enforced by `fault_domain_cap`."""
+    return source_bucket_of(node) if use_source_diversity else fault_domain_of(node)
 
 
 @dataclass(frozen=True)
@@ -97,6 +125,8 @@ class SelectionConfig:
     upgrade_margin: int = 0
     dedupe_endpoints: bool = True
     dedupe_exit_ip: bool = True
+    exclude_warp: bool = False
+    use_source_diversity: bool = False
 
 
 @dataclass
@@ -196,11 +226,13 @@ def summarize_selection(chosen: Sequence[ProxyNode]) -> Tuple[Dict[str, Any], in
     regions: Counter = Counter(n.region for n in chosen)
     egress_types: Counter = Counter(n.egress_type for n in chosen)
     fault_domains: Counter = Counter(fault_domain_of(n) for n in chosen)
+    sources: Counter = Counter(source_bucket_of(n) for n in chosen)
     fd_max = max(fault_domains.values()) if fault_domains else 0
     composition: Dict[str, Any] = {
         "regions": dict(regions),
         "egress_types": dict(egress_types),
         "fault_domains": dict(fault_domains),
+        "sources": dict(sources),
         "ipv4_capable": sum(1 for n in chosen if is_ipv4_capable(n)),
     }
     return composition, fd_max, membership_hash(names)
@@ -216,6 +248,7 @@ def _eligible(node: ProxyNode, cfg: SelectionConfig) -> bool:
         exclude_cn=cfg.exclude_cn,
         exclude_residential=bool(getattr(cfg, "exclude_residential", True)),
         exclude_native=bool(getattr(cfg, "exclude_native", False)),
+        exclude_warp=bool(getattr(cfg, "exclude_warp", False)),
     ):
         return False
     return export_score(node) >= cfg.min_score
@@ -281,21 +314,25 @@ def _apply_caps(
     limit = max(0, int(cfg.limit))
     cap = int(cfg.fault_domain_cap)
     reg_cap = int(getattr(cfg, "region_cap", 0))
+    use_src_div = bool(getattr(cfg, "use_source_diversity", False))
     budget = int(cfg.max_new) if prev_names and int(cfg.max_new) >= 0 else -1
     chosen: List[ProxyNode] = []
     chosen_names: set = set()
-    fd_counts: Counter = Counter()
+    div_counts: Counter = Counter()
     region_counts: Counter = Counter()
     seen_exit_ip = set()
 
     def _region_key(node: ProxyNode) -> str:
         return canonical_region(node.region) or "unknown"
 
+    def _div_key(node: ProxyNode) -> str:
+        return diversity_key_of(node, use_source_diversity=use_src_div)
+
     def _fits(node: ProxyNode) -> bool:
         exit_ip = (node.exit_ip or "").strip()
         if cfg.dedupe_exit_ip and exit_ip and exit_ip in seen_exit_ip:
             return False
-        if cap > 0 and fd_counts[fault_domain_of(node)] >= cap:
+        if cap > 0 and div_counts[_div_key(node)] >= cap:
             return False
         if reg_cap > 0 and region_counts[_region_key(node)] >= reg_cap:
             return False
@@ -304,7 +341,7 @@ def _apply_caps(
     def _add(node: ProxyNode) -> None:
         chosen.append(node)
         chosen_names.add(node.name)
-        fd_counts[fault_domain_of(node)] += 1
+        div_counts[_div_key(node)] += 1
         region_counts[_region_key(node)] += 1
         exit_ip = (node.exit_ip or "").strip()
         if exit_ip:
@@ -313,7 +350,7 @@ def _apply_caps(
     def _drop(node: ProxyNode) -> None:
         chosen.remove(node)
         chosen_names.discard(node.name)
-        fd_counts[fault_domain_of(node)] -= 1
+        div_counts[_div_key(node)] -= 1
         region_counts[_region_key(node)] -= 1
         exit_ip = (node.exit_ip or "").strip()
         if exit_ip:
@@ -354,14 +391,23 @@ def _apply_caps(
                     budget -= 1
                 continue
             _add(weakest)
-            fd = fault_domain_of(node)
+            div_key = _div_key(node)
             rk = _region_key(node)
+            div_full = cap > 0 and div_counts[div_key] >= cap
+            reg_full = reg_cap > 0 and region_counts[rk] >= reg_cap
             swap_candidate: Optional[ProxyNode] = None
-            if cap > 0 and fd_counts[fd] >= cap and not (reg_cap > 0 and region_counts[rk] >= reg_cap):
-                same_fd = [c for c in chosen if fault_domain_of(c) == fd]
-                if same_fd:
-                    swap_candidate = max(same_fd, key=quality_key)
-            elif reg_cap > 0 and region_counts[rk] >= reg_cap and not (cap > 0 and fd_counts[fd] >= cap):
+            if div_full and reg_full:
+                both = [
+                    c for c in chosen
+                    if _div_key(c) == div_key and _region_key(c) == rk
+                ]
+                if both:
+                    swap_candidate = max(both, key=quality_key)
+            elif div_full:
+                same_div = [c for c in chosen if _div_key(c) == div_key]
+                if same_div:
+                    swap_candidate = max(same_div, key=quality_key)
+            elif reg_full:
                 same_reg = [c for c in chosen if _region_key(c) == rk]
                 if same_reg:
                     swap_candidate = max(same_reg, key=quality_key)
@@ -375,7 +421,7 @@ def _apply_caps(
                     _add(swap_candidate)
 
     chosen.sort(key=quality_key)
-    fd_max = max(fd_counts.values()) if fd_counts else 0
+    fd_max = max(div_counts.values()) if div_counts else 0
     return chosen, fd_max
 
 

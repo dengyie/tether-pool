@@ -291,6 +291,8 @@ class ShareState:
 
     def _pool_feed_proxies(
         self,
+        *,
+        force: bool = False,
     ) -> Tuple[Optional[list], Optional[pool_feed.PoolFeedConfig]]:
         """Direct TetherPool exported proxies with TTL memo and single-flight fetch."""
         if not self.pool_feed_enabled():
@@ -303,7 +305,7 @@ class ShareState:
         now = time.time()
         with self._pool_feed_memo_lock:
             expires, memo = self._pool_feed_memo
-            if now < expires and self._pool_feed_memo_key == memo_key:
+            if not force and now < expires and self._pool_feed_memo_key == memo_key:
                 return memo, cfg
             leader_event = self._pool_feed_inflight
             is_leader = leader_event is None
@@ -323,7 +325,7 @@ class ShareState:
         try:
             if not os.environ.get('SHARE_POOL_STATE_DIR'):
                 cfg.state_dir = self.paths['state'] / 'pool-feed'
-            proxies, status, reason = pool_feed.fetch_feed(cfg)
+            proxies, status, reason = pool_feed.fetch_feed(cfg, force=force)
             _, fetched_iso, disk_contract = pool_feed.load_display_meta(cfg)
             contract = cfg.last_contract_version or disk_contract or ''
         finally:
@@ -356,7 +358,7 @@ class ShareState:
         with self._regions_lock:
             self._regions_cache = (None, [])
         if refresh and self.pool_feed_enabled():
-            self._pool_feed_proxies()
+            self._pool_feed_proxies(force=True)
         return self.pool_feed_status()
 
     def ensure_user_fresh(self, user: dict) -> tuple:

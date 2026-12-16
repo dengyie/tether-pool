@@ -580,6 +580,412 @@ class IpPoolConsoleTests(unittest.TestCase):
         self.assertEqual(code_adm, 200)
         self.assertTrue(payload_adm["ok"])
 
+    def test_wave5_trends_observability_nodes_fallback_and_node_lifecycle(self):
+        import pool_admin
+
+        # 1) Isolation & CSRF checks on new Wave 5 routes
+        self.assertEqual(self._req("/ippool/api/trends")[0], 401)
+        self.assertEqual(self._req("/ippool/api/trends", cookie=self._member_cookie())[0], 403)
+        for p, body in (
+            ("/ippool/api/nodes/probe-target", {"name": "n1", "target_url": "https://www.google.com/generate_204"}),
+            ("/ippool/api/nodes/toggle", {"name": "n1", "enabled": False}),
+            ("/ippool/api/nodes/rehome", {"name": "n1"}),
+            ("/ippool/api/nodes/revive", {"name": "n1"}),
+        ):
+            self.assertEqual(
+                self._req(p, cookie=self._member_cookie(), csrf=self.csrf_tok, json_body=body)[0],
+                403,
+                p,
+            )
+            self.assertEqual(
+                self._req(p, cookie=self._admin_cookie(), json_body=body)[0],
+                403,
+                f"csrf required for {p}",
+            )
+
+        calls = []
+
+        def _fake_obs(cfg, method, path, **kw):
+            calls.append((method, path, kw.get("body"), kw.get("timeout"), kw.get("token")))
+            if path.startswith("/v1/observability/trends"):
+                return 200, {
+                    "hours": 168,
+                    "bucket_minutes": 360,
+                    "labels": ["12-15 00:00", "12-15 06:00"],
+                    "probe_total": [100, 120],
+                    "probe_ok": [95, 114],
+                    "health_rate_pct": [95.0, 95.0],
+                    "avg_latency_ms": [44.2, 41.8],
+                    "circuit_transitions": [2, 1],
+                    "circuit_opens": [1, 0],
+                    "summary": {"total_probes": 220, "ok_probes": 209},
+                }
+            if path.startswith("/v1/observability/nodes"):
+                return 200, {
+                    "total": 1,
+                    "page": 1,
+                    "page_size": 20,
+                    "total_pages": 1,
+                    "regions": ["jp"],
+                    "sources": ["home"],
+                    "items": [
+                        {
+                            "name": "home-jp-1",
+                            "region": "jp",
+                            "status": "degraded",
+                            "share_status": "suspect",
+                            "egress_type": "residential",
+                            "tier": "premium",
+                            "quality_score": 84.5,
+                            "latency_ms": 63.2,
+                            "consecutive_failures": 1,
+                            "share_policy": "allow",
+                            "source": "home",
+                            "exit_ip": "198.51.100.22",
+                            "vendor_name": "JP-Home",
+                            "tags": ["residential", "share_allow"],
+                            "bindings_count": 4,
+                            "relay_mode": "relay_fallback",
+                            "fault_domain": "rack-jp-01",
+                            "circuit_state": "degraded",
+                            "last_error": "dial https://secret.vendor.example/sub?tok=SECRET_ERR_URL failed",
+                            "last_probed_at": "2026-12-16T08:00:00Z",
+                            "is_quarantined": True,
+                            "host": "10.144.144.88",
+                            "port": 10808,
+                            "password": "SECRET_NODE_PASS",
+                            "token": "SECRET_NODE_TOKEN",
+                            "private_key": "SECRET_PRIV_KEY",
+                        }
+                    ],
+                }
+            if path.startswith("/v1/probe/target"):
+                return 200, {
+                    "node_name": "home-jp-1",
+                    "success": True,
+                    "exit_ip": "198.51.100.22",
+                    "latency_ms": 112.4,
+                    "country_code": "JP",
+                    "error": None,
+                }
+            if path == "/v1/nodes/home-jp-1/disable":
+                return 200, {
+                    "name": "home-jp-1",
+                    "host": "10.144.144.88",
+                    "port": 10808,
+                    "region": "jp",
+                    "status": "disabled",
+                    "egress_type": "residential",
+                    "tier": "premium",
+                    "quality_score": 84,
+                    "tags": ["residential"],
+                    "probe_url": "https://secret.probe.internal/token=XYZ",
+                }
+            if path == "/v1/nodes/home-jp-1/enable":
+                return 200, {
+                    "name": "home-jp-1",
+                    "host": "10.144.144.88",
+                    "port": 10808,
+                    "region": "jp",
+                    "status": "unprobed",
+                    "egress_type": "residential",
+                    "tier": "premium",
+                    "quality_score": 84,
+                    "tags": ["residential"],
+                }
+            if path.startswith("/v1/circuit/rehome"):
+                return 200, {
+                    "rehomed_count": 3,
+                    "leases_rehomed_count": 2,
+                    "allocations_rehomed_count": 3,
+                    "rehome_blocked_count": 1,
+                    "details": [
+                        {
+                            "account_id": "SECRET_ACC_ID_999",
+                            "service": "grok",
+                            "from_node": "home-jp-1",
+                            "to_node": "home-jp-2",
+                            "new_proxy_url": "socks5h://10.144.144.99:10808",
+                        }
+                    ],
+                }
+            if path == "/v1/nodes/evicted-node-9/revive":
+                return 200, {
+                    "name": "evicted-node-9",
+                    "host": "10.144.144.77",
+                    "port": 10808,
+                    "region": "sg",
+                    "status": "unprobed",
+                    "egress_type": "clash_proxy",
+                    "tier": "standard",
+                    "quality_score": 60,
+                    "tags": [],
+                }
+            return 200, {}
+
+        with (
+            mock.patch.object(pool_admin, "_pool_request", side_effect=_fake_obs),
+            mock.patch.object(
+                self.srv_mod.STATE,
+                "invalidate_pool_feed_cache",
+                return_value={"status": "fresh", "count": 29},
+            ) as m_inv,
+        ):
+            # 2) Trends clamping: hours=999 -> 168, bucket_minutes=5 -> 15
+            st_tr, _, raw_tr = self._req(
+                "/ippool/api/trends?hours=999&bucket_minutes=5",
+                cookie=self._admin_cookie(),
+            )
+            self.assertEqual(st_tr, 200)
+            tr_data = json.loads(raw_tr)
+            self.assertTrue(tr_data["ok"])
+            self.assertEqual(tr_data["health_rate_pct"], [95.0, 95.0])
+            tr_call = next(c for c in calls if c[1].startswith("/v1/observability/trends"))
+            self.assertIn("hours=168", tr_call[1])
+            self.assertIn("bucket_minutes=15", tr_call[1])
+
+            # 3) Nodes endpoint proxies /v1/observability/nodes with sort & preset and strips secrets
+            st_nd, _, raw_nd = self._req(
+                "/ippool/api/nodes?preset=bound&sort=bindings&page=1&page_size=20",
+                cookie=self._admin_cookie(),
+            )
+            self.assertEqual(st_nd, 200)
+            nd_str = raw_nd.decode("utf-8")
+            for secret in ("10.144.144.88", "SECRET_NODE_PASS", "SECRET_NODE_TOKEN", "SECRET_PRIV_KEY", "SECRET_ERR_URL"):
+                self.assertNotIn(secret, nd_str)
+            nd_data = json.loads(nd_str)
+            self.assertEqual(nd_data["total"], 1)
+            node_row = nd_data["items"][0]
+            self.assertEqual(node_row["bindings_count"], 4)
+            self.assertEqual(node_row["relay_mode"], "relay_fallback")
+            self.assertEqual(node_row["fault_domain"], "rack-jp-01")
+            self.assertEqual(node_row["circuit_state"], "degraded")
+            self.assertTrue(node_row["is_quarantined"])
+            self.assertEqual(node_row["last_probed_at"], "2026-12-16T08:00:00Z")
+            self.assertIn("https://***", node_row["last_error"])
+            obs_call = next(c for c in calls if c[1].startswith("/v1/observability/nodes"))
+            self.assertIn("sort=bindings", obs_call[1])
+            self.assertIn("preset=bound", obs_call[1])
+
+            # Legacy sort/preset aliases map cleanly to Pool contract values
+            st_alias, _, _ = self._req(
+                "/ippool/api/nodes?preset=residential&sort=score_desc",
+                cookie=self._admin_cookie(),
+            )
+            self.assertEqual(st_alias, 200)
+            alias_call = [c for c in calls if c[1].startswith("/v1/observability/nodes")][-1]
+            self.assertIn("sort=score", alias_call[1])
+            self.assertIn("preset=residential_standalone", alias_call[1])
+
+            # 4) Target probe validation & proxy
+            st_pt_bad, _, _ = self._req(
+                "/ippool/api/nodes/probe-target",
+                cookie=self._admin_cookie(),
+                csrf=self.csrf_tok,
+                json_body={"name": "home-jp-1", "target_url": "http://insecure.example.com"},
+            )
+            self.assertEqual(st_pt_bad, 422)
+
+            st_pt_qs, _, _ = self._req(
+                "/ippool/api/nodes/probe-target",
+                cookie=self._admin_cookie(),
+                csrf=self.csrf_tok,
+                json_body={"name": "home-jp-1", "target_url": "https://api.openai.com/v1/models?token=abc"},
+            )
+            self.assertEqual(st_pt_qs, 422)
+
+            st_pt, _, raw_pt = self._req(
+                "/ippool/api/nodes/probe-target",
+                cookie=self._admin_cookie(),
+                csrf=self.csrf_tok,
+                json_body={"name": "home-jp-1", "target_url": "https://www.google.com/generate_204"},
+            )
+            self.assertEqual(st_pt, 200)
+            pt_data = json.loads(raw_pt)
+            self.assertTrue(pt_data["success"])
+            self.assertEqual(pt_data["target_url"], "https://www.google.com/generate_204")
+            pt_call = next(c for c in calls if c[1].startswith("/v1/probe/target"))
+            self.assertGreaterEqual(pt_call[3], 25.0)
+            self.assertIn("node_name=home-jp-1", pt_call[1])
+            self.assertIn("target_url=https%3A%2F%2Fwww.google.com%2Fgenerate_204", pt_call[1])
+
+            # 5) Toggle disable + enable refreshes pool_feed & strips ProxyNode secrets
+            st_td_bad, _, _ = self._req(
+                "/ippool/api/nodes/toggle",
+                cookie=self._admin_cookie(),
+                csrf=self.csrf_tok,
+                json_body={"name": "home-jp-1", "enabled": "false"},
+            )
+            self.assertEqual(st_td_bad, 422)
+
+            st_td, _, raw_td = self._req(
+                "/ippool/api/nodes/toggle",
+                cookie=self._admin_cookie(),
+                csrf=self.csrf_tok,
+                json_body={"name": "home-jp-1", "enabled": False},
+            )
+            self.assertEqual(st_td, 200)
+            self.assertNotIn("10.144.144.88", raw_td.decode("utf-8"))
+            self.assertNotIn("secret.probe.internal", raw_td.decode("utf-8"))
+            self.assertEqual(json.loads(raw_td)["node"]["status"], "disabled")
+
+            st_te, _, raw_te = self._req(
+                "/ippool/api/nodes/toggle",
+                cookie=self._admin_cookie(),
+                csrf=self.csrf_tok,
+                json_body={"name": "home-jp-1", "enabled": True},
+            )
+            self.assertEqual(st_te, 200)
+            self.assertEqual(json.loads(raw_te)["node"]["status"], "unprobed")
+            self.assertEqual(m_inv.call_count, 2)
+
+            # 6) Rehome strips details/new_proxy_url/account_id
+            st_rh, _, raw_rh = self._req(
+                "/ippool/api/nodes/rehome",
+                cookie=self._admin_cookie(),
+                csrf=self.csrf_tok,
+                json_body={"name": "home-jp-1"},
+            )
+            self.assertEqual(st_rh, 200)
+            rh_str = raw_rh.decode("utf-8")
+            self.assertNotIn("10.144.144.99", rh_str)
+            self.assertNotIn("SECRET_ACC_ID_999", rh_str)
+            rh_data = json.loads(rh_str)
+            self.assertEqual(rh_data["rehomed_count"], 3)
+            self.assertEqual(rh_data["rehome_blocked_count"], 1)
+
+            # 7) Revive strips ProxyNode secrets
+            st_rv, _, raw_rv = self._req(
+                "/ippool/api/nodes/revive",
+                cookie=self._admin_cookie(),
+                csrf=self.csrf_tok,
+                json_body={"name": "evicted-node-9"},
+            )
+            self.assertEqual(st_rv, 200)
+            self.assertNotIn("10.144.144.77", raw_rv.decode("utf-8"))
+            self.assertEqual(json.loads(raw_rv)["node"]["status"], "unprobed")
+
+        audit_text = self.users_mod.audit_file().read_text(encoding="utf-8")
+        self.assertIn("ippool.node.probe_target", audit_text)
+        self.assertIn("ippool.node.disable", audit_text)
+        self.assertIn("ippool.node.enable", audit_text)
+        self.assertIn("ippool.node.rehome", audit_text)
+        self.assertIn("ippool.node.revive", audit_text)
+
+    def test_fetch_nodes_404_rolling_upgrade_fallback_enriches_defaults(self):
+        import pool_admin
+
+        cfg = pool_admin.PoolAdminConfig(
+            api_base="http://127.0.0.1:9100",
+            read_token="read-tok",
+            admin_token="",
+        )
+
+        def _fake_404(c, method, path, **kw):
+            if path.startswith("/v1/observability/nodes"):
+                return 404, {"error": "Not Found"}
+            if path.startswith("/v1/nodes"):
+                return 200, {
+                    "items": [
+                        {
+                            "name": "n-fast",
+                            "region": "hk",
+                            "status": "healthy",
+                            "egress_type": "clash_proxy",
+                            "tier": "standard",
+                            "quality_score": 80,
+                            "latency_ms": 25.0,
+                            "consecutive_failures": 0,
+                            "tags": ["s12"],
+                            "host": "10.144.144.10",
+                            "password": "SECRET",
+                        },
+                        {
+                            "name": "n-disabled",
+                            "region": "jp",
+                            "status": "disabled",
+                            "egress_type": "residential",
+                            "tier": "premium",
+                            "quality_score": 95,
+                            "latency_ms": 90.0,
+                            "consecutive_failures": 3,
+                            "tags": ["home"],
+                        },
+                    ]
+                }
+            return 200, {}
+
+        with mock.patch.object(pool_admin, "_pool_request", side_effect=_fake_404):
+            code, payload = pool_admin.fetch_nodes(cfg, sort="score_desc")
+        self.assertEqual(code, 200)
+        self.assertEqual(payload["total"], 2)
+        self.assertEqual(payload["items"][0]["name"], "n-disabled")
+        self.assertEqual(payload["items"][0]["bindings_count"], 0)
+        self.assertFalse(payload["items"][0]["is_quarantined"])
+        self.assertNotIn("host", payload["items"][1])
+        self.assertNotIn("password", payload["items"][1])
+
+        with mock.patch.object(pool_admin, "_pool_request", side_effect=_fake_404):
+            code_dis, payload_dis = pool_admin.fetch_nodes(cfg, preset="disabled")
+        self.assertEqual(code_dis, 200)
+        self.assertEqual([n["name"] for n in payload_dis["items"]], ["n-disabled"])
+
+    def test_fetch_overview_forwards_pool_limit_and_finite_sanitization(self):
+        import pool_admin
+
+        seen_paths = []
+
+        def _fake(c, method, path, **kw):
+            seen_paths.append(path)
+            if path.startswith("/v1/observability/summary"):
+                return 200, {"pool_health": {"total_nodes": 1}}
+            return 200, {}
+
+        cfg = pool_admin.PoolAdminConfig(api_base="http://127.0.0.1:9100", read_token="rtok", admin_token="")
+        dummy_state = type("State", (), {"pool_feed_status": lambda self: {"limit": 120}})()
+
+        with (
+            mock.patch.dict(os.environ, {"SHARE_POOL_LIMIT": "120", "SHARE_POOL_MIN_SCORE": "75"}, clear=False),
+            mock.patch.object(pool_admin, "_pool_request", side_effect=_fake),
+        ):
+            ov = pool_admin.fetch_overview(dummy_state, cfg)
+        self.assertTrue(ov["ok"])
+        self.assertTrue(
+            any("share_limit=120" in p and "share_min_score=75" in p for p in seen_paths),
+            seen_paths,
+        )
+
+        # NaN/Inf/bad values never leak into normalized nodes or target probes
+        norm = pool_admin._normalize_node_item({
+            "name": "nan-node",
+            "quality_score": float("nan"),
+            "latency_ms": float("inf"),
+            "consecutive_failures": float("-inf"),
+            "bindings_count": "not-an-int",
+        })
+        self.assertEqual(norm["quality_score"], 0.0)
+        self.assertIsNone(norm["latency_ms"])
+        self.assertEqual(norm["consecutive_failures"], 0)
+        self.assertEqual(norm["bindings_count"], 0)
+        json.dumps(norm, allow_nan=False)
+
+        admin_cfg = pool_admin.PoolAdminConfig(api_base="http://127.0.0.1:9100", read_token="rt", admin_token="at")
+        with mock.patch.object(
+            pool_admin,
+            "_pool_request",
+            return_value=(200, {"node_name": "n1", "success": True, "latency_ms": float("nan")}),
+        ):
+            code, pt = pool_admin.probe_node_target("n1", "https://www.google.com/generate_204", cfg=admin_cfg)
+        self.assertEqual(code, 200)
+        self.assertEqual(pt["latency_ms"], 0.0)
+        json.dumps(pt, allow_nan=False)
+
+        # _node_source_tag handles case-insensitive tags plus freebatch/proxya
+        self.assertEqual(pool_admin._node_source_tag(["S12"]), "s12")
+        self.assertEqual(pool_admin._node_source_tag(["FreeBatch", "clash"]), "freebatch")
+        self.assertEqual(pool_admin._node_source_tag(["ProxyA"]), "proxya")
+        self.assertEqual(pool_admin._node_source_tag(["unknown"]), "other")
+
 
 if __name__ == "__main__":
     unittest.main()

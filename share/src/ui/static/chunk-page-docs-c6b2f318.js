@@ -1,4 +1,4 @@
-import{j as s,r as i}from"./chunk-vendor-react-38b0f8ae.js";import{h as S,u as N,q as w,Z as C,U as c,T as u,S as I,_ as T,X as $,g as h}from"./chunk-app-shared-be735c92.js";import"./chunk-ambient-backdrop-1f48b45a.js";const f={formats:"layers",sub:"layers",auth:"key",align:"refresh",status:"activity",clients:"smartphone",ops:"terminal"},b=`# 测试 Clash / Mihomo 订阅输出（查看响应头 Subscription-Userinfo 与节点数）
+import{j as s,r as i}from"./chunk-vendor-react-38b0f8ae.js";import{h as S,u as N,q as w,Z as C,U as c,T as u,S as I,_ as T,X as $,g as h}from"./chunk-app-shared-c6c759c1.js";import"./chunk-ambient-backdrop-1f48b45a.js";const f={formats:"layers",sub:"layers",auth:"key",align:"refresh",status:"activity",clients:"smartphone",ops:"terminal"},b=`# 测试 Clash / Mihomo 订阅输出（查看响应头 Subscription-Userinfo 与节点数）
 curl -fsSLI "https://<domain>/sub/<token>?fmt=clash"
 
 # 获取 Sing-Box JSON 配置并校验出站数量

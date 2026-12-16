@@ -5,8 +5,9 @@ import { render, screen, waitFor, within, act } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import App from "../App";
 import { AppShell } from "../layout/AppShell";
+import MetricLineChart from "../components/awesome-ui/MetricLineChart";
 import { HygieneDrawer, NodeInspectorDrawer } from "../components/ippool/SubscriptionDrawers";
-import type { IpPoolBootstrap, PoolManageNode, SingleProbeResult } from "../types/ippool";
+import type { IpPoolBootstrap, PoolManageNode, ProbeResult, SingleProbeResult } from "../types/ippool";
 
 function makeBootstrap(overrides?: Partial<IpPoolBootstrap>): IpPoolBootstrap {
   return {
@@ -321,8 +322,13 @@ describe("Isolated IP-Pool Console & Relative Clash Isolation", () => {
 
     render(<App bootstrap={bootstrap} />);
 
-    // Isolated shell brand + back link to Clash site
-    expect(document.querySelector("[data-pool-console]")).toBeInTheDocument();
+    // Isolated shell brand + back link to Clash site + solid opaque mobile sticky header
+    const consoleRoot = document.querySelector("[data-pool-console]") as HTMLElement;
+    expect(consoleRoot).toBeInTheDocument();
+    const mobileHeader = consoleRoot.querySelector("header.sticky") as HTMLElement;
+    expect(mobileHeader).toBeInTheDocument();
+    expect(mobileHeader.className).toContain("bg-[var(--paper-solid)]");
+    expect(mobileHeader.className).not.toContain("mc-glass-chrome");
     expect(screen.getByText("IP-Pool 运维控制台")).toBeInTheDocument();
     expect(document.querySelector('a[href="/admin"]')).toBeInTheDocument();
 
@@ -1011,5 +1017,549 @@ describe("Isolated IP-Pool Console & Relative Clash Isolation", () => {
     });
     expect(screen.queryByText("stale-should-never-render")).not.toBeInTheDocument();
     expect(screen.getByText("matched-alpha")).toBeInTheDocument();
+  });
+
+  it("Wave 5 Overview renders MetricLineChart trends with 72h/7d range switches, bindings.by_service, and Automation recent_runs cards", async () => {
+    const user = userEvent.setup();
+    const base = makeBootstrap();
+    const bootstrap = makeBootstrap({
+      overview: {
+        ...base.overview,
+        summary: {
+          ...base.overview.summary!,
+          bindings: {
+            total: 45,
+            by_region: { hk: 25, jp: 20 },
+            by_service: { grok: 22, zcode: 15, default: 8 },
+          },
+        },
+        jobs: {
+          ...base.overview.jobs!,
+          recent_runs: [
+            {
+              finished_at: "2026-12-16T04:30:00Z",
+              mode: "targeted",
+              target_slots: [12],
+              sources_count: 1,
+              proxies_merged: 48,
+              alive_count: 42,
+              deployed_count: 42,
+              reused: 40,
+              new: 6,
+              released: 2,
+              geo_fixed: 3,
+              dangling_cleaned: 1,
+              duration_s: 18.4,
+              rc: 0,
+              zero_alive_slots: [],
+            },
+          ],
+        },
+      },
+    });
+
+    const trendUrls: string[] = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith("/ippool/api/trends")) {
+        trendUrls.push(url);
+        const hours = url.includes("hours=168") ? 168 : url.includes("hours=72") ? 72 : 24;
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            contract_version: "health-events.v1",
+            generated_at: "2026-12-16T00:00:00Z",
+            hours,
+            bucket_minutes: hours === 168 ? 360 : hours === 72 ? 180 : 60,
+            labels: ["00:00", "06:00", "12:00"],
+            probe_total: [100, 100, 100],
+            probe_ok: [92, 95, hours === 168 ? 99 : 98],
+            health_rate_pct: [92, 95, hours === 168 ? 99 : 98],
+            avg_latency_ms: [60, 55, 48],
+            circuit_transitions: [2, 1, 0],
+            circuit_opens: [1, 0, 0],
+            summary: {
+              hours,
+              bucket_minutes: hours === 168 ? 360 : hours === 72 ? 180 : 60,
+              current_health_rate_pct: hours === 168 ? 99 : 98,
+              delta_health_rate_pct: 3.0,
+              current_avg_latency_ms: 48,
+              total_probes: 300,
+              total_circuit_transitions: 3,
+              total_circuit_opens: 1,
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App bootstrap={bootstrap} />);
+
+    // Initial 24h trends fetch & MetricLineChart render
+    await waitFor(() => {
+      expect(trendUrls.some((u) => u.includes("hours=24"))).toBe(true);
+    });
+    const healthChart = document.querySelector('[data-trend-chart="health"]') as HTMLElement;
+    expect(within(healthChart).getByText("探活健康率趋势")).toBeInTheDocument();
+    await waitFor(() => {
+      expect(within(healthChart).getByText("98%")).toBeInTheDocument();
+    });
+
+    // Switch range to 72h & 7d
+    await user.click(within(healthChart).getByRole("tab", { name: "72h" }));
+    await waitFor(() => {
+      expect(trendUrls.some((u) => u.includes("hours=72"))).toBe(true);
+    });
+    await user.click(within(healthChart).getByRole("tab", { name: "7d" }));
+    await waitFor(() => {
+      expect(trendUrls.some((u) => u.includes("hours=168"))).toBe(true);
+    });
+    await waitFor(() => {
+      expect(within(healthChart).getByText("99%")).toBeInTheDocument();
+    });
+
+    // bindings.by_service breakdown & regions table
+    const svcBox = document.querySelector("[data-bindings-by-service]") as HTMLElement;
+    expect(svcBox).toHaveTextContent("grok");
+    expect(svcBox).toHaveTextContent("zcode");
+    expect(document.querySelector("[data-regions-table]")).toBeInTheDocument();
+
+    // Switch to Automation -> recent_runs structured cards
+    await user.click(screen.getByRole("button", { name: /自动巡检与刷新/ }));
+    const runsSection = document.querySelector("[data-recent-runs]") as HTMLElement;
+    expect(runsSection).toBeInTheDocument();
+    expect(within(runsSection).getByText("targeted")).toBeInTheDocument();
+    expect(within(runsSection).getByText("rc=0")).toBeInTheDocument();
+    expect(within(runsSection).getByText("18.4s")).toBeInTheDocument();
+    expect(within(runsSection).getByText("42 / 48")).toBeInTheDocument();
+    expect(within(runsSection).getByText("40 / 6 / 2")).toBeInTheDocument();
+  });
+
+  it("Wave 5 ShareGovernance sorts/filters nodes, displays bindings_count/fault_domain, Diagnostics shows Backbone & Tombstones revive, and NodeInspector runs target probe with race guard + toggle/rehome", async () => {
+    const user = userEvent.setup();
+    window.history.replaceState(null, "", "/ippool#diagnostics");
+    const base = makeBootstrap();
+    const bootstrap = makeBootstrap({
+      overview: {
+        ...base.overview,
+        summary: {
+          ...base.overview.summary!,
+          tombstones: {
+            total: 1,
+            recent: [
+              {
+                name: "evicted-old-01",
+                reason: "dead_7d_janitor",
+                evicted_at: "2026-12-16T02:00:00Z",
+              },
+            ],
+          },
+          backbone: {
+            ...base.overview.summary!.backbone,
+            entries: [
+              {
+                entry_id: "entry-hk-01",
+                region: "hk",
+                protocol: "vless",
+                health: "healthy",
+                enabled: true,
+                published: true,
+                health_checked_at: "2026-12-16T08:50:00Z",
+              },
+            ],
+            top_latency: [
+              {
+                entry_id: "entry-hk-01",
+                exit_node: "home-jp-res",
+                rtt_ms: 39.4,
+                loss_rate: 0.02,
+                measured_at: "2026-12-16T08:55:00Z",
+              },
+            ],
+          },
+        },
+      },
+    });
+
+    const nodeCalls: string[] = [];
+    const postCalls: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/ippool/api/quarantines") {
+        return new Response(JSON.stringify({ ok: true, total_active: 0, active: [], history: [] }), { status: 200 });
+      }
+      if (url.startsWith("/ippool/api/nodes?")) {
+        nodeCalls.push(url);
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            total: 1,
+            page: 1,
+            page_size: 20,
+            total_pages: 1,
+            regions: ["jp"],
+            sources: ["home"],
+            items: [
+              {
+                name: "home-jp-res",
+                region: "jp",
+                status: "healthy",
+                share_status: "alive",
+                egress_type: "residential",
+                tier: "premium",
+                quality_score: 94.0,
+                latency_ms: 35.0,
+                consecutive_failures: 0,
+                share_policy: "auto",
+                source: "home",
+                exit_ip: "198.51.100.8",
+                vendor_name: "JP-Home",
+                tags: ["residential", "home"],
+                bindings_count: 5,
+                relay_mode: "direct_only",
+                fault_domain: "rack-jp-9",
+                circuit_state: "healthy",
+                last_error: null,
+                last_probed_at: "2026-12-16T09:00:00Z",
+                is_quarantined: true,
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      if (init?.method === "POST") {
+        const body = init.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+        postCalls.push({ url, body });
+        if (url === "/ippool/api/nodes/probe-target") {
+          return new Response(
+            JSON.stringify({
+              node_name: body.name,
+              target_url: body.target_url,
+              success: true,
+              exit_ip: "198.51.100.8",
+              latency_ms: 142.0,
+            }),
+            { status: 200 }
+          );
+        }
+        if (url === "/ippool/api/nodes/rehome") {
+          return new Response(
+            JSON.stringify({ ok: true, node_name: body.name, rehomed_count: 5, rehome_blocked_count: 0 }),
+            { status: 200 }
+          );
+        }
+        if (url === "/ippool/api/nodes/toggle") {
+          return new Response(
+            JSON.stringify({ ok: true, enabled: body.enabled, node: { name: body.name, status: "disabled" } }),
+            { status: 200 }
+          );
+        }
+        if (url === "/ippool/api/nodes/revive") {
+          return new Response(
+            JSON.stringify({ ok: true, node: { name: body.name, status: "unprobed" } }),
+            { status: 200 }
+          );
+        }
+      }
+      if (url === "/ippool/api/overview") {
+        return new Response(JSON.stringify(bootstrap.overview), { status: 200 });
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App bootstrap={bootstrap} />);
+
+    // Diagnostics: Backbone topology + Tombstones revive flow
+    const bbTopo = document.querySelector("[data-backbone-topology]") as HTMLElement;
+    expect(within(bbTopo).getAllByText("entry-hk-01").length).toBeGreaterThanOrEqual(1);
+    expect(within(bbTopo).getByText("已发布")).toBeInTheDocument();
+    expect(within(bbTopo).getByText("2.0%")).toBeInTheDocument();
+    expect(within(bbTopo).getByText("39 ms")).toBeInTheDocument();
+
+    const tombPanel = document.querySelector("[data-tombstones-panel]") as HTMLElement;
+    expect(within(tombPanel).getByText("evicted-old-01")).toBeInTheDocument();
+    await user.click(within(tombPanel).getByRole("button", { name: "尝试复活" }));
+    const reviveDialog = await screen.findByRole("dialog", { name: "复活墓碑节点 · evicted-old-01" });
+    await user.click(within(reviveDialog).getByRole("button", { name: "确认复活" }));
+    await waitFor(() => {
+      expect(postCalls.some((c) => c.url === "/ippool/api/nodes/revive" && c.body.name === "evicted-old-01")).toBe(true);
+    });
+
+    // ShareGovernance: bindings_count, fault_domain, relay_mode, sort dropdown & preset buttons
+    await user.click(screen.getByRole("button", { name: /共享出口治理/ }));
+    await waitFor(() => {
+      expect(screen.getByText("绑定 5")).toBeInTheDocument();
+    });
+    expect(screen.getByText("rack-jp-9")).toBeInTheDocument();
+    expect(screen.getByText("direct_only")).toBeInTheDocument();
+
+    await user.selectOptions(screen.getByLabelText("排序方式"), "bindings");
+    await waitFor(() => {
+      expect(nodeCalls.some((u) => u.includes("sort=bindings"))).toBe(true);
+    });
+    await user.click(screen.getByRole("button", { name: /有绑定节点/ }));
+    await waitFor(() => {
+      expect(nodeCalls.some((u) => u.includes("preset=bound"))).toBe(true);
+    });
+
+    // NodeInspectorDrawer: target probe, rehome ConfirmDialog, disable ConfirmDialog
+    await user.click(screen.getByRole("button", { name: "详情" }));
+    const inspDialog = await screen.findByRole("dialog", { name: "节点详情 · home-jp-res" });
+    expect(inspDialog.querySelector("[data-node-bindings-count]")).toHaveTextContent("5");
+    expect(within(inspDialog).getByText("服务隔离中")).toBeInTheDocument();
+
+    await user.click(within(inspDialog).getByRole("button", { name: "OpenAI" }));
+    await waitFor(() => {
+      expect(
+        postCalls.some(
+          (c) =>
+            c.url === "/ippool/api/nodes/probe-target" &&
+            c.body.target_url === "https://api.openai.com/v1/models"
+        )
+      ).toBe(true);
+    });
+    await waitFor(() => {
+      expect(within(inspDialog).getByText("目标可达")).toBeInTheDocument();
+    });
+
+    // Trigger disable with bindings_count=5 -> opens ConfirmDialog warning
+    await user.click(within(inspDialog).getByRole("button", { name: "停用节点" }));
+    const disableDialog = await screen.findByRole("dialog", { name: "确认停用节点 · home-jp-res" });
+    expect(disableDialog).toHaveTextContent("5 个活跃租约绑定");
+    await user.click(within(disableDialog).getByRole("button", { name: "确认停用并迁移" }));
+    await waitFor(() => {
+      expect(
+        postCalls.some(
+          (c) => c.url === "/ippool/api/nodes/toggle" && c.body.name === "home-jp-res" && c.body.enabled === false
+        )
+      ).toBe(true);
+    });
+
+    // Trigger rehome -> opens ConfirmDialog showing bindings_count
+    await user.click(within(inspDialog).getByRole("button", { name: "迁移租约 (Rehome)" }));
+    const rehomeDialog = await screen.findByRole("dialog", { name: "迁移节点租约 · home-jp-res" });
+    await user.click(within(rehomeDialog).getByRole("button", { name: "确认迁移租约" }));
+    await waitFor(() => {
+      expect(postCalls.some((c) => c.url === "/ippool/api/nodes/rehome" && c.body.name === "home-jp-res")).toBe(true);
+    });
+  }, 15000);
+
+  it("NodeInspectorDrawer discards stale async target probe completion when switching from Node A to Node B", async () => {
+    const user = userEvent.setup();
+    const nodeA: PoolManageNode = {
+      name: "node-alpha",
+      region: "hk",
+      status: "healthy",
+      share_status: "alive",
+      egress_type: "clash_proxy",
+      tier: "standard",
+      quality_score: 85,
+      latency_ms: 45,
+      consecutive_failures: 0,
+      share_policy: "auto",
+      source: "s1",
+      exit_ip: "198.51.100.1",
+      vendor_name: "Alpha",
+      tags: ["s1"],
+      bindings_count: 2,
+    };
+    const nodeB: PoolManageNode = { ...nodeA, name: "node-beta", exit_ip: "198.51.100.2" };
+
+    let resolveTargetA!: (v: ProbeResult) => void;
+    const onProbeTarget = vi.fn(
+      () =>
+        new Promise<ProbeResult>((resolve) => {
+          resolveTargetA = resolve;
+        })
+    );
+
+    const { rerender } = render(
+      <NodeInspectorDrawer
+        node={nodeA}
+        canManage
+        updatingPolicy={false}
+        onClose={vi.fn()}
+        onSharePolicy={vi.fn()}
+        onProbeNode={vi.fn()}
+        onResetCircuit={vi.fn()}
+        onProbeTarget={onProbeTarget}
+      />
+    );
+
+    await user.click(screen.getByRole("button", { name: "Claude" }));
+    expect(onProbeTarget).toHaveBeenCalledWith("node-alpha", "https://www.anthropic.com");
+
+    rerender(
+      <NodeInspectorDrawer
+        node={nodeB}
+        canManage
+        updatingPolicy={false}
+        onClose={vi.fn()}
+        onSharePolicy={vi.fn()}
+        onProbeNode={vi.fn()}
+        onResetCircuit={vi.fn()}
+        onProbeTarget={onProbeTarget}
+      />
+    );
+
+    const dialogB = screen.getByRole("dialog", { name: "节点详情 · node-beta" });
+    expect(within(dialogB).getByRole("button", { name: "Claude" })).toBeEnabled();
+
+    await act(async () => {
+      resolveTargetA({
+        node_name: "node-alpha",
+        target_url: "https://www.anthropic.com",
+        success: true,
+        exit_ip: "198.51.100.1",
+        latency_ms: 110,
+      });
+    });
+
+    expect(dialogB.querySelector("[data-target-probe-result]")).not.toBeInTheDocument();
+    expect(within(dialogB).queryByText("目标可达")).not.toBeInTheDocument();
+  });
+
+  it("MetricLineChart renders distinct Y-axis ticks (2, 1, 0) on all-zero datasets and tolerates non-finite values", () => {
+    const { rerender } = render(
+      <MetricLineChart
+        headline="熔断开启趋势"
+        value="0 次"
+        labels={["00:00", "06:00", "12:00"]}
+        series={[
+          { name: "熔断开启", color: "var(--bad)", values: [0, 0, 0] },
+          { name: "状态跳变", color: "var(--warn)", values: [0, 0, 0] },
+        ]}
+      />
+    );
+
+    const tickTexts = Array.from(document.querySelectorAll("[data-metric-line-y-tick]")).map(
+      (el) => el.textContent
+    );
+    expect(tickTexts).toEqual(["2", "1", "0"]);
+
+    rerender(
+      <MetricLineChart
+        headline="异常样本趋势"
+        value="0"
+        labels={["00:00", "06:00", "12:00"]}
+        series={[
+          { name: "熔断开启", color: "var(--bad)", values: [Number.NaN, Number.POSITIVE_INFINITY, 0] },
+        ]}
+      />
+    );
+    const nanTickTexts = Array.from(document.querySelectorAll("[data-metric-line-y-tick]")).map(
+      (el) => el.textContent
+    );
+    expect(nanTickTexts).toEqual(["2", "1", "0"]);
+  });
+
+  it("ShareGovernance renders dynamic export limit header, sorted region pills, 18-item collapse toggle, and uniform nodesTotal under residential_standalone", async () => {
+    const user = userEvent.setup();
+    window.history.replaceState(null, "", "/ippool#share");
+    const base = makeBootstrap();
+    const manyExportNodes = Array.from({ length: 24 }, (_, idx) => ({
+      name: `exp-node-${String(idx + 1).padStart(2, "0")}`,
+      region: idx < 10 ? "sg" : idx < 18 ? "hk" : "jp",
+      status: "healthy",
+      share_status: "alive",
+      quality_score: 95 - idx,
+      latency_ms: 40 + idx,
+      egress_type: "clash_proxy",
+      tier: "standard",
+      source: "s12",
+      share_policy: "auto" as const,
+    }));
+    const bootstrap = makeBootstrap({
+      overview: {
+        ...base.overview,
+        summary: {
+          ...base.overview.summary!,
+          share_export: {
+            ...base.overview.summary!.share_export,
+            count: 24,
+            qualified: 85,
+            limit: 120,
+            regions: { jp: 6, sg: 10, hk: 8 },
+            selected_nodes: manyExportNodes,
+          },
+        },
+        local: {
+          ...base.overview.local,
+          pool_feed: { status: "fresh", count: 24, limit: 120, min_score: 65, contract: "clash-export.v1" },
+        },
+      },
+    });
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith("/ippool/api/nodes")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            total: 150,
+            page: 1,
+            page_size: 100,
+            total_pages: 2,
+            regions: ["jp"],
+            sources: ["home"],
+            items: [
+              {
+                name: "home-jp-res",
+                region: "jp",
+                status: "healthy",
+                share_status: "alive",
+                egress_type: "residential",
+                tier: "premium",
+                quality_score: 92,
+                latency_ms: 45,
+                consecutive_failures: 0,
+                share_policy: "auto",
+                source: "home",
+                exit_ip: "198.51.100.8",
+                vendor_name: "JP-Home",
+                tags: ["residential", "home"],
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App bootstrap={bootstrap} />);
+
+    const preview = document.querySelector("[data-share-export-preview]") as HTMLElement;
+    expect(preview).toHaveTextContent("当前共享导出预览 (共 24 / 上限 120 条)");
+
+    // Region pills sorted descending: SG 10, HK 8, JP 6
+    const pillLabels = Array.from(
+      preview.querySelectorAll("[data-export-region-pills] > span")
+    ).map((el) => el.textContent);
+    expect(pillLabels).toEqual(["SG 10", "HK 8", "JP 6"]);
+
+    // Collapsed to first 18 items by default
+    expect(preview.querySelectorAll("[data-export-preview-item]")).toHaveLength(18);
+    const toggleBtn = preview.querySelector("[data-export-preview-toggle]") as HTMLButtonElement;
+    expect(toggleBtn).toHaveTextContent("展开全部 24 条导出节点");
+
+    await user.click(toggleBtn);
+    expect(preview.querySelectorAll("[data-export-preview-item]")).toHaveLength(24);
+    expect(toggleBtn).toHaveTextContent("收起至前 18 条");
+
+    await user.click(toggleBtn);
+    expect(preview.querySelectorAll("[data-export-preview-item]")).toHaveLength(18);
+
+    // Pagination footer uniformly reports nodesTotal even under residential_standalone preset
+    await user.click(screen.getByRole("button", { name: /家宽 \/ 独立节点/ }));
+    await waitFor(() => {
+      expect(document.querySelector("[data-nodes-total-count]")).toHaveTextContent("共 150 条节点记录");
+    });
   });
 });

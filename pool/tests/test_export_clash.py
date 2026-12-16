@@ -168,7 +168,8 @@ def test_export_clash_limit_and_truncated(client):
 
 def test_export_clash_limit_bounds(client):
     assert client.get("/v1/export/clash", params={"limit": 0}).status_code == 422
-    assert client.get("/v1/export/clash", params={"limit": 101}).status_code == 422
+    assert client.get("/v1/export/clash", params={"limit": 200}).status_code == 200
+    assert client.get("/v1/export/clash", params={"limit": 201}).status_code == 422
 
 
 def test_export_clash_region_filter(client):
@@ -276,7 +277,7 @@ def test_export_clash_payload_carries_generation_and_egress_fields(client):
     assert len(data["membership_hash"]) == 16
     assert data["eligible"] == 1
     assert set(data["composition"]) == {
-        "regions", "egress_types", "fault_domains", "ipv4_capable",
+        "regions", "egress_types", "fault_domains", "sources", "ipv4_capable",
     }
     assert data["composition"]["ipv4_capable"] == 1
 

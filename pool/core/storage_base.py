@@ -375,6 +375,7 @@ class StorageBase:
                 DROP INDEX IF EXISTS idx_history_time;
                 CREATE INDEX IF NOT EXISTS idx_history_probed_node_success ON probe_history(probed_at, node_name, success);
                 CREATE INDEX IF NOT EXISTS idx_circuit_events_time ON circuit_events(created_at);
+                CREATE INDEX IF NOT EXISTS idx_circuit_events_created_to ON circuit_events(created_at, to_state);
 
                 CREATE TABLE IF NOT EXISTS backbone_exit_usage (
                     date_utc TEXT NOT NULL,

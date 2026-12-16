@@ -8,9 +8,9 @@ No `api.server` import: `build_export_router(state)` reads `storage`,
 
 import os
 import urllib.parse
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 
-from fastapi import APIRouter, Query, Response
+from fastapi import APIRouter, Depends, Query, Response
 from fastapi.responses import PlainTextResponse
 
 from api import clash_export_cache
@@ -35,7 +35,7 @@ from core.storage_base import canonical_region
 # IPQualityEvaluator.export_score)。池内 quality_score (含 provenance) 仅供
 # 分池/绑定消费, 两套分数严禁混用。
 _EXPORT_CLASH_DEFAULT_LIMIT = SelectionConfig.limit
-_EXPORT_CLASH_MAX_LIMIT = 100
+_EXPORT_CLASH_MAX_LIMIT = 200
 # 2026-12-10 §114 (用户口径): 70 -> 65。export_score 把延迟量化成档 —— <=700ms 得
 # 83, 700ms~5s 一律 67; 70 这个门槛正好卡在 83/67 档之间, 于是所有海外节点 (到
 # tebi 的 RTT 就 >700ms) 永远不可导出, 按 region 拉取 (region=us-east 等) 恒为
@@ -86,8 +86,12 @@ def _binding_reason_breakdown(changes) -> Dict[str, int]:
     return breakdown
 
 
-def build_export_router(state: Any) -> APIRouter:
+def build_export_router(
+    state: Any,
+    auth_dependency: Optional[Callable[[str], Callable[..., None]]] = None,
+) -> APIRouter:
     router = APIRouter()
+    share_summary_deps = [Depends(auth_dependency("agent"))] if auth_dependency is not None else []
 
     @router.get("/v1/bindings/epoch")
     def get_bindings_epoch(service: str = Query("default", min_length=1)):
@@ -195,7 +199,7 @@ def build_export_router(state: Any) -> APIRouter:
         min_score: int = Query(_EXPORT_CLASH_DEFAULT_MIN_SCORE, ge=0, le=100,
                                description="Minimum export_score (provenance-free) to be exported"),
         region: Optional[str] = Query(None, max_length=64, description="Optional exact region filter"),
-        mode: Optional[str] = Query(None, pattern="^(default|share)$", description="Export profile ('share' excludes native VPS and enforces region balance)"),
+        mode: Optional[str] = Query(None, pattern="^(default|share)$", description="Export profile ('share' excludes native VPS and warp_ipv6, enforces per-source and per-region balance)"),
     ):
         """Export one cached generation of pinned relay Clash entries.
 
@@ -296,7 +300,7 @@ def build_export_router(state: Any) -> APIRouter:
             "proxies": proxies,
         }
 
-    @router.get("/v1/export/clash/share-summary")
+    @router.get("/v1/export/clash/share-summary", dependencies=share_summary_deps)
     def export_clash_share_summary(
         limit: int = Query(_EXPORT_CLASH_DEFAULT_LIMIT, ge=1, le=_EXPORT_CLASH_MAX_LIMIT),
         min_score: int = Query(_EXPORT_CLASH_DEFAULT_MIN_SCORE, ge=0, le=100),
