@@ -9,9 +9,11 @@ import { QrImportCard } from "../components/QrImportCard";
 import { ATLAS_COUNTRY_IDS, ATLAS_HEIGHT, ATLAS_WIDTH, decodeWorldAtlas } from "../components/globe/worldAtlasData";
 import { buildClashRoutingArcs, partitionLandingRegions, projectLatLon } from "../components/globe/clashGeo";
 import { ClashNodeGlobe } from "../components/globe/ClashNodeGlobe";
+import { PoolShowcaseBoard } from "../components/showcase/PoolShowcaseBoard";
 import { mountBootstrapApp } from "../lib/bootstrapMount";
 import { matchRegionSearch } from "../lib/regionSearch";
 import type { PageBootstrap, QrTarget } from "../types/bootstrap";
+import type { PublicPoolShowcase } from "../types/ippool";
 
 const SAMPLE_SVG =
   '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10" fill="#000"/></svg>';
@@ -31,6 +33,49 @@ const SAMPLE_CLIENT_LINKS = [
   { key: "shadowrocket", name: "Shadowrocket", href: "shadowrocket://add/sub://example" },
   { key: "singbox", name: "Sing-Box", href: "sing-box://import-remote-profile?url=https%3A%2F%2Fsub.example.test%2Fsub%2Ftok123" },
 ];
+
+const SAMPLE_POOL_SHOWCASE: PublicPoolShowcase = {
+  ok: true,
+  pool_reachable: true,
+  generated_at: "2026-12-16T12:00:00Z",
+  pool_health: {
+    total_nodes: 1200,
+    healthy_nodes: 1080,
+    degraded_nodes: 45,
+    health_rate_pct: 90,
+  },
+  share_export: {
+    count: 100,
+    limit: 100,
+    qualified: 420,
+    eligible: 1080,
+    region_count: 8,
+    regions: [
+      { code: "hk", label: "香港", count: 24 },
+      { code: "jp", label: "日本", count: 22 },
+      { code: "sg", label: "新加坡", count: 18 },
+      { code: "us", label: "美国", count: 16 },
+    ],
+  },
+  region_count: 14,
+  avg_latency_ms: 58.4,
+  regions: [
+    { code: "hk", label: "香港", total: 320, healthy: 304, health_rate_pct: 95, avg_latency_ms: 36.2 },
+    { code: "jp", label: "日本", total: 280, healthy: 252, health_rate_pct: 90, avg_latency_ms: 52.8 },
+    { code: "sg", label: "新加坡", total: 210, healthy: 189, health_rate_pct: 90, avg_latency_ms: 48.1 },
+  ],
+  egress_mix: [
+    { key: "clash_proxy", label: "动态双栈精选", count: 1080 },
+    { key: "direct_vps", label: "自建专线直出", count: 80 },
+    { key: "residential", label: "家宽静态", count: 40 },
+  ],
+  local_sync: {
+    status: "fresh",
+    count: 100,
+    limit: 100,
+    share_node_count: 108,
+  },
+};
 
 function mockClipboard() {
   const writeText = vi.fn().mockResolvedValue(undefined);
@@ -90,18 +135,25 @@ describe("1. All 10 Pages Render Cleanly & Interactive Flows", () => {
       expect(screen.queryByText("进入用户中心")).not.toBeInTheDocument();
       expect(document.body.textContent).not.toMatch(/mango-share/i);
 
-      // /login & /docs CTAs + nav link + invite hint
+      // /login & /docs & /ippool CTAs + nav link + invite hint
       const loginCta = within(heroStage).getByRole("button", { name: "立即登录" });
       const docsCta = within(heroStage).getByRole("button", { name: "接入文档" });
+      const showcaseCta = within(heroStage).getByRole("button", { name: "查看实时数据看板" });
       expect(loginCta).toBeInTheDocument();
       expect(docsCta).toBeInTheDocument();
+      expect(showcaseCta).toBeInTheDocument();
       expect(document.querySelector('header a[href="/login"]')).toBeInTheDocument();
+      expect(document.querySelector('header a[href="/ippool"]')).toBeInTheDocument();
+      expect(document.querySelector('footer a[href="/ippool"]')).toBeInTheDocument();
+      expect(document.querySelectorAll('a[href="/admin"]').length).toBe(0);
       expect(screen.getByText("未获取受邀账号？联系分享者获取登录凭据。")).toBeInTheDocument();
 
       await user.click(loginCta);
       expect(assignSpy).toHaveBeenCalledWith("/login");
       await user.click(docsCta);
       expect(assignSpy).toHaveBeenCalledWith("/docs");
+      await user.click(showcaseCta);
+      expect(assignSpy).toHaveBeenCalledWith("/ippool");
 
       // Region matrix, live topology overview & client ecosystem
       const regionsSection = document.getElementById("regions") as HTMLElement;
@@ -388,6 +440,31 @@ describe("1. All 10 Pages Render Cleanly & Interactive Flows", () => {
       await user.click(screen.getByRole("button", { name: "继续自转" }));
       expect(rafSpy).toHaveBeenCalledTimes(1);
     });
+
+    it("enriches StatsBand with real poolShowcase health & latency when poolShowcase is reachable", () => {
+      render(
+        <App
+          bootstrap={{
+            ...baseLanding,
+            role: "anon",
+            poolShowcase: SAMPLE_POOL_SHOWCASE,
+          }}
+        />
+      );
+
+      const band = document.querySelector("[data-stats-band]") as HTMLElement;
+      expect(band).toBeInTheDocument();
+      expect(band).toHaveTextContent("全池健康出口");
+      expect(band).toHaveTextContent("底池容量 1200 · 健康率 90%");
+      expect(band).toHaveTextContent("Clash 精选出口 100 / 100");
+      expect(band).toHaveTextContent("全池平均探测延迟 58 ms");
+      expect(band).toHaveTextContent("Clash / Sing-Box / Surge / QX / URI");
+      expect(band).not.toHaveTextContent("款客户端");
+
+      const howItWorks = document.getElementById("how-it-works") as HTMLElement;
+      expect(howItWorks).toBeInTheDocument();
+      expect(howItWorks.className).not.toContain("mc-section-lazy");
+    });
   });
 
   describe("LoginPage", () => {
@@ -502,8 +579,15 @@ describe("1. All 10 Pages Render Cleanly & Interactive Flows", () => {
       expect(screen.getByText("成员")).toBeInTheDocument();
       expect(screen.getAllByText("状态正常").length).toBeGreaterThanOrEqual(1);
       const shortcutNav = screen.getByRole("navigation", { name: "快捷入口" });
+      expect(shortcutNav.querySelector('a[href="/ippool"]')).toBeInTheDocument();
       expect(shortcutNav.querySelector('a[href="/dashboard/usage"]')).toBeInTheDocument();
       expect(shortcutNav.querySelector('a[href="/nodes"]')).toBeInTheDocument();
+
+      // Standby showcase panel rendered cleanly when poolShowcase is absent
+      const standbyShowcase = document.querySelector("[data-showcase-standby]") as HTMLElement;
+      expect(standbyShowcase).toBeInTheDocument();
+      expect(within(standbyShowcase).getByRole("link", { name: "节点现状" })).toHaveAttribute("href", "/nodes");
+      expect(within(standbyShowcase).getByRole("link", { name: "打开数据看板" })).toHaveAttribute("href", "/ippool");
 
       // 4 StatCards + UsageMeter + ActivityRings
       expect(screen.getByText("本期用量")).toBeInTheDocument();
@@ -622,6 +706,47 @@ describe("1. All 10 Pages Render Cleanly & Interactive Flows", () => {
       expect(profileCard.querySelector(".h-24")).not.toBeInTheDocument();
       expect(profileCard.querySelector(".-mt-8")).not.toBeInTheDocument();
       expect(profileCard.innerHTML).not.toMatch(/\bh-24\b|-mt-8/);
+    });
+
+    it("renders DashboardPoolShowcasePanel with real poolShowcase metrics for member & admin shortcuts", () => {
+      const { rerender } = render(
+        <App
+          bootstrap={{
+            ...dashboardData,
+            role: "user",
+            poolShowcase: SAMPLE_POOL_SHOWCASE,
+          }}
+        />
+      );
+
+      const panel = document.querySelector("[data-dashboard-pool-showcase]") as HTMLElement;
+      expect(panel).toBeInTheDocument();
+      expect(within(panel).getByText("引擎在线")).toBeInTheDocument();
+      expect(within(panel).getByText("全局 IP-Pool 引擎")).toBeInTheDocument();
+      expect(within(panel).getByText("1080 / 1200")).toBeInTheDocument();
+      expect(within(panel).getByText("100 / 100")).toBeInTheDocument();
+      expect(within(panel).getByText("58 ms")).toBeInTheDocument();
+      expect(panel.querySelector('a[href="/ippool"]')).toBeInTheDocument();
+      expect(panel.querySelector('a[href="/admin?tab=ippool"]')).not.toBeInTheDocument();
+      expect(panel.querySelector("[data-target-gauge]")).toBeInTheDocument();
+      expect(panel.querySelector("[data-segment-breakdown]")).toBeInTheDocument();
+      // Keeps single LiquidGlass pane on DashboardPage
+      expect(document.querySelectorAll(".liquid-glass-pane").length).toBe(1);
+
+      rerender(
+        <App
+          bootstrap={{
+            ...dashboardData,
+            role: "admin",
+            user: { ...dashboardData.user, role: "admin" },
+            poolShowcase: SAMPLE_POOL_SHOWCASE,
+          }}
+        />
+      );
+      const adminPanel = document.querySelector("[data-dashboard-pool-showcase]") as HTMLElement;
+      expect(adminPanel.querySelector('a[href="/admin?tab=ippool"]')).toBeInTheDocument();
+      const shortcutNav = screen.getByRole("navigation", { name: "快捷入口" });
+      expect(shortcutNav.querySelector('a[href="/admin?tab=ippool"]')).toBeInTheDocument();
     });
   });
 
@@ -1244,17 +1369,51 @@ describe("1. All 10 Pages Render Cleanly & Interactive Flows", () => {
       ],
     };
 
-    it("renders banners, flush StatusCountTabs & search, clean .table-wrap rows, Manage SideDrawer with password masking + ConfirmDialog, IP-Pool shortcut, and Create User drawer", async () => {
+    it("renders banners, flush StatusCountTabs & search, clean .table-wrap rows, Manage SideDrawer with password masking + ConfirmDialog, IP-Pool tab switch, and Create User drawer", async () => {
       const user = userEvent.setup();
-      const assignSpy = vi.fn();
-      vi.stubGlobal("location", { ...window.location, assign: assignSpy });
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: RequestInfo | URL) => {
+          const url = String(input);
+          if (url === "/ippool/api/overview") {
+            return new Response(
+              JSON.stringify({
+                ok: true,
+                generated_at: "2026-12-16T12:00:00Z",
+                pool_reachable: false,
+                can_manage: true,
+                error: "offline in test",
+                summary: null,
+                subscriptions: null,
+                jobs: null,
+                local: {},
+              }),
+              { status: 200 }
+            );
+          }
+          return new Response(JSON.stringify({}), { status: 200 });
+        })
+      );
       render(<App bootstrap={adminData} />);
+
+      const workspaceTablist = screen.getByRole("tablist", { name: "管理工作区切换" });
+      expect(within(workspaceTablist).getByRole("tab", { name: /用户与配额管理/ })).toHaveAttribute("aria-selected", "true");
+      expect(within(workspaceTablist).getByRole("tab", { name: "IP-Pool 运维台" })).toBeInTheDocument();
+      expect(within(workspaceTablist).getByRole("tab", { name: "全站数据看板" })).toBeInTheDocument();
 
       const pageHeader = document.querySelector("[data-page-header]") as HTMLElement;
       const ipPoolShortcut = within(pageHeader).getByRole("button", { name: "IP-Pool 运维台" });
       expect(ipPoolShortcut).toBeInTheDocument();
       await user.click(ipPoolShortcut);
-      expect(assignSpy).toHaveBeenCalledWith("/ippool");
+
+      await waitFor(() => {
+        expect(within(workspaceTablist).getByRole("tab", { name: "IP-Pool 运维台" })).toHaveAttribute("aria-selected", "true");
+        expect(document.querySelector("[data-ippool-ops-workspace]")).toBeInTheDocument();
+      });
+      expect(document.querySelector('a[href="/ippool"]')).toBeInTheDocument();
+
+      await user.click(within(workspaceTablist).getByRole("tab", { name: /用户与配额管理/ }));
+      expect(within(workspaceTablist).getByRole("tab", { name: /用户与配额管理/ })).toHaveAttribute("aria-selected", "true");
 
       // Warning banners
       expect(screen.getAllByText("7 天内到期").length).toBeGreaterThanOrEqual(1);
@@ -1362,6 +1521,321 @@ describe("1. All 10 Pages Render Cleanly & Interactive Flows", () => {
       expect(confirmDialog.textContent).toContain("+10 GB（调整为 110 GB）");
       expect(confirmDialog.textContent).not.toContain("++10 GB");
       expect(fetchSpy).not.toHaveBeenCalled();
+    });
+
+    it("renders MetricStrip telemetry in users tab, supports ?tab=ippool lazy workspace, and switches to showcase tab", async () => {
+      const user = userEvent.setup();
+      const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === "/ippool/api/overview") {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              generated_at: "2026-12-16T12:00:00Z",
+              pool_reachable: false,
+              can_manage: true,
+              error: "",
+              summary: null,
+              subscriptions: null,
+              jobs: null,
+              local: {},
+            }),
+            { status: 200 }
+          );
+        }
+        if (url.startsWith("/ippool/api/public/trends")) {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              generated_at: "2026-12-16T12:00:00Z",
+              hours: 24,
+              bucket_minutes: 60,
+              labels: ["00:00", "12:00"],
+              health_rate_pct: [88, 90],
+              avg_latency_ms: [60, 58],
+              summary: {
+                current_health_rate_pct: 90,
+                delta_health_rate_pct: 2,
+                current_avg_latency_ms: 58,
+                total_probes: 200,
+                ok_probes: 180,
+              },
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response(JSON.stringify({}), { status: 200 });
+      });
+      vi.stubGlobal("fetch", fetchMock);
+
+      const { unmount } = render(
+        <App bootstrap={{ ...adminData, poolShowcase: SAMPLE_POOL_SHOWCASE }} />
+      );
+
+      const telemetry = document.querySelector("[data-admin-pool-telemetry]") as HTMLElement;
+      expect(telemetry).toBeInTheDocument();
+      expect(telemetry).toHaveTextContent("1080 / 1200");
+      expect(telemetry).toHaveTextContent("58 ms");
+
+      // Switch to showcase tab
+      const workspaceTablist = screen.getByRole("tablist", { name: "管理工作区切换" });
+      await user.click(within(workspaceTablist).getByRole("tab", { name: "全站数据看板" }));
+      const board = document.querySelector("[data-pool-showcase-board]") as HTMLElement;
+      expect(board).toBeInTheDocument();
+      expect(within(board).getByText("全局 IP-Pool 实时数据看板")).toBeInTheDocument();
+
+      // Switch back and click MetricStrip to activate ippool tab
+      await user.click(within(workspaceTablist).getByRole("tab", { name: /用户与配额管理/ }));
+      await user.click(document.querySelector('[data-admin-pool-telemetry] [data-metric-index="0"]') as HTMLElement);
+      await waitFor(() => {
+        expect(document.querySelector("[data-ippool-ops-workspace]")).toBeInTheDocument();
+        expect(fetchMock).toHaveBeenCalledWith("/ippool/api/overview", expect.anything());
+      });
+      expect(screen.getByRole("tablist", { name: "IP-Pool 运维模块切换" })).toBeInTheDocument();
+      unmount();
+
+      // Supports ?tab=ippool initial query activation
+      const origSearch = window.location.search;
+      window.history.replaceState(null, "", "/admin?tab=ippool");
+      try {
+        render(<App bootstrap={{ ...adminData, poolShowcase: SAMPLE_POOL_SHOWCASE }} />);
+        await waitFor(() => {
+          expect(screen.getByRole("tab", { name: "IP-Pool 运维台" })).toHaveAttribute("aria-selected", "true");
+          expect(document.querySelector("[data-ippool-ops-workspace]")).toBeInTheDocument();
+        });
+      } finally {
+        window.history.replaceState(null, "", origSearch || "/");
+      }
+    });
+  });
+
+  describe("IpPoolPublicPage", () => {
+    it("renders anon showcase in PublicShell with TargetGauge, HealthDonutStats, BentoFeatureGrid, interactive 24h/72h/7d trends, manual refresh, and strict isolation", async () => {
+      const user = userEvent.setup();
+      const trendRequests: Array<{ url: string; signal?: AbortSignal | null }> = [];
+
+      const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.startsWith("/ippool/api/public/trends")) {
+          trendRequests.push({ url, signal: init?.signal });
+          const hours = url.includes("hours=168") ? 168 : url.includes("hours=72") ? 72 : 24;
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              generated_at: "2026-12-16T12:00:00Z",
+              hours,
+              bucket_minutes: hours === 168 ? 360 : hours === 72 ? 180 : 60,
+              labels: ["00:00", "08:00", "16:00"],
+              health_rate_pct: [88, 90, hours === 168 ? 93 : 91],
+              avg_latency_ms: [62, 59, hours === 72 ? 54 : 57],
+              summary: {
+                current_health_rate_pct: hours === 168 ? 93 : 91,
+                delta_health_rate_pct: 3.0,
+                current_avg_latency_ms: hours === 72 ? 54 : 57,
+                total_probes: 300,
+                ok_probes: 273,
+              },
+            }),
+            { status: 200 }
+          );
+        }
+        if (url === "/ippool/api/public/overview") {
+          return new Response(
+            JSON.stringify({
+              ...SAMPLE_POOL_SHOWCASE,
+              avg_latency_ms: 51.0,
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response(JSON.stringify({}), { status: 200 });
+      });
+      vi.stubGlobal("fetch", fetchMock);
+
+      render(
+        <App
+          bootstrap={{
+            page: "ippool-public",
+            role: "anon",
+            logoutCsrf: "",
+            showcase: SAMPLE_POOL_SHOWCASE,
+          }}
+        />
+      );
+
+      // PublicShell isolation: Navbar + Footer, zero SideNav, zero /clients or /admin
+      expect(document.querySelector("[data-side-nav]")).not.toBeInTheDocument();
+      expect(document.querySelector("header nav")).toBeInTheDocument();
+      expect(document.querySelector("footer")).toBeInTheDocument();
+      expect(document.querySelectorAll('a[href="/clients"]').length).toBe(0);
+      expect(document.querySelectorAll('a[href="/admin"]').length).toBe(0);
+      expect(screen.getByRole("link", { name: "登录订阅" })).toHaveAttribute("href", "/login");
+
+      // Core KPIs, 2x TargetGauge, HealthDonutStats, SegmentBreakdownBars, RankList, Regions table, BentoFeatureGrid
+      const gauges = document.querySelectorAll("[data-target-gauge]");
+      expect(gauges).toHaveLength(2);
+      expect(gauges[0].querySelector("[data-gauge-needle]")).toBeInTheDocument();
+      expect(gauges[0].querySelector("[data-gauge-value]")).toHaveTextContent("90%");
+      expect(gauges[1].querySelector("[data-gauge-value]")).toHaveTextContent("100 条");
+
+      expect(document.querySelector("[data-health-donut-stats]")).toBeInTheDocument();
+      expect(document.querySelectorAll("[data-segment-breakdown]").length).toBeGreaterThanOrEqual(2);
+      expect(document.querySelector("[data-rank-list]")).toBeInTheDocument();
+      expect(document.querySelector("[data-public-regions-table]")).toBeInTheDocument();
+      expect(document.querySelector("[data-bento-grid]")).toBeInTheDocument();
+      expect(document.body.textContent).not.toMatch(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u);
+
+      // Initial 24h trends loaded + interactive 72h / 7d switches
+      await waitFor(() => {
+        expect(trendRequests.some((r) => r.url === "/ippool/api/public/trends?hours=24")).toBe(true);
+      });
+      const healthChart = document.querySelector('[data-public-trend-chart="health"]') as HTMLElement;
+      await waitFor(() => {
+        expect(within(healthChart).getByText("91%")).toBeInTheDocument();
+      });
+
+      await user.click(within(healthChart).getByRole("tab", { name: "72h" }));
+      await waitFor(() => {
+        expect(trendRequests.some((r) => r.url === "/ippool/api/public/trends?hours=72")).toBe(true);
+      });
+      await user.click(within(healthChart).getByRole("tab", { name: "7d" }));
+      await waitFor(() => {
+        expect(trendRequests.some((r) => r.url === "/ippool/api/public/trends?hours=168")).toBe(true);
+      });
+      await waitFor(() => {
+        expect(within(healthChart).getByText("93%")).toBeInTheDocument();
+      });
+
+      // Manual refresh button calls /ippool/api/public/overview
+      await user.click(screen.getByRole("button", { name: "刷新看板" }));
+      await waitFor(() => {
+        expect(fetchMock).toHaveBeenCalledWith("/ippool/api/public/overview", expect.anything());
+      });
+    });
+
+    it("renders AppShell for authenticated member & clean offline fallback when pool_reachable is false", () => {
+      const { rerender } = render(
+        <App
+          bootstrap={{
+            page: "ippool-public",
+            role: "user",
+            logoutCsrf: "logout-csrf",
+            showcase: SAMPLE_POOL_SHOWCASE,
+          }}
+        />
+      );
+
+      expect(document.querySelector("[data-side-nav]")).toBeInTheDocument();
+      expect(screen.getByRole("link", { name: "返回用户中心" })).toHaveAttribute("href", "/dashboard");
+
+      rerender(
+        <App
+          bootstrap={{
+            page: "ippool-public",
+            role: "anon",
+            logoutCsrf: "",
+            showcase: {
+              ...SAMPLE_POOL_SHOWCASE,
+              ok: false,
+              pool_reachable: false,
+              avg_latency_ms: null,
+            },
+          }}
+        />
+      );
+
+      expect(screen.getByText("实时节点池暂未响应")).toBeInTheDocument();
+      expect(screen.getByText("节点池遥测暂处于离线状态")).toBeInTheDocument();
+      expect(document.querySelectorAll("[data-target-gauge]")).toHaveLength(0);
+    });
+
+    it("PoolShowcaseBoard fetches overview once when initialShowcase is null and neither re-fetches nor aborts manual overview refresh on trendRange switches", async () => {
+      const user = userEvent.setup();
+      let overviewCalls = 0;
+      const overviewSignals: Array<AbortSignal | null | undefined> = [];
+      let resolveManualOverview!: (resp: Response) => void;
+
+      const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === "/ippool/api/public/overview") {
+          overviewCalls += 1;
+          overviewSignals.push(init?.signal);
+          if (overviewCalls === 2) {
+            return new Promise<Response>((resolve) => {
+              resolveManualOverview = resolve;
+            });
+          }
+          return Promise.resolve(
+            new Response(JSON.stringify(SAMPLE_POOL_SHOWCASE), { status: 200 })
+          );
+        }
+        if (url.startsWith("/ippool/api/public/trends")) {
+          const hours = url.includes("hours=168") ? 168 : url.includes("hours=72") ? 72 : 24;
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                ok: true,
+                generated_at: "2026-12-16T12:00:00Z",
+                hours,
+                bucket_minutes: hours === 168 ? 360 : hours === 72 ? 180 : 60,
+                labels: ["00:00", "12:00"],
+                health_rate_pct: [88, 90],
+                avg_latency_ms: [60, 58],
+                summary: {
+                  current_health_rate_pct: 90,
+                  delta_health_rate_pct: 2,
+                  current_avg_latency_ms: 58,
+                  total_probes: 200,
+                  ok_probes: 180,
+                },
+              }),
+              { status: 200 }
+            )
+          );
+        }
+        return Promise.resolve(new Response(JSON.stringify({}), { status: 200 }));
+      });
+      vi.stubGlobal("fetch", fetchMock);
+
+      render(<PoolShowcaseBoard initialShowcase={null} role="admin" embeddedInAdmin />);
+
+      await waitFor(() => {
+        expect(overviewCalls).toBe(1);
+        expect(document.querySelector('[data-public-trend-chart="health"]')).toBeInTheDocument();
+      });
+
+      const healthChart = document.querySelector('[data-public-trend-chart="health"]') as HTMLElement;
+      await user.click(within(healthChart).getByRole("tab", { name: "72h" }));
+      await waitFor(() => {
+        expect(fetchMock).toHaveBeenCalledWith(
+          "/ippool/api/public/trends?hours=72",
+          expect.anything()
+        );
+      });
+      expect(overviewCalls).toBe(1);
+
+      // Start an in-flight manual overview refresh, then switch trendRange to 7d before it resolves
+      await user.click(screen.getByRole("button", { name: "刷新看板" }));
+      expect(overviewCalls).toBe(2);
+      expect(overviewSignals[1]?.aborted).toBe(false);
+
+      await user.click(within(healthChart).getByRole("tab", { name: "7d" }));
+      expect(overviewCalls).toBe(2);
+      expect(overviewSignals[1]?.aborted).toBe(false);
+
+      await act(async () => {
+        resolveManualOverview(
+          new Response(
+            JSON.stringify({ ...SAMPLE_POOL_SHOWCASE, avg_latency_ms: 49.0 }),
+            { status: 200 }
+          )
+        );
+      });
+
+      await waitFor(() => {
+        expect(screen.getByText("49 ms")).toBeInTheDocument();
+      });
+      expect(overviewCalls).toBe(2);
     });
   });
 

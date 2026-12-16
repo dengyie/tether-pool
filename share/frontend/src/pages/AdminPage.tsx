@@ -1,8 +1,10 @@
-import React, { useMemo, useRef, useState } from "react";
+import React, { Suspense, useMemo, useRef, useState } from "react";
 import { AppShell } from "../layout/AppShell";
 import { PageHeader, type PageHeaderAction } from "../components/awesome-ui/PageHeader";
 import { AlertBanner } from "../components/awesome-ui/AlertBanner";
 import { StatCard } from "../components/awesome-ui/StatCard";
+import { MetricStrip } from "../components/awesome-ui/MetricStrip";
+import { Tabs, type TabItem } from "../components/awesome-ui/Tabs";
 import StatusCountTabs, { type StatusCountTab } from "../components/awesome-ui/StatusCountTabs";
 import { FilterToolbar, type FilterChip } from "../components/awesome-ui/FilterToolbar";
 import { Tag, type TagTone } from "../components/awesome-ui/Tag";
@@ -13,11 +15,25 @@ import { FormField } from "../components/awesome-ui/FormField";
 import { ConfirmDialog } from "../components/awesome-ui/ConfirmDialog";
 import { EmptyState } from "../components/awesome-ui/EmptyState";
 import { UiIcon } from "../components/awesome-ui/UiIcon";
+import { PoolShowcaseBoard } from "../components/showcase/PoolShowcaseBoard";
 import { fmtBytes, fmtDate, fmtTs } from "../lib/format";
 import type { AdminUserRow, PageBootstrap } from "../types/bootstrap";
 
+const LazyIpPoolOpsWorkspace = React.lazy(() => import("../components/ippool/IpPoolOpsWorkspace"));
+
 export interface AdminPageProps {
   data: Extract<PageBootstrap, { page: "admin" }>;
+}
+
+type AdminWorkspaceTab = "users" | "ippool" | "showcase";
+
+function readInitialAdminTab(): AdminWorkspaceTab {
+  if (typeof window === "undefined") return "users";
+  const qTab = new URLSearchParams(window.location.search).get("tab")?.trim();
+  if (qTab === "ippool" || qTab === "showcase" || qTab === "users") return qTab;
+  const hash = (window.location.hash || "").replace(/^#/, "").trim();
+  if (hash === "ippool" || hash === "showcase" || hash === "users") return hash;
+  return "users";
 }
 
 type StatusBucket = "all" | "active" | "warning" | "disabled";
@@ -245,6 +261,7 @@ function getQuotaMetrics(u: AdminUserRow) {
 }
 
 export const AdminPage: React.FC<AdminPageProps> = ({ data }) => {
+  const [adminTab, setAdminTab] = useState<AdminWorkspaceTab>(() => readInitialAdminTab());
   const [query, setQuery] = useState<string>(data.q || "");
   const [statusFilter, setStatusFilter] = useState<StatusBucket>("all");
   const [page, setPage] = useState<number>(1);
@@ -369,7 +386,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({ data }) => {
 
   const handleHeaderAction = (action: PageHeaderAction) => {
     if (action.id === "open-ippool" || action.label === "IP-Pool 运维台") {
-      window.location.assign("/ippool");
+      setAdminTab("ippool");
       return;
     }
     if (action.id === "audit-log" || action.label === "审计流水") {
@@ -448,16 +465,39 @@ export const AdminPage: React.FC<AdminPageProps> = ({ data }) => {
   const managedStatus = managedUser ? classifyUserStatus(managedUser, nowSec) : null;
   const managedQuota = managedUser ? getQuotaMetrics(managedUser) : null;
 
+  const adminTabs = useMemo<TabItem[]>(
+    () => [
+      { id: "users", label: "用户与配额管理", icon: "users", badge: data.totalCount },
+      { id: "ippool", label: "IP-Pool 运维台", icon: "layers" },
+      { id: "showcase", label: "全站数据看板", icon: "activity" },
+    ],
+    [data.totalCount]
+  );
+
+  const poolShowcase = data.poolShowcase;
+
   return (
     <AppShell role={data.role} active="admin" logoutCsrf={data.logoutCsrf}>
       <div className="space-y-6">
         <PageHeader
-          title="用户与配额管理"
-          description="受邀成员账号管理、月度流量配额控制、到期续期与订阅链接重置。"
+          title="统一管理中心"
+          description="受邀成员账号配额控制、IP-Pool 出口池运维调度与全站脱敏数据看板。"
           actions={headerActions}
           onAction={handleHeaderAction}
         />
 
+        <div className="overflow-x-auto pb-0.5">
+          <Tabs
+            variant="pills"
+            ariaLabel="管理工作区切换"
+            tabs={adminTabs}
+            activeId={adminTab}
+            onChange={(id) => setAdminTab(id as AdminWorkspaceTab)}
+          />
+        </div>
+
+        {adminTab === "users" ? (
+          <div id="panel-users" role="tabpanel" aria-labelledby="tab-users" className="space-y-6">
         {(data.expiring.length > 0 || data.nearQuota.length > 0 || data.msg || data.err) && (
           <div className="space-y-3">
             {data.expiring.length > 0 && (
@@ -505,6 +545,57 @@ export const AdminPage: React.FC<AdminPageProps> = ({ data }) => {
             className="mc-glass-card !border-[var(--line)] !bg-[var(--paper-raised)]"
           />
         </div>
+
+        {poolShowcase ? (
+          <div data-admin-pool-telemetry>
+            <MetricStrip
+              metrics={
+                poolShowcase.pool_reachable
+                  ? [
+                      {
+                        label: "IP-Pool 健康出口",
+                        value: `${poolShowcase.pool_health.healthy_nodes} / ${poolShowcase.pool_health.total_nodes}`,
+                        deltaLabel: `健康率 ${Math.round(poolShowcase.pool_health.health_rate_pct)}%`,
+                        icon: "activity",
+                      },
+                      {
+                        label: "Clash 精选共享",
+                        value: `${poolShowcase.share_export.count} / ${poolShowcase.share_export.limit}`,
+                        deltaLabel: `合格 ${poolShowcase.share_export.qualified}`,
+                        icon: "layers",
+                      },
+                      {
+                        label: "覆盖地区",
+                        value: `${poolShowcase.region_count} 地区`,
+                        icon: "globe",
+                      },
+                      {
+                        label: "全池平均延迟",
+                        value:
+                          poolShowcase.avg_latency_ms != null
+                            ? `${Math.round(poolShowcase.avg_latency_ms)} ms`
+                            : "—",
+                        icon: "zap",
+                      },
+                    ]
+                  : [
+                      {
+                        label: "IP-Pool 控制面",
+                        value: "暂不可达",
+                        deltaLabel: "点击进入运维台排查",
+                        icon: "alert-triangle",
+                      },
+                      {
+                        label: "本地同步缓存",
+                        value: `${poolShowcase.local_sync.count} / ${poolShowcase.local_sync.limit}`,
+                        icon: "refresh",
+                      },
+                    ]
+              }
+              onMetricClick={() => setAdminTab("ippool")}
+            />
+          </div>
+        ) : null}
 
         <div>
           <StatusCountTabs
@@ -733,6 +824,36 @@ export const AdminPage: React.FC<AdminPageProps> = ({ data }) => {
           ]}
           className="mc-glass !border-[var(--line)] !bg-[var(--paper-raised)]"
         />
+          </div>
+        ) : null}
+
+        {adminTab === "ippool" ? (
+          <div id="panel-ippool" role="tabpanel" aria-labelledby="tab-ippool">
+            <Suspense
+              fallback={
+                <div
+                  data-ippool-suspense
+                  className="flex items-center gap-3 rounded-2xl border border-[var(--line)] bg-[var(--surface)] mc-glass p-6 text-sm text-[var(--ink-2)] shadow-[var(--shadow)]"
+                >
+                  <UiIcon name="loader" size={18} className="animate-spin text-[var(--accent)]" />
+                  <span>正在按需加载 IP-Pool 运维台工作区…</span>
+                </div>
+              }
+            >
+              <LazyIpPoolOpsWorkspace csrf={data.csrf} embedded />
+            </Suspense>
+          </div>
+        ) : null}
+
+        {adminTab === "showcase" ? (
+          <div id="panel-showcase" role="tabpanel" aria-labelledby="tab-showcase">
+            <PoolShowcaseBoard
+              initialShowcase={poolShowcase ?? null}
+              role={data.role}
+              embeddedInAdmin
+            />
+          </div>
+        ) : null}
       </div>
 
       {/* Hidden programmatic POST form for confirmed actions */}

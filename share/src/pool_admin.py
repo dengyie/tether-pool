@@ -8,10 +8,12 @@ Security boundary:
 
 from __future__ import annotations
 
+import copy
 import json
 import math
 import os
 import re
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -31,6 +33,49 @@ except ImportError:  # top-level import (`sys.path` includes `src/`)
 
 _MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 _URL_REDACT_RE = re.compile(r"https?://[^\s'\"<>),]+", re.I)
+
+_PUBLIC_CACHE_LOCK = threading.Lock()
+_PUBLIC_SHOWCASE_TTL_S = 30.0
+_PUBLIC_SHOWCASE_NEG_TTL_S = 5.0
+_PUBLIC_TRENDS_TTL_S = 60.0
+_PUBLIC_CACHE_MAX_ENTRIES = 32
+_PUBLIC_SHOWCASE_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+_PUBLIC_TRENDS_CACHE: Dict[Tuple[str, int], Tuple[float, Dict[str, Any]]] = {}
+_PUBLIC_TREND_BUCKET_MAP: Dict[int, int] = {24: 60, 72: 180, 168: 360}
+_PUBLIC_EXCLUDED_REGIONS = frozenset({"cn", "china"})
+
+_PUBLIC_REGION_LABELS: Dict[str, str] = {
+    "hk": "香港",
+    "jp": "日本",
+    "sg": "新加坡",
+    "us": "美国",
+    "us-w": "美西",
+    "us-e": "美东",
+    "tw": "台湾",
+    "kr": "韩国",
+    "gb": "英国",
+    "uk": "英国",
+    "de": "德国",
+    "fr": "法国",
+    "nl": "荷兰",
+    "ca": "加拿大",
+    "au": "澳大利亚",
+    "eu": "欧洲",
+    "it": "意大利",
+    "in": "印度",
+    "br": "巴西",
+    "tr": "土耳其",
+    "misc": "其他地区",
+    "global": "全球",
+}
+
+_PUBLIC_EGRESS_LABELS: Dict[str, str] = {
+    "clash_proxy": "高速代理节点",
+    "warp_ipv6": "双栈云端出口",
+    "direct": "直连骨干出口",
+    "direct_vps": "直连骨干出口",
+    "residential": "原生住宅出口",
+}
 
 _POOL_TO_SHARE_HEALTH = {
     "healthy": "alive",
@@ -1063,3 +1108,396 @@ def release_quarantine(
         token=conf.admin_token,
         body={},
     )
+
+
+def clear_public_showcase_cache() -> None:
+    """Clear in-memory public showcase and trends TTL caches (for deterministic tests)."""
+    with _PUBLIC_CACHE_LOCK:
+        _PUBLIC_SHOWCASE_CACHE.clear()
+        _PUBLIC_TRENDS_CACHE.clear()
+
+
+def _is_public_excluded_region(code: str) -> bool:
+    norm = str(code or "").strip().lower()
+    return norm in _PUBLIC_EXCLUDED_REGIONS or norm.startswith(("cn-", "cn_", "zh-cn", "zh_cn"))
+
+
+def _public_region_label(code: str) -> str:
+    norm = str(code or "").strip().lower()
+    if not norm:
+        return "其他地区"
+    if norm in _PUBLIC_REGION_LABELS:
+        return _PUBLIC_REGION_LABELS[norm]
+    if norm == "us-west":
+        return "美西"
+    if norm == "us-east":
+        return "美东"
+    if norm == "us-central":
+        return "美国"
+    return norm.upper() if len(norm) <= 6 and norm.isascii() else "其他地区"
+
+
+def _normalize_public_trend_hours(hours: Any) -> Tuple[int, int]:
+    h = _safe_int(hours, 24)
+    if h <= 24:
+        norm_h = 24
+    elif h <= 72:
+        norm_h = 72
+    else:
+        norm_h = 168
+    return norm_h, _PUBLIC_TREND_BUCKET_MAP[norm_h]
+
+
+def _public_local_sync(state: Any, share_limit: int) -> Dict[str, Any]:
+    pf_raw = state.pool_feed_status() if (state is not None and hasattr(state, "pool_feed_status")) else {}
+    pf = pf_raw if isinstance(pf_raw, dict) else {}
+    raw_share_count = state.effective_node_count() if (state is not None and hasattr(state, "effective_node_count")) else 0
+    return {
+        "status": str(pf.get("status") or "disabled").strip()[:32] or "disabled",
+        "count": max(0, _safe_int(pf.get("count"), 0)),
+        "limit": max(0, _safe_int(pf.get("limit"), share_limit)),
+        "share_node_count": max(0, _safe_int(raw_share_count, 0)),
+    }
+
+
+def _aggregate_public_egress(raw_egress: Any) -> List[Dict[str, Any]]:
+    if not isinstance(raw_egress, dict):
+        return []
+    agg: Dict[str, Tuple[str, int]] = {}
+    for raw_key, raw_cnt in raw_egress.items():
+        cnt = max(0, _safe_int(raw_cnt, 0))
+        if cnt <= 0:
+            continue
+        norm_key = str(raw_key or "").strip().lower()
+        if norm_key in _PUBLIC_EGRESS_LABELS:
+            label = _PUBLIC_EGRESS_LABELS[norm_key]
+            canon_key = "direct" if norm_key == "direct_vps" else norm_key
+        else:
+            label = "其他可用出口"
+            canon_key = "other"
+        prev_label, prev_cnt = agg.get(canon_key, (label, 0))
+        agg[canon_key] = (prev_label, prev_cnt + cnt)
+    return [
+        {"key": k, "label": lbl, "count": cnt}
+        for k, (lbl, cnt) in sorted(
+            agg.items(),
+            key=lambda item: (-item[1][1], item[0] == "other", item[0]),
+        )
+    ]
+
+
+def _public_cache_get(cache: Dict[Any, Tuple[float, Dict[str, Any]]], key: Any) -> Optional[Dict[str, Any]]:
+    now_m = time.monotonic()
+    with _PUBLIC_CACHE_LOCK:
+        entry = cache.get(key)
+        if entry is not None and now_m < entry[0]:
+            return copy.deepcopy(entry[1])
+    return None
+
+
+def _public_cache_set(
+    cache: Dict[Any, Tuple[float, Dict[str, Any]]],
+    key: Any,
+    payload: Dict[str, Any],
+    ttl_s: float,
+) -> None:
+    now_m = time.monotonic()
+    with _PUBLIC_CACHE_LOCK:
+        if len(cache) >= _PUBLIC_CACHE_MAX_ENTRIES and key not in cache:
+            expired = [k for k, (exp, _) in cache.items() if now_m >= exp]
+            for k in expired:
+                cache.pop(k, None)
+            if len(cache) >= _PUBLIC_CACHE_MAX_ENTRIES:
+                oldest = min(cache.items(), key=lambda kv: kv[1][0])[0]
+                cache.pop(oldest, None)
+        cache[key] = (now_m + ttl_s, copy.deepcopy(payload))
+
+
+def _build_public_showcase_from_summary(
+    summary_data: Dict[str, Any],
+    *,
+    share_limit: int,
+    now_iso: str,
+) -> Dict[str, Any]:
+    raw_ph = summary_data.get("pool_health")
+    ph_dict = raw_ph if isinstance(raw_ph, dict) else {}
+    by_st = ph_dict.get("by_status")
+    st_dict = by_st if isinstance(by_st, dict) else {}
+    total_nodes = max(0, _safe_int(ph_dict.get("total_nodes"), 0))
+    healthy_nodes = max(0, _safe_int(st_dict.get("healthy"), 0))
+    degraded_nodes = max(0, _safe_int(st_dict.get("degraded"), 0)) + max(
+        0, _safe_int(st_dict.get("half_open"), 0)
+    )
+    health_rate_pct = round(healthy_nodes / total_nodes * 100.0, 1) if total_nodes > 0 else 0.0
+
+    raw_se = summary_data.get("share_export")
+    se_dict = raw_se if isinstance(raw_se, dict) else {}
+    export_region_counts: Dict[str, int] = {}
+    raw_se_regions = se_dict.get("regions")
+    if isinstance(raw_se_regions, dict):
+        for r_code, r_cnt in raw_se_regions.items():
+            code = str(r_code or "").strip().lower()
+            if not code or _is_public_excluded_region(code):
+                continue
+            cnt = max(0, _safe_int(r_cnt, 0))
+            if cnt > 0:
+                export_region_counts[code] = export_region_counts.get(code, 0) + cnt
+    export_regions_sorted = [
+        {"code": code, "label": _public_region_label(code), "count": cnt}
+        for code, cnt in sorted(
+            export_region_counts.items(),
+            key=lambda item: (-item[1], item[0]),
+        )
+    ]
+
+    raw_regions = summary_data.get("regions")
+    region_rows: List[Dict[str, Any]] = []
+    healthy_region_count = 0
+    weighted_lat_sum = 0.0
+    weighted_lat_weight = 0
+    if isinstance(raw_regions, dict):
+        merged_regions: Dict[str, Dict[str, Any]] = {}
+        for r_code, r_info in raw_regions.items():
+            if not isinstance(r_info, dict):
+                continue
+            code = str(r_code or "").strip().lower()
+            if not code or _is_public_excluded_region(code):
+                continue
+            r_total = max(0, _safe_int(r_info.get("total"), 0))
+            if r_total <= 0:
+                continue
+            r_healthy = max(0, _safe_int(r_info.get("healthy"), 0))
+            lat_raw = _safe_float(r_info.get("avg_latency_ms"), None)
+            r_lat = round(lat_raw, 1) if (lat_raw is not None and lat_raw >= 0.0) else None
+            if code not in merged_regions:
+                merged_regions[code] = {
+                    "total": r_total,
+                    "healthy": r_healthy,
+                    "_lat_sum": (r_lat * r_healthy) if (r_lat is not None and r_healthy > 0) else 0.0,
+                    "_lat_w": r_healthy if (r_lat is not None and r_healthy > 0) else 0,
+                    "_exact_lat": r_lat,
+                    "_collisions": 0,
+                }
+            else:
+                m = merged_regions[code]
+                m["total"] += r_total
+                m["healthy"] += r_healthy
+                m["_collisions"] += 1
+                if r_lat is not None and r_healthy > 0:
+                    m["_lat_sum"] += r_lat * r_healthy
+                    m["_lat_w"] += r_healthy
+        for code, m in merged_regions.items():
+            r_total = m["total"]
+            r_healthy = m["healthy"]
+            if m["_collisions"] == 0:
+                r_lat = m["_exact_lat"]
+            elif m["_lat_w"] > 0:
+                r_lat = round(m["_lat_sum"] / m["_lat_w"], 1)
+            else:
+                r_lat = m["_exact_lat"]
+            if r_healthy > 0:
+                healthy_region_count += 1
+                if r_lat is not None:
+                    weighted_lat_sum += r_lat * r_healthy
+                    weighted_lat_weight += r_healthy
+            region_rows.append({
+                "code": code,
+                "label": _public_region_label(code),
+                "total": r_total,
+                "healthy": r_healthy,
+                "health_rate_pct": round(r_healthy / r_total * 100.0, 1) if r_total > 0 else 0.0,
+                "avg_latency_ms": r_lat,
+            })
+
+    region_rows.sort(
+        key=lambda item: (
+            -item["healthy"],
+            item["avg_latency_ms"] is None,
+            item["avg_latency_ms"] if item["avg_latency_ms"] is not None else 999999.0,
+            item["code"],
+        )
+    )
+    avg_latency_ms = int(round(weighted_lat_sum / weighted_lat_weight)) if weighted_lat_weight > 0 else None
+
+    return {
+        "ok": True,
+        "pool_reachable": True,
+        "generated_at": str(summary_data.get("generated_at") or now_iso)[:64],
+        "pool_health": {
+            "total_nodes": total_nodes,
+            "healthy_nodes": healthy_nodes,
+            "degraded_nodes": degraded_nodes,
+            "health_rate_pct": health_rate_pct,
+        },
+        "share_export": {
+            "count": max(0, _safe_int(se_dict.get("count"), 0)),
+            "limit": max(0, _safe_int(se_dict.get("limit"), share_limit)),
+            "qualified": max(0, _safe_int(se_dict.get("qualified"), 0)),
+            "eligible": max(0, _safe_int(se_dict.get("eligible"), 0)),
+            "region_count": len(export_regions_sorted),
+            "regions": export_regions_sorted[:12],
+        },
+        "regions": region_rows[:16],
+        "region_count": healthy_region_count,
+        "avg_latency_ms": avg_latency_ms,
+        "egress_mix": _aggregate_public_egress(summary_data.get("egress_types")),
+    }
+
+
+def fetch_public_pool_showcase(
+    state: Any,
+    cfg: Optional[PoolAdminConfig] = None,
+    *,
+    force: bool = False,
+) -> Dict[str, Any]:
+    """Return strictly allowlisted public-safe IP-Pool showcase telemetry with 30s TTL cache.
+
+    Uses a 5.0s short negative cache when upstream ip-pool-core is unreachable to protect
+    loopback during transient restarts while permitting quick recovery (and deterministic
+    unit testing via ``clear_public_showcase_cache()``). Never calls ``/v1/subscriptions``
+    or leaks internal/admin fields.
+    """
+    conf = cfg or load_config()
+    pf_cfg = pool_feed.load_config()
+    share_limit = max(1, min(200, _safe_int(pf_cfg.limit, 100)))
+    share_min_score = max(0, min(100, _safe_int(pf_cfg.min_score, 65)))
+    local_sync = _public_local_sync(state, share_limit)
+
+    if not force:
+        cached = _public_cache_get(_PUBLIC_SHOWCASE_CACHE, conf.api_base)
+        if cached is not None:
+            cached["local_sync"] = local_sync
+            return cached
+
+    now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    summary_code, summary_data = _pool_request(
+        conf,
+        "GET",
+        f"/v1/observability/summary?include_events=false&share_limit={share_limit}&share_min_score={share_min_score}",
+        token=conf.read_token,
+        timeout=2.5,
+    )
+    pool_reachable = (
+        summary_code == 200
+        and isinstance(summary_data, dict)
+        and isinstance(summary_data.get("pool_health"), dict)
+    )
+    if pool_reachable:
+        upstream_payload = _build_public_showcase_from_summary(
+            summary_data,
+            share_limit=share_limit,
+            now_iso=now_iso,
+        )
+        _public_cache_set(_PUBLIC_SHOWCASE_CACHE, conf.api_base, upstream_payload, _PUBLIC_SHOWCASE_TTL_S)
+    else:
+        upstream_payload = {
+            "ok": False,
+            "pool_reachable": False,
+            "generated_at": now_iso,
+            "pool_health": {
+                "total_nodes": 0,
+                "healthy_nodes": 0,
+                "degraded_nodes": 0,
+                "health_rate_pct": 0.0,
+            },
+            "share_export": {
+                "count": 0,
+                "limit": share_limit,
+                "qualified": 0,
+                "eligible": 0,
+                "region_count": 0,
+                "regions": [],
+            },
+            "regions": [],
+            "region_count": 0,
+            "avg_latency_ms": None,
+            "egress_mix": [],
+        }
+        _public_cache_set(_PUBLIC_SHOWCASE_CACHE, conf.api_base, upstream_payload, _PUBLIC_SHOWCASE_NEG_TTL_S)
+
+    return {**upstream_payload, "local_sync": local_sync}
+
+
+def fetch_public_trends(
+    hours: int = 24,
+    cfg: Optional[PoolAdminConfig] = None,
+    *,
+    force: bool = False,
+) -> Tuple[int, Dict[str, Any]]:
+    """Return strictly allowlisted public health & latency trends with 60s TTL cache."""
+    conf = cfg or load_config()
+    norm_h, norm_b = _normalize_public_trend_hours(hours)
+    cache_key = (conf.api_base, norm_h)
+
+    if not force:
+        cached = _public_cache_get(_PUBLIC_TRENDS_CACHE, cache_key)
+        if cached is not None:
+            return 200, cached
+
+    code, payload = _pool_request(
+        conf,
+        "GET",
+        f"/v1/observability/trends?hours={norm_h}&bucket_minutes={norm_b}",
+        token=conf.read_token,
+        timeout=5.0,
+    )
+    if code != 200 or not isinstance(payload, dict):
+        return (code if code != 200 else 502), {
+            "ok": False,
+            "error": "trends temporarily unavailable",
+        }
+
+    now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    raw_labels = payload.get("labels")
+    labels = [str(item)[:32] for item in raw_labels] if isinstance(raw_labels, list) else []
+
+    raw_health_list = payload.get("health_rate_pct")
+    health_rate_pct: List[float] = []
+    if isinstance(raw_health_list, list):
+        for item in raw_health_list:
+            val = _safe_float(item, 0.0)
+            health_rate_pct.append(round(val if val is not None else 0.0, 1))
+
+    raw_lat_list = payload.get("avg_latency_ms")
+    avg_latency_ms: List[Optional[float]] = []
+    if isinstance(raw_lat_list, list):
+        for item in raw_lat_list:
+            val = _safe_float(item, None)
+            avg_latency_ms.append(round(val, 1) if (val is not None and val >= 0.0) else None)
+
+    raw_summary = payload.get("summary")
+    summary_dict = raw_summary if isinstance(raw_summary, dict) else {}
+    raw_probe_total = payload.get("probe_total")
+    raw_probe_ok = payload.get("probe_ok")
+    fallback_total_probes = (
+        sum(max(0, _safe_int(x, 0)) for x in raw_probe_total)
+        if isinstance(raw_probe_total, list)
+        else 0
+    )
+    fallback_ok_probes = (
+        sum(max(0, _safe_int(x, 0)) for x in raw_probe_ok)
+        if isinstance(raw_probe_ok, list)
+        else 0
+    )
+    cur_health = _safe_float(summary_dict.get("current_health_rate_pct"), None)
+    delta_health = _safe_float(summary_dict.get("delta_health_rate_pct"), None)
+    cur_lat = _safe_float(summary_dict.get("current_avg_latency_ms"), None)
+
+    out: Dict[str, Any] = {
+        "ok": True,
+        "generated_at": str(payload.get("generated_at") or now_iso)[:64],
+        "hours": norm_h,
+        "bucket_minutes": norm_b,
+        "labels": labels,
+        "health_rate_pct": health_rate_pct,
+        "avg_latency_ms": avg_latency_ms,
+        "summary": {
+            "current_health_rate_pct": round(cur_health, 1) if cur_health is not None else None,
+            "delta_health_rate_pct": round(delta_health, 1) if delta_health is not None else None,
+            "current_avg_latency_ms": round(cur_lat, 1) if (cur_lat is not None and cur_lat >= 0.0) else None,
+            "total_probes": max(0, _safe_int(summary_dict.get("total_probes"), fallback_total_probes)),
+            "ok_probes": max(0, _safe_int(summary_dict.get("ok_probes"), fallback_ok_probes)),
+        },
+    }
+    _public_cache_set(_PUBLIC_TRENDS_CACHE, cache_key, out, _PUBLIC_TRENDS_TTL_S)
+    return 200, out

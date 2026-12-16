@@ -6,29 +6,48 @@
       "_chunk-vendor-react-38b0f8ae.js"
     ]
   },
-  "_chunk-app-shared-c6c759c1.js": {
-    "file": "chunk-app-shared-c6c759c1.js",
+  "_chunk-app-shared-a3ab9a3e.js": {
+    "file": "chunk-app-shared-a3ab9a3e.js",
     "name": "app-shared",
     "imports": [
       "_chunk-vendor-react-38b0f8ae.js",
       "_chunk-ambient-backdrop-1f48b45a.js"
     ]
   },
-  "_chunk-clash-globe-06002e45.js": {
-    "file": "chunk-clash-globe-06002e45.js",
+  "_chunk-clash-globe-ab1123d5.js": {
+    "file": "chunk-clash-globe-ab1123d5.js",
     "name": "clash-globe",
     "imports": [
       "_chunk-vendor-react-38b0f8ae.js",
-      "_chunk-app-shared-c6c759c1.js"
+      "_chunk-app-shared-a3ab9a3e.js"
     ]
   },
-  "_chunk-page-dashboard-0ea6c786.js": {
-    "file": "chunk-page-dashboard-0ea6c786.js",
+  "_chunk-page-dashboard-e60a345d.js": {
+    "file": "chunk-page-dashboard-e60a345d.js",
     "name": "page-dashboard",
     "isDynamicEntry": true,
     "imports": [
       "_chunk-vendor-react-38b0f8ae.js",
-      "_chunk-app-shared-c6c759c1.js"
+      "_chunk-app-shared-a3ab9a3e.js",
+      "_chunk-pool-showcase-29d7ccc4.js"
+    ]
+  },
+  "_chunk-page-ippool-1a33a8da.js": {
+    "file": "chunk-page-ippool-1a33a8da.js",
+    "name": "page-ippool",
+    "isDynamicEntry": true,
+    "imports": [
+      "_chunk-vendor-react-38b0f8ae.js",
+      "_chunk-ambient-backdrop-1f48b45a.js",
+      "_chunk-app-shared-a3ab9a3e.js"
+    ]
+  },
+  "_chunk-pool-showcase-29d7ccc4.js": {
+    "file": "chunk-pool-showcase-29d7ccc4.js",
+    "name": "pool-showcase",
+    "imports": [
+      "_chunk-vendor-react-38b0f8ae.js",
+      "_chunk-app-shared-a3ab9a3e.js"
     ]
   },
   "_chunk-vendor-react-38b0f8ae.js": {
@@ -41,14 +60,14 @@
     "src": "src/main.tsx",
     "isEntry": true,
     "imports": [
+      "_chunk-app-shared-a3ab9a3e.js",
       "_chunk-vendor-react-38b0f8ae.js",
-      "_chunk-app-shared-c6c759c1.js",
       "_chunk-ambient-backdrop-1f48b45a.js"
     ],
     "dynamicImports": [
       "src/pages/LandingPage.tsx",
       "src/pages/LoginPage.tsx",
-      "_chunk-page-dashboard-0ea6c786.js",
+      "_chunk-page-dashboard-e60a345d.js",
       "src/pages/RevealPage.tsx",
       "src/pages/UsagePage.tsx",
       "src/pages/NodesPage.tsx",
@@ -56,118 +75,125 @@
       "src/pages/DocsPage.tsx",
       "src/pages/AdminPage.tsx",
       "src/pages/AuditPage.tsx",
-      "src/pages/IpPoolPage.tsx"
+      "_chunk-page-ippool-1a33a8da.js",
+      "src/pages/IpPoolPublicPage.tsx"
     ]
   },
   "src/pages/AdminPage.tsx": {
-    "file": "chunk-page-admin-608c23de.js",
+    "file": "chunk-page-admin-28ccf426.js",
     "name": "page-admin",
     "src": "src/pages/AdminPage.tsx",
     "isDynamicEntry": true,
     "imports": [
+      "_chunk-app-shared-a3ab9a3e.js",
       "_chunk-vendor-react-38b0f8ae.js",
-      "_chunk-app-shared-c6c759c1.js",
+      "_chunk-pool-showcase-29d7ccc4.js",
       "_chunk-ambient-backdrop-1f48b45a.js"
+    ],
+    "dynamicImports": [
+      "_chunk-page-ippool-1a33a8da.js"
     ]
   },
   "src/pages/AuditPage.tsx": {
-    "file": "chunk-page-audit-258d0a61.js",
+    "file": "chunk-page-audit-9adce6cf.js",
     "name": "page-audit",
     "src": "src/pages/AuditPage.tsx",
     "isDynamicEntry": true,
     "imports": [
       "_chunk-vendor-react-38b0f8ae.js",
-      "_chunk-app-shared-c6c759c1.js",
+      "_chunk-app-shared-a3ab9a3e.js",
       "_chunk-ambient-backdrop-1f48b45a.js"
     ]
   },
   "src/pages/ClientsPage.tsx": {
-    "file": "chunk-page-clients-7bb5996f.js",
+    "file": "chunk-page-clients-12857bab.js",
     "name": "page-clients",
     "src": "src/pages/ClientsPage.tsx",
     "isDynamicEntry": true,
     "imports": [
       "_chunk-vendor-react-38b0f8ae.js",
-      "_chunk-app-shared-c6c759c1.js",
+      "_chunk-app-shared-a3ab9a3e.js",
       "_chunk-ambient-backdrop-1f48b45a.js"
     ]
   },
   "src/pages/DocsPage.tsx": {
-    "file": "chunk-page-docs-c6b2f318.js",
+    "file": "chunk-page-docs-61adcdfc.js",
     "name": "page-docs",
     "src": "src/pages/DocsPage.tsx",
     "isDynamicEntry": true,
     "imports": [
       "_chunk-vendor-react-38b0f8ae.js",
-      "_chunk-app-shared-c6c759c1.js",
+      "_chunk-app-shared-a3ab9a3e.js",
       "_chunk-ambient-backdrop-1f48b45a.js"
     ]
   },
-  "src/pages/IpPoolPage.tsx": {
-    "file": "chunk-page-ippool-5e26f0ff.js",
-    "name": "page-ippool",
-    "src": "src/pages/IpPoolPage.tsx",
+  "src/pages/IpPoolPublicPage.tsx": {
+    "file": "chunk-page-ippool-public-fb3e6922.js",
+    "name": "page-ippool-public",
+    "src": "src/pages/IpPoolPublicPage.tsx",
     "isDynamicEntry": true,
     "imports": [
       "_chunk-vendor-react-38b0f8ae.js",
-      "_chunk-ambient-backdrop-1f48b45a.js",
-      "_chunk-app-shared-c6c759c1.js"
+      "_chunk-app-shared-a3ab9a3e.js",
+      "_chunk-pool-showcase-29d7ccc4.js",
+      "_chunk-ambient-backdrop-1f48b45a.js"
     ]
   },
   "src/pages/LandingPage.tsx": {
-    "file": "chunk-page-landing-86380f7a.js",
+    "file": "chunk-page-landing-f8435e3f.js",
     "name": "page-landing",
     "src": "src/pages/LandingPage.tsx",
     "isDynamicEntry": true,
     "imports": [
       "_chunk-vendor-react-38b0f8ae.js",
-      "_chunk-app-shared-c6c759c1.js",
-      "_chunk-clash-globe-06002e45.js",
+      "_chunk-app-shared-a3ab9a3e.js",
+      "_chunk-clash-globe-ab1123d5.js",
       "_chunk-ambient-backdrop-1f48b45a.js"
     ]
   },
   "src/pages/LoginPage.tsx": {
-    "file": "chunk-page-login-ee5e8b58.js",
+    "file": "chunk-page-login-c326eec4.js",
     "name": "page-login",
     "src": "src/pages/LoginPage.tsx",
     "isDynamicEntry": true,
     "imports": [
       "_chunk-vendor-react-38b0f8ae.js",
-      "_chunk-app-shared-c6c759c1.js",
+      "_chunk-app-shared-a3ab9a3e.js",
       "_chunk-ambient-backdrop-1f48b45a.js"
     ]
   },
   "src/pages/NodesPage.tsx": {
-    "file": "chunk-page-nodes-f4363039.js",
+    "file": "chunk-page-nodes-c2cfe7fa.js",
     "name": "page-nodes",
     "src": "src/pages/NodesPage.tsx",
     "isDynamicEntry": true,
     "imports": [
       "_chunk-vendor-react-38b0f8ae.js",
-      "_chunk-app-shared-c6c759c1.js",
+      "_chunk-app-shared-a3ab9a3e.js",
       "_chunk-ambient-backdrop-1f48b45a.js"
     ]
   },
   "src/pages/RevealPage.tsx": {
-    "file": "chunk-page-reveal-dcedfc11.js",
+    "file": "chunk-page-reveal-9cb00e1c.js",
     "name": "page-reveal",
     "src": "src/pages/RevealPage.tsx",
     "isDynamicEntry": true,
     "imports": [
       "_chunk-vendor-react-38b0f8ae.js",
-      "_chunk-app-shared-c6c759c1.js",
-      "_chunk-page-dashboard-0ea6c786.js",
-      "_chunk-ambient-backdrop-1f48b45a.js"
+      "_chunk-app-shared-a3ab9a3e.js",
+      "_chunk-page-dashboard-e60a345d.js",
+      "_chunk-ambient-backdrop-1f48b45a.js",
+      "_chunk-pool-showcase-29d7ccc4.js"
     ]
   },
   "src/pages/UsagePage.tsx": {
-    "file": "chunk-page-usage-e1070014.js",
+    "file": "chunk-page-usage-9c7e50f5.js",
     "name": "page-usage",
     "src": "src/pages/UsagePage.tsx",
     "isDynamicEntry": true,
     "imports": [
       "_chunk-vendor-react-38b0f8ae.js",
-      "_chunk-app-shared-c6c759c1.js",
+      "_chunk-app-shared-a3ab9a3e.js",
       "_chunk-ambient-backdrop-1f48b45a.js"
     ]
   },

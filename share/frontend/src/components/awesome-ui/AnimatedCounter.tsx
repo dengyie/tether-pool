@@ -36,7 +36,12 @@ export const AnimatedCounter: React.FC<AnimatedCounterProps> = ({
 
   useEffect(() => {
     const el = elRef.current;
-    if (!el || animatedRef.current) return;
+    if (!el) return;
+
+    if (animatedRef.current) {
+      setDisplayValue(target);
+      return;
+    }
 
     if (typeof IntersectionObserver === "undefined") {
       setDisplayValue(target);
@@ -54,42 +59,67 @@ export const AnimatedCounter: React.FC<AnimatedCounterProps> = ({
       return;
     }
 
+    if (typeof el.getBoundingClientRect === "function") {
+      const rect = el.getBoundingClientRect();
+      if (rect.top > (window.innerHeight || 900) + 120) {
+        animatedRef.current = true;
+        setDisplayValue(target);
+        return;
+      }
+    }
+
     let rafId = 0;
     let timeoutId: ReturnType<typeof setTimeout> | null = null;
+    let fallbackId: ReturnType<typeof setTimeout> | null = null;
+    let settled = false;
+
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      animatedRef.current = true;
+      if (fallbackId) {
+        clearTimeout(fallbackId);
+        fallbackId = null;
+      }
+      setDisplayValue(target);
+    };
+
+    const startCounting = () => {
+      if (animatedRef.current) return;
+      animatedRef.current = true;
+      timeoutId = setTimeout(() => {
+        const startTime = performance.now();
+        const range = target - start;
+
+        const tick = (now: number) => {
+          const elapsed = now - startTime;
+          const progress = Math.min(1, Math.max(0, elapsed / duration));
+          const current = Math.round(start + easeOutCubic(progress) * range);
+          setDisplayValue(current);
+
+          if (progress < 1) {
+            rafId = requestAnimationFrame(tick);
+          } else {
+            finish();
+          }
+        };
+
+        rafId = requestAnimationFrame(tick);
+      }, delay);
+    };
 
     const observer = new IntersectionObserver(
       (entries) => {
         entries.forEach((entry) => {
           if (animatedRef.current) return;
           if (entry.boundingClientRect && entry.boundingClientRect.bottom <= 0) {
-            animatedRef.current = true;
             observer.unobserve(entry.target);
-            setDisplayValue(target);
+            finish();
             return;
           }
           if (!entry.isIntersecting) return;
-          animatedRef.current = true;
           observer.unobserve(entry.target);
-
-          timeoutId = setTimeout(() => {
-            const startTime = performance.now();
-            const range = target - start;
-
-            const tick = (now: number) => {
-              const elapsed = now - startTime;
-              const progress = Math.min(1, Math.max(0, elapsed / duration));
-              const current = Math.round(start + easeOutCubic(progress) * range);
-              setDisplayValue(current);
-
-              if (progress < 1) {
-                rafId = requestAnimationFrame(tick);
-              } else {
-                setDisplayValue(target);
-              }
-            };
-
-            rafId = requestAnimationFrame(tick);
-          }, delay);
+          startCounting();
         });
       },
       { threshold: 0.05, rootMargin: "120px 0px" }
@@ -97,9 +127,19 @@ export const AnimatedCounter: React.FC<AnimatedCounterProps> = ({
 
     observer.observe(el);
 
+    fallbackId = setTimeout(() => {
+      if (!settled) {
+        observer.disconnect();
+        if (timeoutId) clearTimeout(timeoutId);
+        if (rafId) cancelAnimationFrame(rafId);
+        finish();
+      }
+    }, Math.max(500, duration + delay + 250));
+
     return () => {
       observer.disconnect();
       if (timeoutId) clearTimeout(timeoutId);
+      if (fallbackId) clearTimeout(fallbackId);
       if (rafId) cancelAnimationFrame(rafId);
     };
   }, [target, start, duration, delay]);

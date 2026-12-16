@@ -12,6 +12,7 @@ import DocsPage from "./pages/DocsPage";
 import AdminPage from "./pages/AdminPage";
 import AuditPage from "./pages/AuditPage";
 import IpPoolPage from "./pages/IpPoolPage";
+import IpPoolPublicPage from "./pages/IpPoolPublicPage";
 
 export interface AppProps {
   bootstrap: PageBootstrap;
@@ -41,6 +42,8 @@ function renderPage(bootstrap: PageBootstrap): React.ReactNode {
       return <AuditPage data={bootstrap} />;
     case "ippool":
       return <IpPoolPage data={bootstrap} />;
+    case "ippool-public":
+      return <IpPoolPublicPage data={bootstrap} />;
     default: {
       const exhaustive: never = bootstrap;
       return (

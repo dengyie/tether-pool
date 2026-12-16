@@ -3894,6 +3894,7 @@ class ClientsHttpTests(AccountHarness):
                     'chunk-clash-globe.js',
                     'chunk-page-landing.js',
                     'chunk-page-ippool.js',
+                    'chunk-page-ippool-public.js',
                 ):
                     (d / fn).write_text('// stub\n', encoding='utf-8')
                 links_land = ui_shell._page_preload_links({'page': 'landing'})
@@ -3905,11 +3906,72 @@ class ClientsHttpTests(AccountHarness):
                 self.assertNotIn('chunk-clash-globe', links_dash)
                 self.assertNotIn('chunk-page-ippool', links_dash)
 
+                links_pub = ui_shell._page_preload_links({'page': 'ippool-public'})
+                self.assertIn('/static/ui/chunk-page-ippool-public.js', links_pub)
+                self.assertNotRegex(links_pub, r'chunk-page-ippool\.js')
+                self.assertNotIn('chunk-clash-globe', links_pub)
+
+                links_adm = ui_shell._page_preload_links({'page': 'ippool'})
+                self.assertIn('/static/ui/chunk-page-ippool.js', links_adm)
+                self.assertNotIn('chunk-page-ippool-public', links_adm)
+
                 # 2) Glob hashed fallback (hashed files present without manifest.json)
                 (d / 'chunk-page-login-1122aabb.js').write_text('// hashed\n', encoding='utf-8')
+                (d / 'chunk-page-ippool-5e26f0ff.js').write_text('// hashed\n', encoding='utf-8')
+                (d / 'chunk-page-ippool-public-a1b2c3d4.js').write_text('// hashed\n', encoding='utf-8')
                 links_login = ui_shell._page_preload_links({'page': 'login'})
                 self.assertIn('/static/ui/chunk-page-login-1122aabb.js', links_login)
                 self.assertNotIn('chunk-clash-globe', links_login)
+
+                links_pub_h = ui_shell._page_preload_links({'page': 'ippool-public'})
+                self.assertIn('/static/ui/chunk-page-ippool-public-a1b2c3d4.js', links_pub_h)
+                self.assertNotIn('chunk-page-ippool-5e26f0ff.js', links_pub_h)
+
+                links_adm_h = ui_shell._page_preload_links({'page': 'ippool'})
+                self.assertIn('/static/ui/chunk-page-ippool-5e26f0ff.js', links_adm_h)
+                self.assertNotIn('chunk-page-ippool-public-a1b2c3d4.js', links_adm_h)
+
+                # 3) Manifest import prefix isolation (ippool vs ippool-public + pool-showcase allowed)
+                (d / 'chunk-pool-showcase-99887766.js').write_text('// shared\n', encoding='utf-8')
+                (d / 'manifest.json').write_text(
+                    json.dumps({
+                        '_chunk-pool-showcase-99887766.js': {
+                            'file': 'chunk-pool-showcase-99887766.js',
+                            'name': 'pool-showcase',
+                        },
+                        '_chunk-unnamed-ippool.js': {
+                            'file': 'chunk-page-ippool-5e26f0ff.js',
+                        },
+                        '_chunk-unnamed-ippool-public.js': {
+                            'file': 'chunk-page-ippool-public-a1b2c3d4.js',
+                        },
+                        'src/pages/IpPoolPublicPage.tsx': {
+                            'file': 'chunk-page-ippool-public-a1b2c3d4.js',
+                            'name': 'page-ippool-public',
+                            'imports': [
+                                '_chunk-pool-showcase-99887766.js',
+                                '_chunk-unnamed-ippool.js',
+                            ],
+                        },
+                        'src/pages/IpPoolPage.tsx': {
+                            'file': 'chunk-page-ippool-5e26f0ff.js',
+                            'name': 'page-ippool',
+                            'imports': [
+                                '_chunk-unnamed-ippool-public.js',
+                            ],
+                        },
+                    }),
+                    encoding='utf-8',
+                )
+                ui_shell._MANIFEST_CACHE = None
+                links_pub_m = ui_shell._page_preload_links({'page': 'ippool-public'})
+                self.assertIn('/static/ui/chunk-page-ippool-public-a1b2c3d4.js', links_pub_m)
+                self.assertIn('/static/ui/chunk-pool-showcase-99887766.js', links_pub_m)
+                self.assertNotIn('chunk-page-ippool-5e26f0ff.js', links_pub_m)
+
+                links_adm_m = ui_shell._page_preload_links({'page': 'ippool'})
+                self.assertIn('/static/ui/chunk-page-ippool-5e26f0ff.js', links_adm_m)
+                self.assertNotIn('chunk-page-ippool-public-a1b2c3d4.js', links_adm_m)
             finally:
                 ui_shell._STATIC_UI_DIR = old_dir
                 ui_shell._MANIFEST_CACHE = old_cache

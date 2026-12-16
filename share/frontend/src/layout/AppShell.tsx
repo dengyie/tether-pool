@@ -41,19 +41,20 @@ const ANON_ROUTES: NavRoute[] = [
 const MEMBER_ROUTES: NavRoute[] = [
   { id: "landing", label: "首页", href: "/", icon: "home", group: "导航", hint: "服务概览与地区节点" },
   { id: "dashboard", label: "用户中心", href: "/dashboard", icon: "user", group: "导航", hint: "订阅链接、配额与一键导入" },
-  { id: "nodes", label: "节点现状", href: "/nodes", icon: "activity", group: "导航", hint: "节点池实时可用性与延迟" },
+  { id: "ippool", label: "实时数据看板", href: "/ippool", icon: "activity", group: "导航", hint: "全局 IP-Pool 实时健康、延迟趋势与站点优势" },
+  { id: "nodes", label: "节点现状", href: "/nodes", icon: "globe", group: "导航", hint: "节点池实时可用性与延迟" },
   { id: "clients", label: "客户端下载", href: "/clients", icon: "download", group: "导航", hint: "各平台客户端镜像与官方包" },
   { id: "docs", label: "接入文档", href: "/docs", icon: "file-text", group: "导航", hint: "订阅格式、对齐机制与接口" },
 ];
 
 const ADMIN_ROUTES: NavRoute[] = [
-  ...MEMBER_ROUTES,
+  ...MEMBER_ROUTES.filter((r) => r.id !== "ippool"),
   { id: "admin", label: "用户管理", href: "/admin", icon: "users", group: "管理", hint: "账号配额、到期与重置" },
   { id: "audit", label: "审计流水", href: "/admin/audit", icon: "history", group: "管理", hint: "管理员操作与安全事件日志" },
   { id: "ippool", label: "IP-Pool 运维台", href: "/ippool", icon: "layers", group: "独立工作台", hint: "独立 IP 池自动维护、订阅导入与可视化" },
 ];
 
-const MOBILE_TAB_IDS_MEMBER = ["dashboard", "nodes", "clients", "docs"] as const;
+const MOBILE_TAB_IDS_MEMBER = ["dashboard", "ippool", "nodes", "clients", "docs"] as const;
 const MOBILE_TAB_IDS_ADMIN = ["dashboard", "nodes", "clients", "admin", "ippool"] as const;
 
 const MOBILE_SHORT_LABELS: Record<string, string> = {
@@ -62,7 +63,6 @@ const MOBILE_SHORT_LABELS: Record<string, string> = {
   clients: "客户端",
   docs: "文档",
   admin: "管理",
-  ippool: "IP池",
 };
 
 function getRoutesForRole(role: UserRole): NavRoute[] {
@@ -139,7 +139,12 @@ const AppShellInner: React.FC<AppShellProps> = ({
       .filter((r): r is NavRoute => Boolean(r))
       .map((r) => ({
         id: r.id,
-        label: MOBILE_SHORT_LABELS[r.id] || r.label,
+        label:
+          r.id === "ippool"
+            ? role === "admin"
+              ? "IP池"
+              : "看板"
+            : MOBILE_SHORT_LABELS[r.id] || r.label,
         icon: r.icon,
       }));
   }, [authed, role, routeMap]);
@@ -268,7 +273,7 @@ const AppShellInner: React.FC<AppShellProps> = ({
         {/* Main column */}
         <div className="min-w-0">
           {/* Mobile top bar */}
-          <header className="sticky top-0 z-20 flex items-center justify-between gap-3 border-b border-[var(--line)] bg-[var(--surface)]/76 px-4 py-3 mc-glass-chrome lg:hidden">
+          <header className="sticky top-0 z-20 flex items-center justify-between gap-3 border-b border-[var(--line)] bg-[var(--paper-solid)] px-4 py-3 shadow-xs lg:hidden">
             {renderBrand()}
             <div className="flex items-center gap-2">
               <button

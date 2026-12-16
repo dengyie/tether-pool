@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import clients
 from ui.shell import VISIBLE_BRAND, _shell
@@ -185,7 +185,8 @@ def login_page(csrf: str, error: str = '', username: str = '') -> str:
 
 
 def landing_page(node_count: int, regions: List[Dict[str, Any]],
-                 role: str = 'anon', logout_csrf: str = '') -> str:
+                 role: str = 'anon', logout_csrf: str = '',
+                 pool_showcase: Optional[Dict[str, Any]] = None) -> str:
     """Public landing: emit sanitized bootstrap payload only (no /clients or internal strings)."""
     norm_role = role if role in ('user', 'admin') else 'anon'
     safe_regions: List[Dict[str, Any]] = []
@@ -205,6 +206,7 @@ def landing_page(node_count: int, regions: List[Dict[str, Any]],
         'regions': safe_regions,
         'clients': list(_CLIENTS),
         'formatCount': 5,
+        'poolShowcase': pool_showcase,
     }
     return _shell(f'{VISIBLE_BRAND} · 受邀订阅', payload)
 

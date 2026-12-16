@@ -10,6 +10,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 
 import clients
 import node_pool
+import pool_admin
 import render_public
 import tokens as token_store
 import usage_stats
@@ -88,8 +89,13 @@ class MemberRoutesMixin:
         regions = state.landing_regions()
         tok, setc = self._csrf_pair() if user else ('', None)
         headers = self._page_headers(setc)
+        try:
+            showcase = pool_admin.fetch_public_pool_showcase(state)
+        except Exception:
+            showcase = None
         html_body = self._ctx.pages.landing_page(
-            node_count=count, regions=regions, role=role, logout_csrf=tok)
+            node_count=count, regions=regions, role=role, logout_csrf=tok,
+            pool_showcase=showcase)
         self._send(200, html_body.encode('utf-8'),
                    ctype='text/html; charset=utf-8', headers=headers)
 
@@ -215,11 +221,16 @@ class MemberRoutesMixin:
             last_used = int(last_map.get(str(fresh.get('token_id') or '')) or 0)
         except Exception:
             pass
+        try:
+            showcase = pool_admin.fetch_public_pool_showcase(self._ctx.state)
+        except Exception:
+            showcase = None
         html_body = self._ctx.pages.dashboard_page(
             fresh, tok, status_reason='' if ok else reason,
             masked_url=masked, sub_url=sub_url, sub_kind=sub_kind,
             node_count=count, last_used=last_used,
-            export_url=f'{host}{export_url}', msg=msg, err=err)
+            export_url=f'{host}{export_url}', msg=msg, err=err,
+            pool_showcase=showcase)
         self._send_authed_html(html_body, fresh, setc)
 
     def _usage_target(self, user: dict, query: dict) -> tuple:

@@ -59,7 +59,8 @@ def audit_page(entries: Iterable[Dict[str, Any]], q: str,
 def admin_page(users: Iterable[Dict[str, Any]], tokens_by_id: Dict[str, Dict[str, Any]],
                csrf: str, *, msg: str = '', err: str = '', q: str = '',
                expiring: Optional[Iterable[Dict[str, Any]]] = None,
-               near_quota: Optional[Iterable[Dict[str, Any]]] = None) -> str:
+               near_quota: Optional[Iterable[Dict[str, Any]]] = None,
+               pool_showcase: Optional[Dict[str, Any]] = None) -> str:
     tmap = tokens_by_id or {}
     user_rows = [_admin_user_row(u, tmap) for u in (users or ())]
     expiring_rows = [_admin_user_row(u, tmap) for u in (expiring or ())]
@@ -79,5 +80,6 @@ def admin_page(users: Iterable[Dict[str, Any]], tokens_by_id: Dict[str, Dict[str
         'err': str(err or ''),
         'totalCount': len(user_rows),
         'activeCount': active_n,
+        'poolShowcase': pool_showcase,
     }
     return _shell(f'{VISIBLE_BRAND} · 管理', payload)

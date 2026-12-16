@@ -1,10 +1,11 @@
-"""Isolated admin-only HTTP routes for the IP-Pool Autonomous Maintenance Console."""
+"""Public showcase and admin-only HTTP routes for the IP-Pool routes & BFF."""
 
 from __future__ import annotations
 
 import json
 import re
 import time
+from typing import Optional
 from urllib.parse import parse_qs, quote, urlsplit
 
 import pool_admin
@@ -13,7 +14,7 @@ _SUB_SLOT_ACTION_RE = re.compile(r"^/ippool/api/subscriptions/(\d+)/(probe|updat
 
 
 class IpPoolRoutesMixin:
-    """Route handlers mounted under `/ippool` and `/ippool/api/*` (strictly admin-only)."""
+    """Route handlers mounted under `/ippool` (role-aware), `/admin/pool`, and `/ippool/api/*`."""
 
     def _serve_admin_pool_redirect(self) -> None:
         user = self._current_user()
@@ -27,19 +28,32 @@ class IpPoolRoutesMixin:
 
     def _serve_ippool(self) -> None:
         user = self._current_user()
-        if user is None:
-            self._redirect("/login")
+        if user is not None and user.get("role") == "admin":
+            tok, setc = self._csrf_pair()
+            uptime_s = max(0, int(time.time() - self._ctx.started_at))
+            overview = pool_admin.fetch_overview(self._ctx.state, uptime_s=uptime_s)
+            html_body = self._ctx.pages.ippool_page(
+                tok, overview, actor=str(user.get("username") or "")
+            )
+            self._send_authed_html(html_body, user, setc)
             return
-        if user.get("role") != "admin":
-            self._redirect("/dashboard?err=" + quote("仅管理员可访问 IP-Pool 控制台"))
+        showcase = pool_admin.fetch_public_pool_showcase(self._ctx.state)
+        if user is not None:
+            tok, setc = self._csrf_pair()
+            html_body = self._ctx.pages.ippool_public_page(
+                showcase, role="user", logout_csrf=tok
+            )
+            self._send_authed_html(html_body, user, setc)
             return
-        tok, setc = self._csrf_pair()
-        uptime_s = max(0, int(time.time() - self._ctx.started_at))
-        overview = pool_admin.fetch_overview(self._ctx.state, uptime_s=uptime_s)
-        html_body = self._ctx.pages.ippool_page(
-            tok, overview, actor=str(user.get("username") or "")
+        html_body = self._ctx.pages.ippool_public_page(
+            showcase, role="anon", logout_csrf=""
         )
-        self._send_authed_html(html_body, user, setc)
+        self._send(
+            200,
+            html_body.encode("utf-8"),
+            ctype="text/html; charset=utf-8",
+            headers=self._page_headers(),
+        )
 
     def _send_json_no_store(self, status: int, payload: dict) -> None:
         self._send(
@@ -48,6 +62,39 @@ class IpPoolRoutesMixin:
             ctype="application/json; charset=utf-8",
             headers=[("Cache-Control", "no-store")],
         )
+
+    def _send_json_public(
+        self,
+        status: int,
+        payload: dict,
+        *,
+        cacheable: Optional[bool] = None,
+    ) -> None:
+        is_ok = (int(status) == 200) if cacheable is None else (int(status) == 200 and bool(cacheable))
+        cc = "public, max-age=30" if is_ok else "no-store"
+        self._send(
+            int(status),
+            json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8"),
+            ctype="application/json; charset=utf-8",
+            headers=[("Cache-Control", cc)],
+        )
+
+    def _serve_ippool_public_overview(self) -> None:
+        showcase = pool_admin.fetch_public_pool_showcase(self._ctx.state)
+        self._send_json_public(
+            200,
+            showcase,
+            cacheable=bool(showcase.get("pool_reachable")),
+        )
+
+    def _serve_ippool_public_trends(self) -> None:
+        q = parse_qs(urlsplit(self.path).query)
+        try:
+            hours = int((q.get("hours") or ["24"])[0])
+        except ValueError:
+            hours = 24
+        code, payload = pool_admin.fetch_public_trends(hours=hours)
+        self._send_json_public(code, payload)
 
     def _serve_ippool_overview(self) -> None:
         admin = self._require_admin_api()

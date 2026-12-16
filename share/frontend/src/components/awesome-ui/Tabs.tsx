@@ -22,7 +22,7 @@ export interface TabsProps {
 }
 
 const BASE_TAB =
-  "inline-flex items-center gap-1.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] disabled:cursor-not-allowed disabled:opacity-40";
+  "inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] disabled:cursor-not-allowed disabled:opacity-40";
 
 export const Tabs: React.FC<TabsProps> = ({
   tabs,
@@ -69,7 +69,7 @@ export const Tabs: React.FC<TabsProps> = ({
       aria-label={ariaLabel}
       className={
         isPills
-          ? `inline-flex items-center gap-1 rounded-xl border border-[var(--line)] bg-[var(--surface-2)] p-1 ${className}`
+          ? `inline-flex max-w-full flex-nowrap items-center gap-1 overflow-x-auto rounded-xl border border-[var(--line)] bg-[var(--surface-2)] p-1 ${className}`
           : `flex items-center gap-1 overflow-x-auto border-b border-[var(--line)] ${className}`
       }
     >

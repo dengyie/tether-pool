@@ -14,6 +14,7 @@ const PAGE_CHUNK_NAMES: Record<string, string> = {
   AdminPage: 'page-admin',
   AuditPage: 'page-audit',
   IpPoolPage: 'page-ippool',
+  IpPoolPublicPage: 'page-ippool-public',
 };
 
 export default defineConfig({
@@ -52,6 +53,9 @@ export default defineConfig({
           if (id.includes('/src/components/globe/')) {
             return 'clash-globe';
           }
+          if (id.includes('/src/components/showcase/')) {
+            return 'pool-showcase';
+          }
           if (
             id.includes('/src/components/ippool/') ||
             id.includes('/src/layout/PoolConsoleShell.') ||
@@ -60,6 +64,7 @@ export default defineConfig({
             return 'page-ippool';
           }
           if (
+            id.includes('vite/preload-helper') ||
             id.includes('/src/lib/') ||
             id.includes('/src/layout/') ||
             id.includes('/src/components/AppErrorBoundary.') ||

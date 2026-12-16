@@ -8,6 +8,7 @@ import json
 import time
 from urllib.parse import parse_qs, quote, urlsplit
 
+import pool_admin
 import tokens as token_store
 import users
 
@@ -67,9 +68,14 @@ class AdminRoutesMixin:
                 tokens_by_id[tid] = dict(t, last_used=int(last_map.get(tid) or t.get('last_used') or 0))
         except Exception:
             pass
+        try:
+            showcase = pool_admin.fetch_public_pool_showcase(self._ctx.state)
+        except Exception:
+            showcase = None
         html_body = self._ctx.pages.admin_page(
             records, tokens_by_id, tok, msg=msg, err=err,
-            q=q, expiring=expiring, near_quota=near_quota)
+            q=q, expiring=expiring, near_quota=near_quota,
+            pool_showcase=showcase)
         self._send_authed_html(html_body, user, setc)
 
     def _serve_admin_audit(self, export: bool = False) -> None:

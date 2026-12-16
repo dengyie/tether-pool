@@ -36,17 +36,20 @@ const ANON_NAV_LINKS: NavbarLink[] = [
   { id: "features", label: "特性概览", href: "#features" },
   { id: "regions", label: "覆盖地区", href: "#regions" },
   { id: "how-it-works", label: "接入流程", href: "#how-it-works" },
+  { id: "ippool", label: "实时数据看板", href: "/ippool" },
 ];
 
 const ANON_ROUTES: PublicRoute[] = [
   { id: "features", label: "特性概览", href: "#features", icon: "sparkles", group: "导航", hint: "核心特性与多端兼容" },
   { id: "regions", label: "覆盖地区", href: "#regions", icon: "globe", group: "导航", hint: "可用地区与节点分布" },
   { id: "how-it-works", label: "接入流程", href: "#how-it-works", icon: "layers", group: "导航", hint: "三步完成客户端导入" },
+  { id: "ippool", label: "实时数据看板", href: "/ippool", icon: "activity", group: "导航", hint: "全局 IP-Pool 实时健康、延迟趋势与站点优势" },
   { id: "login", label: "登录", href: "/login", icon: "log-in", group: "导航", hint: "受邀用户登录入口" },
 ];
 
 const MEMBER_NAV_LINKS: NavbarLink[] = [
   { id: "dashboard", label: "用户中心", href: "/dashboard" },
+  { id: "ippool", label: "实时数据看板", href: "/ippool" },
   { id: "nodes", label: "节点现状", href: "/nodes" },
   { id: "clients", label: "客户端下载", href: "/clients" },
   { id: "docs", label: "技术文档", href: "/docs" },
@@ -59,7 +62,8 @@ const ADMIN_NAV_LINKS: NavbarLink[] = [
 
 const MEMBER_ROUTES: PublicRoute[] = [
   { id: "dashboard", label: "用户中心", href: "/dashboard", icon: "user", group: "导航", hint: "订阅链接、配额与一键导入" },
-  { id: "nodes", label: "节点现状", href: "/nodes", icon: "activity", group: "导航", hint: "节点池实时可用性与延迟" },
+  { id: "ippool", label: "实时数据看板", href: "/ippool", icon: "activity", group: "导航", hint: "全局 IP-Pool 实时健康、延迟趋势与站点优势" },
+  { id: "nodes", label: "节点现状", href: "/nodes", icon: "globe", group: "导航", hint: "节点池实时可用性与延迟" },
   { id: "clients", label: "客户端下载", href: "/clients", icon: "download", group: "导航", hint: "各平台客户端镜像与官方包" },
   { id: "docs", label: "技术文档", href: "/docs", icon: "file-text", group: "导航", hint: "订阅格式、对齐机制与接口" },
 ];
@@ -77,6 +81,7 @@ const ANON_FOOTER_COLUMNS: FooterColumn[] = [
       { label: "特性概览", href: "#features" },
       { label: "覆盖地区", href: "#regions" },
       { label: "接入流程", href: "#how-it-works" },
+      { label: "实时数据看板", href: "/ippool" },
     ],
   },
   {
@@ -90,6 +95,7 @@ const AUTHED_FOOTER_COLUMNS: FooterColumn[] = [
     title: "控制台",
     links: [
       { label: "用户中心", href: "/dashboard" },
+      { label: "实时数据看板", href: "/ippool" },
       { label: "节点现状", href: "/nodes" },
       { label: "客户端下载", href: "/clients" },
     ],
@@ -113,21 +119,33 @@ const PublicShellInner: React.FC<PublicShellProps> = ({
 
   const authed = role === "user" || role === "admin";
   const navLinks = useMemo(() => {
-    if (role === "admin") return ADMIN_NAV_LINKS;
-    if (role === "user") return MEMBER_NAV_LINKS;
-    return ANON_NAV_LINKS;
-  }, [role]);
+    const raw =
+      role === "admin" ? ADMIN_NAV_LINKS : role === "user" ? MEMBER_NAV_LINKS : ANON_NAV_LINKS;
+    if (activeHref === "/") return raw;
+    return raw.map((link) =>
+      link.href?.startsWith("#") ? { ...link, href: `/${link.href}` } : link
+    );
+  }, [role, activeHref]);
 
   const routes = useMemo(() => {
-    if (role === "admin") return ADMIN_ROUTES;
-    if (role === "user") return MEMBER_ROUTES;
-    return ANON_ROUTES;
-  }, [role]);
+    const raw = role === "admin" ? ADMIN_ROUTES : role === "user" ? MEMBER_ROUTES : ANON_ROUTES;
+    if (activeHref === "/") return raw;
+    return raw.map((r) => (r.href.startsWith("#") ? { ...r, href: `/${r.href}` } : r));
+  }, [role, activeHref]);
 
   const resolvedFooterColumns = useMemo(() => {
     if (footerColumns) return footerColumns;
+    const normalizeCols = (cols: FooterColumn[]): FooterColumn[] =>
+      activeHref === "/"
+        ? cols
+        : cols.map((col) => ({
+            ...col,
+            links: col.links.map((l) =>
+              l.href?.startsWith("#") ? { ...l, href: `/${l.href}` } : l
+            ),
+          }));
     if (role === "admin") {
-      return [
+      return normalizeCols([
         ...AUTHED_FOOTER_COLUMNS,
         {
           title: "管理后台",
@@ -136,11 +154,11 @@ const PublicShellInner: React.FC<PublicShellProps> = ({
             { label: "审计流水", href: "/admin/audit" },
           ],
         },
-      ];
+      ]);
     }
-    if (authed) return AUTHED_FOOTER_COLUMNS;
-    return ANON_FOOTER_COLUMNS;
-  }, [authed, footerColumns, role]);
+    if (authed) return normalizeCols(AUTHED_FOOTER_COLUMNS);
+    return normalizeCols(ANON_FOOTER_COLUMNS);
+  }, [activeHref, authed, footerColumns, role]);
 
   const commandItems = useMemo<CommandItem[]>(() => {
     const base: CommandItem[] = routes.map((r) => ({

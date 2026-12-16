@@ -1,4 +1,4 @@
-import type { IpPoolBootstrap } from "./ippool";
+import type { IpPoolBootstrap, IpPoolPublicBootstrap, PublicPoolShowcase } from "./ippool";
 
 export type UserRole = "anon" | "user" | "admin";
 
@@ -181,6 +181,7 @@ export type PageBootstrap =
       regions: LandingRegion[];
       clients: string[];
       formatCount: number;
+      poolShowcase?: PublicPoolShowcase | null;
     }
   | {
       page: "login";
@@ -208,6 +209,7 @@ export type PageBootstrap =
       resetDay: number;
       msg: string;
       err: string;
+      poolShowcase?: PublicPoolShowcase | null;
     }
   | {
       page: "reveal";
@@ -237,6 +239,7 @@ export type PageBootstrap =
       };
       msg: string;
       err: string;
+      poolShowcase?: PublicPoolShowcase | null;
     }
   | {
       page: "nodes";
@@ -276,6 +279,7 @@ export type PageBootstrap =
       err: string;
       totalCount: number;
       activeCount: number;
+      poolShowcase?: PublicPoolShowcase | null;
     }
   | {
       page: "audit";
@@ -284,4 +288,5 @@ export type PageBootstrap =
       entries: AuditEntry[];
       q: string;
     }
-  | IpPoolBootstrap;
+  | IpPoolBootstrap
+  | IpPoolPublicBootstrap;

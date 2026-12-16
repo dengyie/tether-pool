@@ -209,6 +209,24 @@ def _is_chunk_allowed_for_page(chunk_name: str, page: str) -> bool:
     return True
 
 
+def _find_page_manifest_entry(manifest: Dict[str, Any], page: str) -> Optional[Dict[str, Any]]:
+    if not page or not manifest:
+        return None
+    pascal = ''.join(part.capitalize() for part in page.split('-') if part)
+    expected_src = f'src/pages/{pascal}Page.tsx'
+    page_entry = manifest.get(expected_src)
+    if isinstance(page_entry, dict):
+        return page_entry
+    for v in manifest.values():
+        if isinstance(v, dict) and v.get('name') == f'page-{page}':
+            return v
+    expected_lower = expected_src.lower()
+    for k, v in manifest.items():
+        if isinstance(k, str) and k.lower() == expected_lower and isinstance(v, dict):
+            return v
+    return None
+
+
 def _resolve_chunk_filename(chunk_name: str, manifest: Dict[str, Any], *, page: str = '') -> str | None:
     """Resolve hashed (or legacy unhashed) filename for a logical chunk name."""
     # 1) Manifest lookup by chunk `name` or `src/pages/<Pascal>Page.tsx`
@@ -218,8 +236,7 @@ def _resolve_chunk_filename(chunk_name: str, manifest: Dict[str, Any], *, page: 
             if _SAFE_UI_CHUNK_RE.match(fname) and (_STATIC_UI_DIR / fname).is_file():
                 return fname
     if page and chunk_name == f'page-{page}':
-        pascal = ''.join(part.capitalize() for part in page.split('-') if part)
-        page_entry = manifest.get(f'src/pages/{pascal}Page.tsx')
+        page_entry = _find_page_manifest_entry(manifest, page)
         if isinstance(page_entry, dict):
             fname = str(page_entry.get('file') or '')
             if _SAFE_UI_CHUNK_RE.match(fname) and (_STATIC_UI_DIR / fname).is_file():
@@ -268,14 +285,9 @@ def _page_preload_links(bootstrap_payload: Dict[str, Any]) -> str:
 
     # Also resolve safe non-isolated manifest imports of the active page entry
     if valid_page and manifest:
-        pascal = ''.join(part.capitalize() for part in page.split('-') if part)
-        page_entry = manifest.get(f'src/pages/{pascal}Page.tsx')
-        if not isinstance(page_entry, dict):
-            page_entry = next(
-                (v for v in manifest.values() if isinstance(v, dict) and v.get('name') == f'page-{page}'),
-                None,
-            )
+        page_entry = _find_page_manifest_entry(manifest, page)
         if isinstance(page_entry, dict):
+            page_file_re = re.compile(rf'^chunk-page-{re.escape(page)}(?:-[0-9a-f]+)?\.js$')
             for imp_key in page_entry.get('imports') or []:
                 imp_entry = manifest.get(imp_key)
                 if not isinstance(imp_entry, dict):
@@ -284,9 +296,9 @@ def _page_preload_links(bootstrap_payload: Dict[str, Any]) -> str:
                 if imp_name and not _is_chunk_allowed_for_page(imp_name, page):
                     continue
                 imp_file = str(imp_entry.get('file') or '')
-                if not imp_name and (
+                if (
                     (page != 'landing' and 'clash-globe' in imp_file)
-                    or (imp_file.startswith('chunk-page-') and not imp_file.startswith(f'chunk-page-{page}'))
+                    or (imp_file.startswith('chunk-page-') and not page_file_re.match(imp_file))
                 ):
                     continue
                 _add_file(imp_file)

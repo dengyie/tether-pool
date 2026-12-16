@@ -352,6 +352,15 @@ export const LandingPage: React.FC<LandingPageProps> = ({ data }) => {
                   <UiIcon name="book-open" size={15} className="text-amber-600 dark:text-amber-300" />
                   <span>接入文档</span>
                 </button>
+
+                <button
+                  type="button"
+                  onClick={() => navigateTo("/ippool")}
+                  className="inline-flex items-center gap-2 rounded-xl border border-[var(--line-2)] bg-[var(--surface)]/70 mc-glass px-5 py-2.5 text-xs font-semibold text-[var(--ink)] transition-colors hover:border-[var(--accent)] hover:bg-[var(--surface)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 sm:text-sm"
+                >
+                  <UiIcon name="activity" size={15} className="text-amber-600 dark:text-amber-300" />
+                  <span>查看实时数据看板</span>
+                </button>
               </div>
 
               {authed ? (
@@ -425,28 +434,66 @@ export const LandingPage: React.FC<LandingPageProps> = ({ data }) => {
         {/* Service KPIs Band (Strictly Real Bootstrap Metrics) */}
         <section aria-label="服务核心指标">
           <StatsBand
-            stats={[
-              {
-                value: <AnimatedCounter target={data.nodeCount} duration={900} />,
-                label: "当前分享节点",
-                note: "实时与订阅输出池保持同步",
-              },
-              {
-                value: <AnimatedCounter target={regionCount} duration={900} />,
-                label: "覆盖地区",
-                note: "按节点地区标签自动归类",
-              },
-              {
-                value: <AnimatedCounter target={data.formatCount} duration={900} />,
-                label: "订阅输出格式",
-                note: "Clash / Sing-Box / Surge / QX / URI",
-              },
-              {
-                value: <AnimatedCounter target={clientCount} duration={900} />,
-                label: "适配主流客户端",
-                note: "桌面与移动端全平台兼容",
-              },
-            ]}
+            stats={
+              data.poolShowcase?.pool_reachable
+                ? [
+                    {
+                      value: <AnimatedCounter target={data.nodeCount} duration={900} />,
+                      label: "当前分享节点",
+                      note: `Clash 精选出口 ${data.poolShowcase.share_export.count} / ${data.poolShowcase.share_export.limit} · 实时同步`,
+                    },
+                    {
+                      value: (
+                        <AnimatedCounter
+                          target={data.poolShowcase.pool_health.healthy_nodes}
+                          duration={900}
+                        />
+                      ),
+                      label: "全池健康出口",
+                      note: `底池容量 ${data.poolShowcase.pool_health.total_nodes} · 健康率 ${Math.round(data.poolShowcase.pool_health.health_rate_pct)}%`,
+                    },
+                    {
+                      value: (
+                        <AnimatedCounter
+                          target={Math.max(regionCount, data.poolShowcase.region_count)}
+                          duration={900}
+                        />
+                      ),
+                      label: "覆盖地区",
+                      note:
+                        data.poolShowcase.avg_latency_ms != null
+                          ? `全池平均探测延迟 ${Math.round(data.poolShowcase.avg_latency_ms)} ms`
+                          : "按节点地区标签自动归类",
+                    },
+                    {
+                      value: <AnimatedCounter target={data.formatCount} duration={900} />,
+                      label: "订阅输出格式",
+                      note: "Clash / Sing-Box / Surge / QX / URI",
+                    },
+                  ]
+                : [
+                    {
+                      value: <AnimatedCounter target={data.nodeCount} duration={900} />,
+                      label: "当前分享节点",
+                      note: "实时与订阅输出池保持同步",
+                    },
+                    {
+                      value: <AnimatedCounter target={regionCount} duration={900} />,
+                      label: "覆盖地区",
+                      note: "按节点地区标签自动归类",
+                    },
+                    {
+                      value: <AnimatedCounter target={data.formatCount} duration={900} />,
+                      label: "订阅输出格式",
+                      note: "Clash / Sing-Box / Surge / QX / URI",
+                    },
+                    {
+                      value: <AnimatedCounter target={clientCount} duration={900} />,
+                      label: "适配主流客户端",
+                      note: "桌面与移动端全平台兼容",
+                    },
+                  ]
+            }
           />
         </section>
 
@@ -566,7 +613,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({ data }) => {
         {/* Onboarding Stepper */}
         <section
           id="how-it-works"
-          className="mc-section-lazy scroll-mt-20 rounded-2xl border border-[var(--line)] bg-[var(--surface)]/80 mc-glass-card p-6 shadow-[var(--shadow)] sm:p-7"
+          className="scroll-mt-20 rounded-2xl border border-[var(--line)] bg-[var(--surface)]/80 mc-glass-card p-6 shadow-[var(--shadow)] sm:p-7"
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>

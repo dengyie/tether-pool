@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib
 import json
 import os
+import re
 import sys
 import tempfile
 import threading
@@ -34,9 +35,12 @@ class _NoRedir(urllib.request.HTTPRedirectHandler):
 class IpPoolConsoleTests(unittest.TestCase):
     def setUp(self) -> None:
         _ensure_paths()
+        import pool_admin
         import server as srv_mod
         import users
         import yaml
+
+        pool_admin.clear_public_showcase_cache()
 
         self._old_env = {
             k: os.environ.get(k)
@@ -82,6 +86,9 @@ class IpPoolConsoleTests(unittest.TestCase):
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
 
     def tearDown(self) -> None:
+        import pool_admin
+
+        pool_admin.clear_public_showcase_cache()
         self.httpd.shutdown()
         self.httpd.server_close()
         for k, v in self._old_env.items():
@@ -131,33 +138,128 @@ class IpPoolConsoleTests(unittest.TestCase):
     def _member_cookie(self) -> str:
         return f"{self.users_mod.SESSION_COOKIE}={self.member_tok}; {self.users_mod.CSRF_COOKIE}={self.csrf_tok}"
 
+    def _assert_no_admin_ippool_chunk(self, html_str: str) -> None:
+        self.assertNotRegex(html_str, r"chunk-page-ippool(?:-[0-9a-f]+)?\.js")
+        self.assertNotRegex(html_str, r"chunk-page-admin(?:-[0-9a-f]+)?\.js")
+
     def test_strict_anon_and_member_isolation(self):
-        # Anonymous GET /ippool & /admin/pool -> 303 /login
-        for p in ("/ippool", "/admin/pool"):
-            st, hdrs, _ = self._req(p)
-            self.assertEqual(st, 303)
-            self.assertEqual(hdrs.get("Location"), "/login")
+        import pool_admin
 
-        # Member GET /ippool & /admin/pool -> 303 /dashboard
-        for p in ("/ippool", "/admin/pool"):
-            st, hdrs, _ = self._req(p, cookie=self._member_cookie())
-            self.assertEqual(st, 303)
-            self.assertIn("/dashboard?err=", hdrs.get("Location") or "")
+        poisoned_summary = {
+            "generated_at": "2026-12-16T18:00:00Z",
+            "pool_health": {
+                "total_nodes": 50,
+                "by_status": {"healthy": 40, "degraded": 3, "half_open": 2, "dead": 5},
+            },
+            "regions": {
+                "hk": {"total": 20, "healthy": 18, "avg_latency_ms": 38.0},
+                "cn": {"total": 5, "healthy": 5, "avg_latency_ms": 10.0},
+            },
+            "egress_types": {"clash_proxy": 40, "secret_vendor_xyz": 10},
+            "share_export": {
+                "count": 18,
+                "limit": 100,
+                "eligible": 40,
+                "qualified": 30,
+                "membership_hash": "secret-hash-123",
+                "regions": {"hk": 10, "cn": 2},
+                "share_allow_nodes": ["clash-secret-allow-1"],
+                "share_deny_nodes": ["clash-secret-deny-1"],
+                "selected_nodes": [
+                    {"name": "clash-secret-node", "exit_ip": "198.51.100.77"}
+                ],
+            },
+            "bindings": {
+                "total": 12,
+                "by_service": {"cpa": 4, "grok2api": 5, "zcode-hub": 3},
+            },
+            "subscriptions": [{"slot": 48, "env_key": "SUB48_URL", "url_masked": "https://sub.secret/****"}],
+            "quarantines": {"active_nodes": 1, "by_service": {"grok2api": 1}},
+            "backbone": {"entries_total": 2},
+            "health_events": {"recent": [{"name": "clash-secret-node"}]},
+            "circuit_opens": [1, 2],
+        }
 
-        # API routes: 401 for anon, 403 for member
-        for p in ("/ippool/api/overview", "/ippool/api/nodes", "/ippool/api/jobs"):
+        def _fake_public(cfg, method, path, **kw):
+            if path.startswith("/v1/observability/summary"):
+                return 200, poisoned_summary
+            raise AssertionError(f"unexpected upstream path for public view: {path}")
+
+        with mock.patch.object(pool_admin, "_pool_request", side_effect=_fake_public):
+            # Anonymous GET /ippool -> 200 ippool-public (NO csrf, NO admin chunk, NO secrets)
+            st_anon_page, _, raw_anon = self._req("/ippool")
+            self.assertEqual(st_anon_page, 200)
+            anon_html = raw_anon.decode("utf-8")
+            m_anon = re.search(r'<script id="mc-bootstrap" type="application/json">(.*?)</script>', anon_html, re.S)
+            self.assertIsNotNone(m_anon)
+            anon_boot = json.loads(m_anon.group(1))
+            self.assertEqual(anon_boot["page"], "ippool-public")
+            self.assertEqual(anon_boot["role"], "anon")
+            self.assertEqual(anon_boot["logoutCsrf"], "")
+            self.assertNotIn("csrf", anon_boot)
+            self.assertNotIn("actor", anon_boot)
+            self.assertNotIn("overview", anon_boot)
+            self._assert_no_admin_ippool_chunk(anon_html)
+            for forbidden in (
+                "cpa", "grok2api", "zcode-hub", "SUB48_URL", "share_allow_nodes",
+                "selected_nodes", "exit_ip", "circuit_opens", "url_masked", "secret_vendor_xyz",
+            ):
+                self.assertNotIn(forbidden, anon_html)
+            self.assertFalse(any(r.get("code") == "cn" for r in anon_boot["showcase"]["regions"]))
+
+            # Member GET /ippool -> 200 ippool-public (logoutCsrf only, NO write csrf, NO admin chunk)
+            st_mem_page, _, raw_mem = self._req("/ippool", cookie=self._member_cookie())
+            self.assertEqual(st_mem_page, 200)
+            mem_html = raw_mem.decode("utf-8")
+            m_mem = re.search(r'<script id="mc-bootstrap" type="application/json">(.*?)</script>', mem_html, re.S)
+            self.assertIsNotNone(m_mem)
+            mem_boot = json.loads(m_mem.group(1))
+            self.assertEqual(mem_boot["page"], "ippool-public")
+            self.assertEqual(mem_boot["role"], "user")
+            self.assertEqual(mem_boot["logoutCsrf"], self.csrf_tok)
+            self.assertNotIn("csrf", mem_boot)
+            self.assertNotIn("actor", mem_boot)
+            self.assertNotIn("overview", mem_boot)
+            self._assert_no_admin_ippool_chunk(mem_html)
+
+        # /admin/pool remains strictly admin-only: 303 /login (anon), 303 /dashboard?err= (member)
+        st_ap_anon, hdrs_ap_anon, _ = self._req("/admin/pool")
+        self.assertEqual(st_ap_anon, 303)
+        self.assertEqual(hdrs_ap_anon.get("Location"), "/login")
+
+        st_ap_mem, hdrs_ap_mem, _ = self._req("/admin/pool", cookie=self._member_cookie())
+        self.assertEqual(st_ap_mem, 303)
+        self.assertIn("/dashboard?err=", hdrs_ap_mem.get("Location") or "")
+
+        # Admin API routes: 401 for anon, 403 for member
+        for p in (
+            "/ippool/api/overview",
+            "/ippool/api/nodes",
+            "/ippool/api/trends",
+            "/ippool/api/jobs",
+            "/ippool/api/quarantines",
+        ):
             st_anon, _, _ = self._req(p)
-            self.assertEqual(st_anon, 401)
+            self.assertEqual(st_anon, 401, p)
             st_mem, _, _ = self._req(p, cookie=self._member_cookie())
-            self.assertEqual(st_mem, 403)
+            self.assertEqual(st_mem, 403, p)
 
-        st_post_mem, _, _ = self._req(
-            "/ippool/api/subscriptions/refresh",
-            cookie=self._member_cookie(),
-            csrf=self.csrf_tok,
-            json_body={"target": "sub"},
-        )
-        self.assertEqual(st_post_mem, 403)
+        for p, body in (
+            ("/ippool/api/subscriptions/refresh", {"target": "sub"}),
+            ("/ippool/api/subscriptions/hygiene", {"dry_run": True}),
+            ("/ippool/api/nodes/share-policy", {"name": "n1", "policy": "allow"}),
+            ("/ippool/api/nodes/probe", {"name": "n1"}),
+            ("/ippool/api/pool-feed/sync", {}),
+        ):
+            st_post_anon, _, _ = self._req(p, csrf=self.csrf_tok, json_body=body)
+            self.assertEqual(st_post_anon, 401, p)
+            st_post_mem, _, _ = self._req(
+                p,
+                cookie=self._member_cookie(),
+                csrf=self.csrf_tok,
+                json_body=body,
+            )
+            self.assertEqual(st_post_mem, 403, p)
 
     def test_csrf_enforced_and_admin_page_renders_bootstrap(self):
         import pool_admin
@@ -985,6 +1087,360 @@ class IpPoolConsoleTests(unittest.TestCase):
         self.assertEqual(pool_admin._node_source_tag(["FreeBatch", "clash"]), "freebatch")
         self.assertEqual(pool_admin._node_source_tag(["ProxyA"]), "proxya")
         self.assertEqual(pool_admin._node_source_tag(["unknown"]), "other")
+
+    def test_wave6_public_showcase_trends_cache_and_poison_stripping(self):
+        import pool_admin
+
+        pool_admin.clear_public_showcase_cache()
+        calls = []
+
+        many_regions = {
+            f"r{i}": {"total": 10, "healthy": 20 - i, "avg_latency_ms": float(20 + i)}
+            for i in range(18)
+        }
+        many_regions["hk"] = {"total": 25, "healthy": 20, "avg_latency_ms": 40.0}
+        many_regions["jp"] = {"total": 10, "healthy": 10, "avg_latency_ms": 60.0}
+        many_regions["us-w"] = {"total": 5, "healthy": 0, "avg_latency_ms": 120.0}
+        many_regions["tw"] = {"total": 0, "healthy": 0, "avg_latency_ms": 0.0}
+        many_regions["cn"] = {"total": 8, "healthy": 8, "avg_latency_ms": 5.0}
+        many_regions["cn-east"] = {"total": 6, "healthy": 6, "avg_latency_ms": 9.0}
+        many_regions["cn_south"] = {"total": 4, "healthy": 4, "avg_latency_ms": 11.0}
+        many_regions["zh-cn"] = {"total": 2, "healthy": 2, "avg_latency_ms": 12.0}
+        many_regions["sg"] = {"total": 4, "healthy": 2, "avg_latency_ms": float("nan")}
+
+        export_regions = {f"r{i}": 20 - i for i in range(14)}
+        export_regions["cn"] = 99
+        export_regions["cn-east"] = 44
+        export_regions["cn_south"] = 22
+
+        summary_payload = {
+            "generated_at": "2026-12-16T18:10:00Z",
+            "pool_health": {
+                "total_nodes": 100,
+                "by_status": {
+                    "healthy": 80,
+                    "degraded": 3,
+                    "half_open": 2,
+                    "dead": 10,
+                    "disabled": 5,
+                },
+            },
+            "regions": many_regions,
+            "egress_types": {
+                "clash_proxy": 50,
+                "direct": 4,
+                "direct_vps": 6,
+                "warp_ipv6": 15,
+                "residential": 5,
+                "secret_vendor_tag": 12,
+                "zero_egress": 0,
+            },
+            "share_export": {
+                "count": 42,
+                "limit": 100,
+                "eligible": 80,
+                "qualified": 60,
+                "generation": 9,
+                "membership_hash": "hash-secret-999",
+                "regions": export_regions,
+                "share_allow_nodes": ["secret-allow-1"],
+                "share_deny_nodes": ["secret-deny-1"],
+                "selected_nodes": [
+                    {
+                        "name": "secret-node-1",
+                        "exit_ip": "203.0.113.88",
+                        "host": "10.144.144.1",
+                        "port": 10808,
+                        "vendor_name": "VendorSecret",
+                        "fault_domain": "rack-secret",
+                    }
+                ],
+            },
+            "subscriptions": [{"slot": 48, "env_key": "SUB48_URL", "url_masked": "https://vendor.example/****"}],
+            "jobs": [{"id": "job-1"}],
+            "recent_runs": [{"id": "run-1"}],
+            "usage_outbox": {"pending": 3},
+            "bindings": {"total": 25, "by_service": {"cpa": 10, "grok2api": 10, "zcode-hub": 5}},
+            "quarantines": {"active_nodes": 2, "by_service": {"grok2api": 2}},
+            "tombstones": {"total": 4},
+            "backbone": {"entries_total": 3},
+            "health_events": {"recent": [{"name": "secret-node-1"}]},
+        }
+
+        def _fake(cfg, method, path, **kw):
+            calls.append((method, path, kw.get("timeout")))
+            if path.startswith("/v1/observability/summary"):
+                return 200, summary_payload
+            if path.startswith("/v1/observability/trends"):
+                return 200, {
+                    "generated_at": "2026-12-16T18:10:00Z",
+                    "labels": ["12:00", "13:00"],
+                    "probe_total": [100, 120],
+                    "probe_ok": [90, 114],
+                    "health_rate_pct": [90.0, float("nan")],
+                    "avg_latency_ms": [44.2, float("inf")],
+                    "circuit_opens": [1, 2],
+                    "circuit_transitions": [3, 4],
+                    "summary": {
+                        "current_health_rate_pct": 95.0,
+                        "delta_health_rate_pct": float("nan"),
+                        "current_avg_latency_ms": 42.3,
+                        "total_probes": 220,
+                        "total_circuit_opens": 3,
+                        "total_circuit_transitions": 7,
+                    },
+                    "cpa": "poison",
+                    "exit_ip": "1.2.3.4",
+                    "url_masked": "https://secret/***",
+                }
+            raise AssertionError(f"forbidden upstream call: {path}")
+
+        with (
+            mock.patch.object(pool_admin, "_pool_request", side_effect=_fake),
+            mock.patch.object(
+                self.srv_mod.STATE,
+                "pool_feed_status",
+                return_value={
+                    "status": "fresh",
+                    "count": 42,
+                    "limit": 100,
+                    "error": "SECRET_PATH=/opt/secret",
+                    "contract": "c1",
+                },
+            ),
+            mock.patch.object(self.srv_mod.STATE, "effective_node_count", return_value=58),
+        ):
+            # 1) Public overview (anon & member) -> 200, public cache-control, strict allowlist
+            st1, hdr1, raw1 = self._req("/ippool/api/public/overview")
+            self.assertEqual(st1, 200)
+            self.assertEqual(hdr1.get("Cache-Control"), "public, max-age=30")
+            body1 = raw1.decode("utf-8")
+            data1 = json.loads(body1)
+            self.assertTrue(data1["ok"])
+            self.assertTrue(data1["pool_reachable"])
+            self.assertEqual(data1["pool_health"], {
+                "total_nodes": 100,
+                "healthy_nodes": 80,
+                "degraded_nodes": 5,
+                "health_rate_pct": 80.0,
+            })
+            self.assertEqual(data1["local_sync"], {
+                "status": "fresh",
+                "count": 42,
+                "limit": 100,
+                "share_node_count": 58,
+            })
+            self.assertNotIn("error", data1["local_sync"])
+            self.assertEqual(len(data1["regions"]), 16)
+            self.assertFalse(any(r["code"] in ("cn", "cn-east", "cn_south", "zh-cn") for r in data1["regions"]))
+            self.assertFalse(any(r["code"] == "tw" for r in data1["regions"]))
+            self.assertEqual(len(data1["share_export"]["regions"]), 12)
+            self.assertFalse(
+                any(r["code"] in ("cn", "cn-east", "cn_south") for r in data1["share_export"]["regions"])
+            )
+            self.assertEqual(data1["share_export"]["region_count"], 14)
+
+            # Weighted latency skips NaN (sg), zero-healthy (us-w, tw), and cn
+            expected_lat = round(
+                (40.0 * 20 + 60.0 * 10 + sum((20 + i) * (20 - i) for i in range(18)))
+                / (20 + 10 + sum(20 - i for i in range(18)))
+            )
+            self.assertEqual(data1["avg_latency_ms"], expected_lat)
+
+            # Egress mix merges direct+direct_vps and collapses secret_vendor_tag -> other
+            eg_map = {item["key"]: item for item in data1["egress_mix"]}
+            self.assertEqual(eg_map["clash_proxy"]["count"], 50)
+            self.assertEqual(eg_map["direct"]["count"], 10)
+            self.assertEqual(eg_map["direct"]["label"], "直连骨干出口")
+            self.assertEqual(eg_map["other"]["count"], 12)
+            self.assertEqual(eg_map["other"]["label"], "其他可用出口")
+
+            # Poison / secret fields completely stripped
+            for forbidden in (
+                "subscriptions", "url_masked", "SUB48_URL", "bindings", "cpa",
+                "grok2api", "zcode-hub", "quarantines", "tombstones", "backbone",
+                "health_events", "share_allow_nodes", "share_deny_nodes",
+                "selected_nodes", "membership_hash", "usage_outbox", "jobs",
+                "recent_runs", "exit_ip", "vendor_name", "fault_domain",
+                "secret_vendor_tag", "/opt/secret", "10.144.144.1",
+            ):
+                self.assertNotIn(forbidden, body1)
+
+            # 2) Cache deduplicates second call (member) -> still only 1 summary upstream call
+            st2, _, _ = self._req("/ippool/api/public/overview", cookie=self._member_cookie())
+            self.assertEqual(st2, 200)
+            summary_calls = [c for c in calls if c[1].startswith("/v1/observability/summary")]
+            self.assertEqual(len(summary_calls), 1)
+            self.assertIn("include_events=false", summary_calls[0][1])
+            self.assertEqual(summary_calls[0][2], 2.5)
+
+            # clear_public_showcase_cache resets it deterministically
+            pool_admin.clear_public_showcase_cache()
+            self._req("/ippool/api/public/overview")
+            summary_calls = [c for c in calls if c[1].startswith("/v1/observability/summary")]
+            self.assertEqual(len(summary_calls), 2)
+
+            # 3) Public trends canonicalization (24, 72, 168, 9999 -> 168), bounded cache, poison stripped
+            for req_h, exp_h, exp_b in (
+                ("24", 24, 60),
+                ("72", 72, 180),
+                ("168", 168, 360),
+                ("9999", 168, 360),
+                ("NaN", 24, 60),
+            ):
+                st_t, hdr_t, raw_t = self._req(f"/ippool/api/public/trends?hours={req_h}")
+                self.assertEqual(st_t, 200)
+                self.assertEqual(hdr_t.get("Cache-Control"), "public, max-age=30")
+                t_str = raw_t.decode("utf-8")
+                t_data = json.loads(t_str)
+                self.assertTrue(t_data["ok"])
+                self.assertEqual(t_data["hours"], exp_h)
+                self.assertEqual(t_data["bucket_minutes"], exp_b)
+                self.assertEqual(t_data["health_rate_pct"], [90.0, 0.0])
+                self.assertEqual(t_data["avg_latency_ms"], [44.2, None])
+                self.assertEqual(t_data["summary"], {
+                    "current_health_rate_pct": 95.0,
+                    "delta_health_rate_pct": None,
+                    "current_avg_latency_ms": 42.3,
+                    "total_probes": 220,
+                    "ok_probes": 204,
+                })
+                for forbidden in (
+                    "circuit_opens", "circuit_transitions",
+                    "total_circuit_opens", "total_circuit_transitions",
+                    "cpa", "exit_ip", "url_masked",
+                ):
+                    self.assertNotIn(forbidden, t_str)
+
+            # 9999 & NaN reused cached (168, 360) and (24, 60) -> only 3 upstream trend calls total!
+            trend_calls = [c for c in calls if c[1].startswith("/v1/observability/trends")]
+            self.assertEqual(len(trend_calls), 3)
+            self.assertEqual(
+                sorted(c[1] for c in trend_calls),
+                [
+                    "/v1/observability/trends?hours=168&bucket_minutes=360",
+                    "/v1/observability/trends?hours=24&bucket_minutes=60",
+                    "/v1/observability/trends?hours=72&bucket_minutes=180",
+                ],
+            )
+
+        # 4) Empty trend window preserves None on nullable summary metrics (no fake 0% / -0.0%)
+        pool_admin.clear_public_showcase_cache()
+        with mock.patch.object(
+            pool_admin,
+            "_pool_request",
+            return_value=(200, {
+                "labels": [],
+                "health_rate_pct": [],
+                "avg_latency_ms": [],
+                "summary": {},
+            }),
+        ):
+            st_empty, _, raw_empty = self._req("/ippool/api/public/trends?hours=24")
+            self.assertEqual(st_empty, 200)
+            empty_data = json.loads(raw_empty.decode("utf-8"))
+            self.assertEqual(empty_data["labels"], [])
+            self.assertEqual(empty_data["health_rate_pct"], [])
+            self.assertEqual(empty_data["avg_latency_ms"], [])
+            self.assertEqual(empty_data["summary"], {
+                "current_health_rate_pct": None,
+                "delta_health_rate_pct": None,
+                "current_avg_latency_ms": None,
+                "total_probes": 0,
+                "ok_probes": 0,
+            })
+
+    def test_wave6_public_unreachable_and_bootstrap_showcase(self):
+        import pool_admin
+
+        pool_admin.clear_public_showcase_cache()
+        calls = []
+
+        def _down(cfg, method, path, **kw):
+            calls.append(path)
+            return 502, {"error": "upstream unavailable: http://127.0.0.1:9100/secret-debug"}
+
+        with (
+            mock.patch.object(pool_admin, "_pool_request", side_effect=_down),
+            mock.patch.object(
+                self.srv_mod.STATE,
+                "pool_feed_status",
+                return_value={"status": "stale", "count": 12, "limit": 100, "error": "INTERNAL_ERR"},
+            ),
+            mock.patch.object(self.srv_mod.STATE, "effective_node_count", return_value=15),
+        ):
+            st_ov, hdr_ov, raw_ov = self._req("/ippool/api/public/overview")
+            self.assertEqual(st_ov, 200)
+            self.assertEqual(hdr_ov.get("Cache-Control"), "no-store")
+            ov_str = raw_ov.decode("utf-8")
+            ov = json.loads(ov_str)
+            self.assertFalse(ov["ok"])
+            self.assertFalse(ov["pool_reachable"])
+            self.assertEqual(ov["local_sync"], {
+                "status": "stale",
+                "count": 12,
+                "limit": 100,
+                "share_node_count": 15,
+            })
+            self.assertNotIn("secret-debug", ov_str)
+            self.assertNotIn("INTERNAL_ERR", ov_str)
+
+            # Negative cache (5s) avoids hammering upstream on immediate retry
+            self._req("/ippool/api/public/overview")
+            self.assertEqual(len([p for p in calls if "summary" in p]), 1)
+
+            # Trends failure returns non-200 with no-store and does NOT cache failure
+            st_tr, hdr_tr, raw_tr = self._req("/ippool/api/public/trends?hours=24")
+            self.assertEqual(st_tr, 502)
+            self.assertEqual(hdr_tr.get("Cache-Control"), "no-store")
+            self.assertNotIn("secret-debug", raw_tr.decode("utf-8"))
+            self._req("/ippool/api/public/trends?hours=24")
+            self.assertEqual(len([p for p in calls if "trends" in p]), 2)
+
+        # Now upstream recovers after clearing showcase cache; landing, dashboard, admin embed poolShowcase
+        pool_admin.clear_public_showcase_cache()
+        with mock.patch.object(
+            pool_admin,
+            "_pool_request",
+            return_value=(200, {
+                "pool_health": {"total_nodes": 10, "by_status": {"healthy": 9}},
+                "regions": {"hk": {"total": 10, "healthy": 9, "avg_latency_ms": 35.0}},
+                "egress_types": {"clash_proxy": 10},
+                "share_export": {"count": 5, "limit": 100, "eligible": 9, "qualified": 5, "regions": {"hk": 5}},
+                "bindings": {"by_service": {"cpa": 2}},
+            }),
+        ):
+            for path, cookie, expected_page in (
+                ("/", "", "landing"),
+                ("/dashboard", self._member_cookie(), "dashboard"),
+                ("/admin", self._admin_cookie(), "admin"),
+            ):
+                st_p, _, raw_p = self._req(path, cookie=cookie)
+                self.assertEqual(st_p, 200, path)
+                html_p = raw_p.decode("utf-8")
+                m_b = re.search(r'<script id="mc-bootstrap" type="application/json">(.*?)</script>', html_p, re.S)
+                self.assertIsNotNone(m_b, path)
+                boot = json.loads(m_b.group(1))
+                self.assertEqual(boot["page"], expected_page)
+                self.assertIsInstance(boot["poolShowcase"], dict)
+                self.assertTrue(boot["poolShowcase"]["pool_reachable"])
+                self.assertEqual(boot["poolShowcase"]["pool_health"]["healthy_nodes"], 9)
+                showcase_json = json.dumps(boot["poolShowcase"], ensure_ascii=False)
+                self.assertNotIn("cpa", showcase_json)
+                self.assertNotIn("by_service", showcase_json)
+                self.assertNotIn("by_service", html_p)
+                if expected_page in ("landing", "dashboard"):
+                    self._assert_no_admin_ippool_chunk(html_p)
+                else:
+                    preload_hrefs = re.findall(r'<link rel="modulepreload" href="([^"]+)"', html_p)
+                    self.assertFalse(
+                        any(re.search(r"chunk-page-ippool(?:-[0-9a-f]+)?\.js", href) for href in preload_hrefs),
+                        preload_hrefs,
+                    )
+
+            st_login, _, raw_login = self._req("/login")
+            self.assertEqual(st_login, 200)
+            self._assert_no_admin_ippool_chunk(raw_login.decode("utf-8"))
 
 
 if __name__ == "__main__":

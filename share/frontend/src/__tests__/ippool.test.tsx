@@ -6,6 +6,9 @@ import userEvent from "@testing-library/user-event";
 import App from "../App";
 import { AppShell } from "../layout/AppShell";
 import MetricLineChart from "../components/awesome-ui/MetricLineChart";
+import { TargetGauge } from "../components/awesome-ui/TargetGauge";
+import { Tabs } from "../components/awesome-ui/Tabs";
+import { AnimatedCounter } from "../components/awesome-ui/AnimatedCounter";
 import { HygieneDrawer, NodeInspectorDrawer } from "../components/ippool/SubscriptionDrawers";
 import type { IpPoolBootstrap, PoolManageNode, ProbeResult, SingleProbeResult } from "../types/ippool";
 
@@ -191,13 +194,14 @@ describe("Isolated IP-Pool Console & Relative Clash Isolation", () => {
     window.history.replaceState(null, "", "/");
   });
 
-  it("exposes /ippool link & mobile 5th tab ONLY to admins inside AppShell and hides it from member/anon", () => {
+  it("exposes /ippool ops console ONLY to admins while exposing public showcase route to members inside AppShell and hiding both from anon", () => {
     const { rerender } = render(
       <AppShell role="anon" active="landing">
         <div>anon</div>
       </AppShell>
     );
     expect(screen.queryByText("IP-Pool 运维台")).not.toBeInTheDocument();
+    expect(screen.queryByText("实时数据看板")).not.toBeInTheDocument();
     expect(document.querySelector('[data-bottomtab-item="ippool"]')).not.toBeInTheDocument();
 
     rerender(
@@ -206,7 +210,14 @@ describe("Isolated IP-Pool Console & Relative Clash Isolation", () => {
       </AppShell>
     );
     expect(screen.queryByText("IP-Pool 运维台")).not.toBeInTheDocument();
-    expect(document.querySelector('[data-bottomtab-item="ippool"]')).not.toBeInTheDocument();
+    expect(screen.queryByText("独立工作台")).not.toBeInTheDocument();
+    expect(screen.getAllByText("实时数据看板").length).toBeGreaterThanOrEqual(1);
+    const memberIpTab = document.querySelector('[data-bottomtab-item="ippool"]') as HTMLElement;
+    expect(memberIpTab).toBeInTheDocument();
+    expect(memberIpTab).toHaveTextContent("看板");
+    const memberStickyHeader = document.querySelector("header.sticky") as HTMLElement;
+    expect(memberStickyHeader.className).toContain("bg-[var(--paper-solid)]");
+    expect(memberStickyHeader.className).not.toContain("mc-glass-chrome");
 
     rerender(
       <AppShell role="admin" active="admin" logoutCsrf="c">
@@ -331,6 +342,7 @@ describe("Isolated IP-Pool Console & Relative Clash Isolation", () => {
     expect(mobileHeader.className).not.toContain("mc-glass-chrome");
     expect(screen.getByText("IP-Pool 运维控制台")).toBeInTheDocument();
     expect(document.querySelector('a[href="/admin"]')).toBeInTheDocument();
+    expect(document.querySelector('a[href="/dashboard"]')).toBeInTheDocument();
 
     // Overview charts rendered cleanly with CSS var colors
     const donuts = document.querySelectorAll("[data-donut-card]");
@@ -1561,5 +1573,69 @@ describe("Isolated IP-Pool Console & Relative Clash Isolation", () => {
     await waitFor(() => {
       expect(document.querySelector("[data-nodes-total-count]")).toHaveTextContent("共 150 条节点记录");
     });
+  });
+
+  it("TargetGauge renders pure SVG semicircle paths without opaque box cutout and rotates needle accurately", () => {
+    render(
+      <TargetGauge
+        label="全局探活健康率"
+        value={90}
+        target={100}
+        valueSuffix="%"
+        remainingLabel="在线 90 / 总计 100"
+      />
+    );
+
+    const gauge = document.querySelector("[data-target-gauge]") as HTMLElement;
+    expect(gauge).toBeInTheDocument();
+    const svgPaths = gauge.querySelectorAll("svg path");
+    expect(svgPaths.length).toBeGreaterThanOrEqual(3);
+    expect(gauge.querySelector(".rounded-t-full")).not.toBeInTheDocument();
+    expect(gauge.querySelector("[data-gauge-needle]")).toHaveAttribute(
+      "transform",
+      "rotate(72.0 80 78)"
+    );
+    expect(gauge.querySelector("[data-gauge-value]")).toHaveTextContent("90%");
+    expect(gauge).toHaveTextContent("在线 90 / 总计 100");
+  });
+
+  it("Tabs pills prevent vertical label wrapping and AnimatedCounter resolves below-fold & target updates immediately", () => {
+    render(
+      <Tabs
+        variant="pills"
+        ariaLabel="移动端标签测试"
+        tabs={[
+          { id: "users", label: "用户与配额管理" },
+          { id: "ippool", label: "IP-Pool 运维台" },
+        ]}
+      />
+    );
+
+    const tablist = screen.getByRole("tablist", { name: "移动端标签测试" });
+    expect(tablist.className).toContain("flex-nowrap");
+    expect(tablist.className).toContain("overflow-x-auto");
+    expect(tablist.className).toContain("max-w-full");
+    for (const tab of within(tablist).getAllByRole("tab")) {
+      expect(tab.className).toContain("whitespace-nowrap");
+      expect(tab.className).toContain("shrink-0");
+    }
+
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({
+      top: 2400,
+      bottom: 2440,
+      left: 0,
+      right: 120,
+      width: 120,
+      height: 40,
+      x: 0,
+      y: 2400,
+      toJSON: () => ({}),
+    });
+
+    const { rerender, container } = render(<AnimatedCounter target={42} suffix=" ms" />);
+    expect(container.textContent).toBe("42 ms");
+
+    rerender(<AnimatedCounter target={67} suffix=" ms" />);
+    expect(container.textContent).toBe("67 ms");
   });
 });

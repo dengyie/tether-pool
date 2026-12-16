@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from ui.qr import qr_svg
 from ui.shell import (
@@ -49,7 +49,8 @@ def _build_qr_targets(url: str) -> List[Dict[str, str]]:
 def dashboard_page(user: Dict[str, Any], csrf: str, *, status_reason: str = '',
                    masked_url: str = '', sub_url: str = '', sub_kind: str = 'token',
                    node_count: int = 0, last_used: int = 0,
-                   export_url: str = '', msg: str = '', err: str = '') -> str:
+                   export_url: str = '', msg: str = '', err: str = '',
+                   pool_showcase: Optional[Dict[str, Any]] = None) -> str:
     del masked_url  # unused in React UI; kept in signature for caller compatibility
     u = user or {}
     reset_day = int(u.get('reset_day', 1) or 1)
@@ -75,6 +76,7 @@ def dashboard_page(user: Dict[str, Any], csrf: str, *, status_reason: str = '',
         'resetDay': reset_day,
         'msg': str(msg or ''),
         'err': str(_DASHBOARD_ERR_TEXT.get(err, err) or ''),
+        'poolShowcase': pool_showcase,
     }
     return _shell(f'{VISIBLE_BRAND} · 用户中心', payload)
 

@@ -86,6 +86,13 @@ const PoolConsoleShellInner: React.FC<PoolConsoleShellProps> = ({
         icon: "arrow-left",
         group: "站点切换",
       },
+      {
+        id: "__back_dashboard",
+        label: "用户中心",
+        hint: "/dashboard",
+        icon: "user",
+        group: "站点切换",
+      },
     ],
     []
   );
@@ -94,6 +101,10 @@ const PoolConsoleShellInner: React.FC<PoolConsoleShellProps> = ({
     (id: string) => {
       if (id === "__back_clash") {
         window.location.assign("/admin");
+        return;
+      }
+      if (id === "__back_dashboard") {
+        window.location.assign("/dashboard");
         return;
       }
       onSectionChange(id as IpPoolSectionId);
@@ -171,6 +182,16 @@ const PoolConsoleShellInner: React.FC<PoolConsoleShellProps> = ({
           <span className="inline-flex items-center gap-2">
             <UiIcon name="arrow-left" size={13} className="text-[var(--accent)]" />
             <span>返回 Clash 站点</span>
+          </span>
+          <UiIcon name="external-link" size={12} className="text-[var(--ink-3)]" />
+        </a>
+        <a
+          href="/dashboard"
+          className="flex w-full items-center justify-between gap-2 rounded-xl border border-[var(--line)] bg-[var(--paper)] px-3 py-2 text-xs font-medium text-[var(--ink-2)] transition-colors hover:bg-[var(--surface-2)] hover:text-[var(--ink)] hover:no-underline"
+        >
+          <span className="inline-flex items-center gap-2">
+            <UiIcon name="user" size={13} className="text-[var(--accent)]" />
+            <span>用户中心</span>
           </span>
           <UiIcon name="external-link" size={12} className="text-[var(--ink-3)]" />
         </a>

@@ -1,3 +1,5 @@
+import type { UserRole } from "./bootstrap";
+
 export interface PoolHealthEventRecord {
   name: string;
   source: string;
@@ -416,4 +418,80 @@ export interface IpPoolBootstrap {
   logoutCsrf: string;
   csrf: string;
   overview: PoolAdminOverview;
+}
+
+export interface PublicPoolRegionStat {
+  code: string;
+  label: string;
+  total: number;
+  healthy: number;
+  health_rate_pct: number;
+  avg_latency_ms: number | null;
+}
+
+export interface PublicShareRegionItem {
+  code: string;
+  label: string;
+  count: number;
+}
+
+export interface PublicEgressMixItem {
+  key: string;
+  label: string;
+  count: number;
+}
+
+export interface PublicPoolShowcase {
+  ok: boolean;
+  pool_reachable: boolean;
+  generated_at: string;
+  pool_health: {
+    total_nodes: number;
+    healthy_nodes: number;
+    degraded_nodes: number;
+    health_rate_pct: number;
+  };
+  share_export: {
+    count: number;
+    limit: number;
+    qualified: number;
+    eligible: number;
+    region_count: number;
+    regions: PublicShareRegionItem[];
+  };
+  region_count: number;
+  avg_latency_ms: number | null;
+  regions: PublicPoolRegionStat[];
+  egress_mix: PublicEgressMixItem[];
+  local_sync: {
+    status: string;
+    count: number;
+    limit: number;
+    share_node_count: number;
+  };
+}
+
+export interface PublicPoolTrends {
+  ok: boolean;
+  generated_at: string;
+  hours: number;
+  bucket_minutes: number;
+  labels: string[];
+  health_rate_pct: number[];
+  avg_latency_ms: Array<number | null>;
+  summary: {
+    current_health_rate_pct: number | null;
+    delta_health_rate_pct: number | null;
+    current_avg_latency_ms: number | null;
+    total_probes: number;
+    ok_probes: number;
+  };
+  error?: string;
+}
+
+export interface IpPoolPublicBootstrap {
+  page: "ippool-public";
+  role: UserRole;
+  logoutCsrf: string;
+  showcase: PublicPoolShowcase;
 }

@@ -16,6 +16,7 @@ import { StatCard } from "../components/awesome-ui/StatCard";
 import { Tag } from "../components/awesome-ui/Tag";
 import { UiIcon } from "../components/awesome-ui/UiIcon";
 import { UsageMeter } from "../components/awesome-ui/UsageMeter";
+import { DashboardPoolShowcasePanel } from "../components/showcase/DashboardPoolShowcasePanel";
 import { copyText } from "../lib/clipboard";
 import { fmtBytes, fmtDate, fmtTs } from "../lib/format";
 import { useToast } from "../lib/toast";
@@ -336,14 +337,30 @@ const DashboardInner: React.FC<DashboardPageProps> = ({ data }) => {
         actions={
           <nav aria-label="快捷入口" className="flex flex-wrap items-center gap-2">
             {isAdmin ? (
-              <a
-                href="/admin"
-                className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--line-2)] bg-[var(--surface)] px-3 py-1.5 text-xs font-semibold text-[var(--ink)] transition-colors hover:border-[var(--accent)] hover:bg-[var(--surface-2)] hover:no-underline"
-              >
-                <UiIcon name="users" size={14} className="text-[var(--accent)]" />
-                <span>管理页</span>
-              </a>
+              <>
+                <a
+                  href="/admin"
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--line-2)] bg-[var(--surface)] px-3 py-1.5 text-xs font-semibold text-[var(--ink)] transition-colors hover:border-[var(--accent)] hover:bg-[var(--surface-2)] hover:no-underline"
+                >
+                  <UiIcon name="users" size={14} className="text-[var(--accent)]" />
+                  <span>管理页</span>
+                </a>
+                <a
+                  href="/admin?tab=ippool"
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--line-2)] bg-[var(--surface)] px-3 py-1.5 text-xs font-semibold text-[var(--ink)] transition-colors hover:border-[var(--accent)] hover:bg-[var(--surface-2)] hover:no-underline"
+                >
+                  <UiIcon name="sliders" size={14} className="text-[var(--accent)]" />
+                  <span>IP-Pool 运维</span>
+                </a>
+              </>
             ) : null}
+            <a
+              href="/ippool"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--line-2)] bg-[var(--surface)] px-3 py-1.5 text-xs font-semibold text-[var(--ink)] transition-colors hover:border-[var(--accent)] hover:bg-[var(--surface-2)] hover:no-underline"
+            >
+              <UiIcon name="layers" size={14} className="text-[var(--accent)]" />
+              <span>数据看板</span>
+            </a>
             <a
               href="/dashboard/usage"
               className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--line-2)] bg-[var(--surface)] px-3 py-1.5 text-xs font-semibold text-[var(--ink)] transition-colors hover:border-[var(--accent)] hover:bg-[var(--surface-2)] hover:no-underline"
@@ -458,6 +475,8 @@ const DashboardInner: React.FC<DashboardPageProps> = ({ data }) => {
           className="mc-glass-card"
         />
       </section>
+
+      <DashboardPoolShowcasePanel showcase={data.poolShowcase} role={data.role} />
 
       <div className="grid grid-cols-1 items-start gap-6 lg:grid-cols-2">
         {/* Left column: Subscription Console + Onboarding Checklist */}
