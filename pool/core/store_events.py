@@ -3,22 +3,75 @@ core/storage.py - SQLite storage engine for IP Pool System with Circuit Breaker 
 """
 
 import sqlite3
-import json
 import math
-import os
-import logging
-import threading
-from typing import List, Optional, Dict, Tuple, Any
+from typing import List, Optional, Dict, Tuple, Any, Iterable
 from datetime import datetime, timedelta
-from contextlib import contextmanager
-from core.models import (
-    ProxyNode, ProbeResult, LeaseInfo, PoolStats, HealthStatus,
-    CircuitEvent, RelayMode, IpCooldownRecord, BatteryEventReport,
-    Tier, BindingChangeRecord, BanRecord
-)
-from core.circuit import CircuitBreaker
-from core.storage_base import region_from_country
-from core.quality import IPQualityEvaluator
+from core.models import CircuitEvent, BatteryEventReport
+
+
+def finite_latency_ms(raw: Any, *, non_negative: bool = False) -> Optional[float]:
+    """Parse raw latency into a finite float, returning None for NaN/Inf/invalid values."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(val):
+        return None
+    if non_negative and val < 0.0:
+        return None
+    return val
+
+
+def finite_percentile(
+    values: Iterable[Any],
+    quantile: float,
+    *,
+    non_negative: bool = True,
+    decimals: int = 1,
+) -> Optional[float]:
+    """Compute linear-interpolated percentile over finite values, or None when empty."""
+    q = float(quantile)
+    if not 0.0 <= q <= 1.0:
+        raise ValueError(f"quantile must be in [0.0, 1.0], got {quantile!r}")
+    cleaned = sorted(
+        v
+        for item in values
+        if (v := finite_latency_ms(item, non_negative=non_negative)) is not None
+    )
+    if not cleaned:
+        return None
+    if len(cleaned) == 1:
+        return round(cleaned[0], decimals)
+    pos = q * (len(cleaned) - 1)
+    lo = math.floor(pos)
+    hi = math.ceil(pos)
+    if lo == hi:
+        return round(cleaned[lo], decimals)
+    return round(cleaned[lo] + (cleaned[hi] - cleaned[lo]) * (pos - lo), decimals)
+
+
+def summarize_latencies(
+    values: Iterable[Any],
+    *,
+    non_negative: bool = True,
+    decimals: int = 1,
+) -> Tuple[Optional[float], Optional[float], Optional[float]]:
+    """Return (avg_ms, p50_ms, p90_ms) over finite valid values, or (None, None, None)."""
+    cleaned = sorted(
+        v
+        for item in values
+        if (v := finite_latency_ms(item, non_negative=non_negative)) is not None
+    )
+    if not cleaned:
+        return None, None, None
+    avg_ms = round(sum(cleaned) / len(cleaned), decimals)
+    return (
+        avg_ms,
+        finite_percentile(cleaned, 0.50, non_negative=non_negative, decimals=decimals),
+        finite_percentile(cleaned, 0.90, non_negative=non_negative, decimals=decimals),
+    )
 
 
 class EventStore:
@@ -155,8 +208,7 @@ class EventStore:
 
         probe_total = [0] * n_buckets
         probe_ok = [0] * n_buckets
-        lat_sum = [0.0] * n_buckets
-        lat_cnt = [0] * n_buckets
+        bucket_lats: List[List[float]] = [[] for _ in range(n_buckets)]
         circuit_transitions = [0] * n_buckets
         circuit_opens = [0] * n_buckets
 
@@ -194,15 +246,9 @@ class EventStore:
             probe_total[idx] += 1
             if row["success"]:
                 probe_ok[idx] += 1
-                lat = row["latency_ms"]
-                if lat is not None:
-                    try:
-                        lat_f = float(lat)
-                    except (TypeError, ValueError):
-                        lat_f = -1.0
-                    if math.isfinite(lat_f) and lat_f >= 0.0:
-                        lat_sum[idx] += lat_f
-                        lat_cnt[idx] += 1
+                lat_f = finite_latency_ms(row["latency_ms"], non_negative=True)
+                if lat_f is not None:
+                    bucket_lats[idx].append(lat_f)
 
         for row in circuit_rows:
             idx = _parse_bucket_index(row["created_at"])
@@ -219,12 +265,20 @@ class EventStore:
             for i in range(n_buckets)
         ]
         avg_latency_ms = [
-            round(lat_sum[i] / lat_cnt[i], 1) if lat_cnt[i] > 0 else 0.0
+            round(sum(bucket_lats[i]) / len(bucket_lats[i]), 1) if bucket_lats[i] else 0.0
+            for i in range(n_buckets)
+        ]
+        p50_latency_ms = [
+            finite_percentile(bucket_lats[i], 0.50)
+            for i in range(n_buckets)
+        ]
+        p90_latency_ms = [
+            finite_percentile(bucket_lats[i], 0.90)
             for i in range(n_buckets)
         ]
 
         non_empty_health = [i for i in range(n_buckets) if probe_total[i] > 0]
-        non_empty_lat = [i for i in range(n_buckets) if lat_cnt[i] > 0]
+        non_empty_lat = [i for i in range(n_buckets) if bucket_lats[i]]
         current_health = health_rate_pct[non_empty_health[-1]] if non_empty_health else 0.0
         delta_health = (
             round(health_rate_pct[non_empty_health[-1]] - health_rate_pct[non_empty_health[0]], 1)
@@ -232,6 +286,8 @@ class EventStore:
             else 0.0
         )
         current_lat = avg_latency_ms[non_empty_lat[-1]] if non_empty_lat else 0.0
+        current_p50_lat = p50_latency_ms[non_empty_lat[-1]] if non_empty_lat else None
+        current_p90_lat = p90_latency_ms[non_empty_lat[-1]] if non_empty_lat else None
 
         return {
             "labels": labels,
@@ -239,6 +295,8 @@ class EventStore:
             "probe_ok": probe_ok,
             "health_rate_pct": health_rate_pct,
             "avg_latency_ms": avg_latency_ms,
+            "p50_latency_ms": p50_latency_ms,
+            "p90_latency_ms": p90_latency_ms,
             "circuit_transitions": circuit_transitions,
             "circuit_opens": circuit_opens,
             "summary": {
@@ -247,6 +305,8 @@ class EventStore:
                 "current_health_rate_pct": current_health,
                 "delta_health_rate_pct": delta_health,
                 "current_avg_latency_ms": current_lat,
+                "current_p50_latency_ms": current_p50_lat,
+                "current_p90_latency_ms": current_p90_lat,
                 "total_probes": sum(probe_total),
                 "total_circuit_transitions": sum(circuit_transitions),
                 "total_circuit_opens": sum(circuit_opens),

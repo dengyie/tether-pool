@@ -42,7 +42,7 @@ import hashlib
 import re
 from collections import Counter
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from core.models import ProxyNode
 from core.quality import IPQualityEvaluator
@@ -84,6 +84,48 @@ def is_node_export_shareable(
 
 _NAMED_SUB_SOURCES = ("skyward", "teleapisub", "pigeonw", "freebatch", "proxya")
 _SUB_SLOT_TAG_RE = re.compile(r"s\d+")
+EU_REGION_CODES = frozenset({
+    "de", "nl", "gb", "fr", "pl", "it", "es", "se", "ch", "fi", "no", "dk",
+    "ie", "at", "be", "pt", "cz", "ro", "hu", "gr", "bg", "lt", "lv", "ee",
+    "sk", "si", "hr", "lu", "md", "ua", "is", "al", "rs", "ba", "me", "mk",
+})
+_MISC_REGIONS = frozenset({"", "misc", "unknown"})
+
+
+def is_misc_region(region: Optional[str]) -> bool:
+    """Return True if a node's canonical region is missing/unclassified."""
+    return canonical_region(region) in _MISC_REGIONS
+
+
+def floor_bucket_of(region: Optional[str], floor_keys: Iterable[str]) -> Optional[str]:
+    """Map a node's region to a configured floor bucket key, if any."""
+    keys: Set[str] = set(floor_keys)
+    if not keys:
+        return None
+    canon = canonical_region(region)
+    if not canon:
+        return None
+    if canon in keys:
+        return canon
+    if "us" in keys and (canon == "us" or canon.startswith("us-")):
+        return "us"
+    if "eu" in keys and (canon == "eu" or canon.startswith("eu-") or canon in EU_REGION_CODES):
+        return "eu"
+    return None
+
+
+def _normalize_region_floors(raw_floors: Optional[Dict[str, int]]) -> Dict[str, int]:
+    if not raw_floors:
+        return {}
+    floors: Dict[str, int] = {}
+    for raw_key, raw_val in raw_floors.items():
+        key = canonical_region(str(raw_key))
+        if not key:
+            continue
+        val = int(raw_val)
+        if val > 0:
+            floors[key] = floors.get(key, 0) + val
+    return floors
 
 
 def source_bucket_of(node: ProxyNode) -> str:
@@ -127,6 +169,8 @@ class SelectionConfig:
     dedupe_exit_ip: bool = True
     exclude_warp: bool = False
     use_source_diversity: bool = False
+    region_floors: Dict[str, int] = field(default_factory=dict)
+    deprioritize_misc: bool = False
 
 
 @dataclass
@@ -196,6 +240,31 @@ def quality_key(node: ProxyNode) -> Tuple[int, float, str]:
     return (-export_score(node), float("inf") if latency is None else float(latency), node.name)
 
 
+def _selection_rank_key(
+    node: ProxyNode,
+    *,
+    deprioritize_misc: bool = False,
+) -> Tuple[int, int, float, str]:
+    misc_rank = 1 if (deprioritize_misc and is_misc_region(node.region)) else 0
+    return (misc_rank, *quality_key(node))
+
+
+def _beats_for_displacement(
+    challenger: ProxyNode,
+    incumbent: ProxyNode,
+    *,
+    deprioritize_misc: bool = False,
+) -> bool:
+    if deprioritize_misc:
+        c_misc = is_misc_region(challenger.region)
+        i_misc = is_misc_region(incumbent.region)
+        if c_misc and not i_misc:
+            return False
+        if not c_misc and i_misc:
+            return True
+    return export_score(challenger) > export_score(incumbent)
+
+
 def fault_domain_of(node: ProxyNode) -> str:
     return node.effective_fault_domain or "unknown"
 
@@ -263,10 +332,12 @@ def _dedupe(
     seen_exit_ip = set()
     out: List[ProxyNode] = []
     margin = max(0, int(getattr(cfg, "upgrade_margin", 0)))
+    deprio_misc = bool(getattr(cfg, "deprioritize_misc", False))
     if prev_names:
         candidates = sorted(
             ordered,
             key=lambda n: (
+                1 if (deprio_misc and is_misc_region(n.region)) else 0,
                 -(export_score(n) + (margin if n.name in prev_names else 0)),
                 0 if n.name in prev_names else 1,
                 quality_key(n),
@@ -286,7 +357,7 @@ def _dedupe(
             seen_exit_ip.add(exit_ip)
         out.append(node)
     if prev_names:
-        out.sort(key=quality_key)
+        out.sort(key=lambda n: _selection_rank_key(n, deprioritize_misc=deprio_misc))
     return out
 
 
@@ -302,24 +373,32 @@ def _apply_caps(
     it would push out. Same-band rank swaps (latency jitter inside one score
     band) never move membership, so the pool converges instead of rotating.
 
-    Three passes, in order:
-      1. incumbents keep their slots (free: they are already serving traffic)
-      2. slots vacated by now-ineligible incumbents are filled for free
-      3. material upgrades only, at most `max_new`, displacing the weakest member
+    Passes, in order:
+      1. reserve configured per-region floors (incumbents first, then deficit fill)
+      2. non-`misc` incumbents keep remaining slots, then free slots are filled
+      3. when `deprioritize_misc` is True, `misc` incumbents/newcomers backfill unused slots
+      4. material upgrades only, at most `max_new`, displacing the weakest
+         floor-safe member
 
     The budget is consumed only when a newcomer is actually admitted, so a
     challenger blocked by the fault-domain cap cannot burn the budget of a
     genuinely improved one behind it.
     """
     limit = max(0, int(cfg.limit))
+    if limit == 0:
+        return [], 0
     cap = int(cfg.fault_domain_cap)
     reg_cap = int(getattr(cfg, "region_cap", 0))
     use_src_div = bool(getattr(cfg, "use_source_diversity", False))
+    deprio_misc = bool(getattr(cfg, "deprioritize_misc", False))
+    floors = _normalize_region_floors(getattr(cfg, "region_floors", None))
+    floor_keys = frozenset(floors)
     budget = int(cfg.max_new) if prev_names and int(cfg.max_new) >= 0 else -1
     chosen: List[ProxyNode] = []
     chosen_names: set = set()
     div_counts: Counter = Counter()
     region_counts: Counter = Counter()
+    floor_counts: Counter = Counter()
     seen_exit_ip = set()
 
     def _region_key(node: ProxyNode) -> str:
@@ -327,6 +406,17 @@ def _apply_caps(
 
     def _div_key(node: ProxyNode) -> str:
         return diversity_key_of(node, use_source_diversity=use_src_div)
+
+    def _floor_key(node: ProxyNode) -> Optional[str]:
+        return floor_bucket_of(node.region, floor_keys)
+
+    def _is_floor_protected(candidate: ProxyNode, incoming: ProxyNode) -> bool:
+        if not floors:
+            return False
+        c_fb = _floor_key(candidate)
+        if c_fb is None or floor_counts[c_fb] > floors[c_fb]:
+            return False
+        return _floor_key(incoming) != c_fb
 
     def _fits(node: ProxyNode) -> bool:
         exit_ip = (node.exit_ip or "").strip()
@@ -343,6 +433,9 @@ def _apply_caps(
         chosen_names.add(node.name)
         div_counts[_div_key(node)] += 1
         region_counts[_region_key(node)] += 1
+        fb = _floor_key(node)
+        if fb is not None:
+            floor_counts[fb] += 1
         exit_ip = (node.exit_ip or "").strip()
         if exit_ip:
             seen_exit_ip.add(exit_ip)
@@ -352,38 +445,66 @@ def _apply_caps(
         chosen_names.discard(node.name)
         div_counts[_div_key(node)] -= 1
         region_counts[_region_key(node)] -= 1
+        fb = _floor_key(node)
+        if fb is not None:
+            floor_counts[fb] -= 1
         exit_ip = (node.exit_ip or "").strip()
         if exit_ip:
             seen_exit_ip.discard(exit_ip)
 
-    # 1) Incumbents keep their slot while still eligible. Costs no budget.
-    for node in qualified:
-        if len(chosen) >= limit:
-            break
-        if node.name in prev_names and _fits(node):
-            _add(node)
+    def _fill_pass(predicate) -> None:
+        for node in qualified:
+            if len(chosen) >= limit:
+                break
+            if node.name in chosen_names:
+                continue
+            if predicate(node) and _fits(node):
+                _add(node)
 
-    # 2) Free slots (an incumbent went unhealthy) are filled without displacing
-    #    anybody, so they must not consume the budget either.
-    for node in qualified:
-        if len(chosen) >= limit:
-            break
-        if node.name not in prev_names and _fits(node):
-            _add(node)
+    # 1) Reserve configured region floors (incumbents first, then deficit fill).
+    if floors:
+        def _needs_floor(node: ProxyNode) -> bool:
+            fb = _floor_key(node)
+            return fb is not None and floor_counts[fb] < floors[fb]
 
-    # 3) Material upgrades: a challenger must beat the weakest member's score
-    #    outright. Equal band means only jitter separated them -> keep the
-    #    incumbent. Quality order is monotonic, so the first blocked challenger
-    #    ends the scan.
+        if prev_names:
+            _fill_pass(lambda n: n.name in prev_names and _needs_floor(n))
+        _fill_pass(_needs_floor)
+
+    # 2) Known-geo (or all when deprioritize_misc=False) incumbents, then free slots.
+    def _is_primary(node: ProxyNode) -> bool:
+        return not deprio_misc or not is_misc_region(node.region)
+
+    if prev_names:
+        _fill_pass(lambda n: n.name in prev_names and _is_primary(n))
+    _fill_pass(_is_primary)
+
+    # 3) When deprioritize_misc=True, allow misc nodes to backfill unused capacity.
+    if deprio_misc and len(chosen) < limit:
+        if prev_names:
+            _fill_pass(lambda n: n.name in prev_names and is_misc_region(n.region))
+        _fill_pass(lambda n: is_misc_region(n.region))
+
+    # 4) Material upgrades (Pass 3 hysteresis displacement): a challenger must beat
+    #    the weakest floor-safe member's score outright. Equal band means only
+    #    jitter separated them -> keep the incumbent.
     if budget != 0 and len(chosen) >= limit and chosen:
         for node in qualified:
             if budget == 0:
                 break
             if node.name in prev_names or node.name in chosen_names:
                 continue
-            weakest = max(chosen, key=quality_key)
-            if export_score(node) <= export_score(weakest):
-                break
+            displaceable = [c for c in chosen if not _is_floor_protected(c, node)]
+            if not displaceable:
+                continue
+            weakest = max(
+                displaceable,
+                key=lambda c: _selection_rank_key(c, deprioritize_misc=deprio_misc),
+            )
+            if not _beats_for_displacement(node, weakest, deprioritize_misc=deprio_misc):
+                if not floors and not deprio_misc:
+                    break
+                continue
             _drop(weakest)
             if _fits(node):
                 _add(node)
@@ -398,20 +519,31 @@ def _apply_caps(
             swap_candidate: Optional[ProxyNode] = None
             if div_full and reg_full:
                 both = [
-                    c for c in chosen
+                    c for c in displaceable
                     if _div_key(c) == div_key and _region_key(c) == rk
                 ]
                 if both:
-                    swap_candidate = max(both, key=quality_key)
+                    swap_candidate = max(
+                        both,
+                        key=lambda c: _selection_rank_key(c, deprioritize_misc=deprio_misc),
+                    )
             elif div_full:
-                same_div = [c for c in chosen if _div_key(c) == div_key]
+                same_div = [c for c in displaceable if _div_key(c) == div_key]
                 if same_div:
-                    swap_candidate = max(same_div, key=quality_key)
+                    swap_candidate = max(
+                        same_div,
+                        key=lambda c: _selection_rank_key(c, deprioritize_misc=deprio_misc),
+                    )
             elif reg_full:
-                same_reg = [c for c in chosen if _region_key(c) == rk]
+                same_reg = [c for c in displaceable if _region_key(c) == rk]
                 if same_reg:
-                    swap_candidate = max(same_reg, key=quality_key)
-            if swap_candidate is not None and export_score(node) > export_score(swap_candidate):
+                    swap_candidate = max(
+                        same_reg,
+                        key=lambda c: _selection_rank_key(c, deprioritize_misc=deprio_misc),
+                    )
+            if swap_candidate is not None and _beats_for_displacement(
+                node, swap_candidate, deprioritize_misc=deprio_misc
+            ):
                 _drop(swap_candidate)
                 if _fits(node):
                     _add(node)
@@ -420,7 +552,7 @@ def _apply_caps(
                 else:
                     _add(swap_candidate)
 
-    chosen.sort(key=quality_key)
+    chosen.sort(key=lambda n: _selection_rank_key(n, deprioritize_misc=deprio_misc))
     fd_max = max(div_counts.values()) if div_counts else 0
     return chosen, fd_max
 
@@ -432,8 +564,12 @@ def select_nodes(
 ) -> Selection:
     """Select the export generation. Deterministic given (nodes, cfg, prev_names)."""
     prev = frozenset(prev_names)
+    deprio_misc = bool(getattr(cfg, "deprioritize_misc", False))
     eligible = [n for n in nodes if _eligible(n, cfg)]
-    ordered = sorted(eligible, key=quality_key)
+    ordered = sorted(
+        eligible,
+        key=lambda n: _selection_rank_key(n, deprioritize_misc=deprio_misc),
+    )
     qualified = _dedupe(ordered, cfg, prev)
     chosen, fd_max = _apply_caps(qualified, cfg, prev)
 

@@ -7,6 +7,7 @@ export interface PageHeaderAction {
   label: string;
   variant?: "primary" | "secondary" | "ghost";
   icon?: UiIconName;
+  href?: string;
 }
 
 export interface PageHeaderTab {
@@ -63,20 +64,37 @@ export const PageHeader: React.FC<PageHeaderProps> = ({
         ) : null}
       </div>
       {actions.length ? (
-        <div className="flex shrink-0 flex-wrap items-center gap-2">
-          {actions.map((action) => (
-            <button
-              key={action.id || action.label}
-              type="button"
-              data-action-id={action.id}
-              data-action-label={action.label}
-              onClick={() => onAction?.(action)}
-              className={`flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 ${ACTION_VARIANT[action.variant || "secondary"]}`}
-            >
-              {action.icon ? <UiIcon name={action.icon} size={13} /> : null}
-              {action.label}
-            </button>
-          ))}
+        <div className="flex max-w-full flex-wrap items-center gap-2">
+          {actions.map((action) => {
+            const cls = `flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 ${ACTION_VARIANT[action.variant || "secondary"]}`;
+            if (action.href) {
+              return (
+                <a
+                  key={action.id || action.label}
+                  href={action.href}
+                  data-action-id={action.id}
+                  data-action-label={action.label}
+                  className={`${cls} hover:no-underline`}
+                >
+                  {action.icon ? <UiIcon name={action.icon} size={13} /> : null}
+                  {action.label}
+                </a>
+              );
+            }
+            return (
+              <button
+                key={action.id || action.label}
+                type="button"
+                data-action-id={action.id}
+                data-action-label={action.label}
+                onClick={() => onAction?.(action)}
+                className={cls}
+              >
+                {action.icon ? <UiIcon name={action.icon} size={13} /> : null}
+                {action.label}
+              </button>
+            );
+          })}
         </div>
       ) : null}
     </div>

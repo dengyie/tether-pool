@@ -7,6 +7,7 @@ import { RankList } from "../awesome-ui/RankList";
 import { AlertBanner } from "../awesome-ui/AlertBanner";
 import { EmptyState } from "../awesome-ui/EmptyState";
 import { Tag } from "../awesome-ui/Tag";
+import { fmtLatencyMs, isValidLatency, resolveLatencyTrendView } from "../../lib/format";
 import type { PoolAdminOverview, PoolObservabilitySummary, PoolTrendsPayload } from "../../types/ippool";
 import { labelRegion } from "./shared";
 
@@ -65,7 +66,7 @@ export const OverviewSection: React.FC<OverviewSectionProps> = ({
         .slice(0, 10)
         .map(([reg, stat]) => ({
           label: `${labelRegion(reg)} · ${stat.healthy}/${stat.total} 健康`,
-          value: stat.avg_latency_ms != null ? `${Math.round(stat.avg_latency_ms)} ms` : "—",
+          value: fmtLatencyMs(stat.avg_latency_ms),
           ratio: stat.healthy,
           icon: "globe" as const,
         })),
@@ -91,9 +92,6 @@ export const OverviewSection: React.FC<OverviewSectionProps> = ({
 
   const trendLabels = Array.isArray(trends?.labels) ? trends.labels : [];
   const healthValues = Array.isArray(trends?.health_rate_pct) ? trends.health_rate_pct : [];
-  const latencyValues = Array.isArray(trends?.avg_latency_ms)
-    ? trends.avg_latency_ms.map((v) => (typeof v === "number" && Number.isFinite(v) ? Math.round(v) : 0))
-    : [];
   const circuitOpenValues = Array.isArray(trends?.circuit_opens) ? trends.circuit_opens : [];
   const circuitTransitionValues = Array.isArray(trends?.circuit_transitions)
     ? trends.circuit_transitions
@@ -126,18 +124,7 @@ export const OverviewSection: React.FC<OverviewSectionProps> = ({
         ? "up"
         : "flat";
 
-  const nonZeroLatencies = (trends?.avg_latency_ms || []).filter(
-    (v): v is number => typeof v === "number" && Number.isFinite(v) && v > 0
-  );
-  const latestLatencyVal =
-    typeof trends?.summary?.current_avg_latency_ms === "number" &&
-    trends.summary.current_avg_latency_ms > 0
-      ? `${Math.round(trends.summary.current_avg_latency_ms)} ms`
-      : nonZeroLatencies.length
-        ? `${Math.round(nonZeroLatencies[nonZeroLatencies.length - 1])} ms`
-        : typeof trends?.summary?.avg_latency_ms === "number"
-          ? `${Math.round(trends.summary.avg_latency_ms)} ms`
-          : "—";
+  const latencyTrendView = useMemo(() => resolveLatencyTrendView(trends), [trends]);
 
   const totalOpens =
     typeof trends?.summary?.total_circuit_opens === "number"
@@ -160,9 +147,20 @@ export const OverviewSection: React.FC<OverviewSectionProps> = ({
     <div className="space-y-5">
       {donutCards.length > 0 ? <HealthDonutStats cards={donutCards} /> : null}
 
+      {/* Source: awesome-ui v3.19.0 llms.txt #77 MetricStrip */}
       <MetricStrip
         metrics={[
           { label: "共享候选节点", value: summary?.share_export.eligible || 0, icon: "check-circle" },
+          {
+            label: "精选 P50 中位延迟",
+            value: fmtLatencyMs(summary?.share_export?.p50_latency_ms),
+            deltaLabel: `P90 ${fmtLatencyMs(summary?.share_export?.p90_latency_ms)}${
+              isValidLatency(summary?.share_export?.avg_latency_ms)
+                ? ` · 均值 ${fmtLatencyMs(summary?.share_export?.avg_latency_ms)}`
+                : ""
+            }`,
+            icon: "zap",
+          },
           { label: "强制放行 (allow)", value: summary?.share_export.share_allow_nodes.length || 0, icon: "thumbs-up" },
           { label: "强制屏蔽 (deny)", value: summary?.share_export.share_deny_nodes.length || 0, icon: "thumbs-down" },
           { label: "本地同步节点", value: Number(local?.pool_feed?.count || 0), icon: "refresh" },
@@ -201,15 +199,16 @@ export const OverviewSection: React.FC<OverviewSectionProps> = ({
           <div data-trend-chart="latency">
             <MetricLineChart
               key={`latency-${trendRange}`}
-              headline="平均探测延迟趋势"
-              value={latestLatencyVal}
+              headline={latencyTrendView.headline}
+              value={latencyTrendView.headlineValue}
               delta={bucketMinutes ? `${bucketMinutes}m 粒度` : undefined}
               deltaTone="flat"
+              summaryBadges={latencyTrendView.summaryBadges}
               ranges={["24h", "72h", "7d"]}
               defaultRange={trendRange}
               labels={trendLabels}
               unit=" ms"
-              series={[{ name: "平均延迟", color: "var(--accent)", values: latencyValues }]}
+              series={latencyTrendView.series}
               emptyText={trendsLoading ? "正在加载延迟趋势…" : "暂无延迟趋势样本"}
               onRangeChange={handleRangeChange}
             />
@@ -317,7 +316,7 @@ export const OverviewSection: React.FC<OverviewSectionProps> = ({
                           />
                         </td>
                         <td className="font-mono-code tabular px-4 py-2 text-right text-[var(--ink-2)]">
-                          {stat.avg_latency_ms != null ? `${Math.round(stat.avg_latency_ms)} ms` : "—"}
+                          {fmtLatencyMs(stat.avg_latency_ms)}
                         </td>
                       </tr>
                     );

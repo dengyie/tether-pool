@@ -364,9 +364,13 @@ def parse_subscription_payload(raw: str) -> Tuple[List[Dict[str, Any]], str, int
 
 
 _CN_REGION = {
-    "新加坡": "sg", "香港": "hk", "台湾": "tw", "日本": "jp", "韩国": "kr",
-    "美国": "us", "加拿大": "ca", "英国": "gb", "德国": "de", "法国": "fr",
-    "荷兰": "nl", "瑞士": "ch", "俄罗斯": "ru", "越南": "vn",
+    "新加坡": "sg", "香港": "hk", "台湾": "tw", "台灣": "tw", "台北": "tw",
+    "澳門": "mo", "澳门": "mo",
+    "日本": "jp", "韩国": "kr", "韓國": "kr",
+    "美国": "us", "美國": "us", "加拿大": "ca",
+    "英国": "gb", "英國": "gb", "德国": "de", "德國": "de",
+    "法国": "fr", "法國": "fr", "荷兰": "nl", "荷蘭": "nl",
+    "瑞士": "ch", "俄罗斯": "ru", "越南": "vn",
     "马来西亚": "my", "泰国": "th", "菲律宾": "ph",
     "澳大利亚": "au", "土耳其": "tr", "阿联酋": "ae", "巴西": "br",
     "印度尼西亚": "id", "印度": "in", "印尼": "id",
@@ -385,6 +389,7 @@ _EN_REGION = {
     "singapore": "sg",
     "hongkong": "hk", "hong kong": "hk",
     "taiwan": "tw", "taipei": "tw",
+    "macau": "mo", "macao": "mo",
     "frankfurt": "de", "germany": "de", "berlin": "de",
     "california": "us-west", "los angeles": "us-west", "seattle": "us-west",
     "london": "gb", "united kingdom": "gb",
@@ -398,6 +403,29 @@ _EN_REGION_PAT = re.compile(
     r"\b(?:" + "|".join(sorted(_EN_REGION, key=len, reverse=True)) + r")\d?\b",
     re.IGNORECASE,
 )
+_SAR_TW_REGIONS = frozenset({"hk", "tw", "mo"})
+_SAR_TW_ISO_PAT = re.compile(
+    r"(?<![A-Za-z])(hk|tw|mo)(?=\d*(?:[^A-Za-z]|$))",
+    re.IGNORECASE,
+)
+
+
+def _sar_or_tw_indicator(name: str) -> Optional[str]:
+    """Check HK/TW/MO markers before trusting a CN flag emoji."""
+    cn_match = next(
+        (v for k, v in _CN_REGION.items() if v in _SAR_TW_REGIONS and k in name),
+        None,
+    )
+    if cn_match:
+        return cn_match
+    for en_match in _EN_REGION_PAT.finditer(name):
+        en_cc = _EN_REGION[en_match.group(0).rstrip("0123456789").lower()]
+        if en_cc in _SAR_TW_REGIONS:
+            return en_cc
+    iso_match = _SAR_TW_ISO_PAT.search(name)
+    if iso_match:
+        return iso_match.group(1).lower()
+    return None
 
 
 def _flag_cc(name: str) -> Optional[str]:
@@ -411,6 +439,8 @@ def _flag_cc(name: str) -> Optional[str]:
 def region_of(name: str) -> str:
     """Infer canonical pool region tag from a proxy display name."""
     cc = _flag_cc(name)
+    if cc == "cn":
+        cc = _sar_or_tw_indicator(name) or cc
     if not cc:
         m = re.search(r"(?:^|s\d-)([A-Z]{2})(?:[\s_-]|$)", name)
         cc = m.group(1).lower() if m else None

@@ -144,17 +144,48 @@ export function useIpPoolController({
     [csrf]
   );
 
+  const overviewAbortRef = useRef<AbortController | null>(null);
+  const overviewReqIdRef = useRef(0);
+
+  const fetchLatestOverview = useCallback(
+    async ({ silent }: { silent: boolean }) => {
+      const reqId = ++overviewReqIdRef.current;
+      overviewAbortRef.current?.abort();
+      const controller = new AbortController();
+      overviewAbortRef.current = controller;
+
+      if (!silent) setReloading(true);
+      try {
+        const next = await apiJson<PoolAdminOverview>("/ippool/api/overview", csrf, {
+          signal: controller.signal,
+        });
+        if (reqId !== overviewReqIdRef.current || controller.signal.aborted) return;
+        setOverview(next);
+      } catch (err) {
+        if (
+          controller.signal.aborted ||
+          reqId !== overviewReqIdRef.current ||
+          (err instanceof DOMException && err.name === "AbortError") ||
+          (err instanceof Error && err.name === "AbortError")
+        ) {
+          return;
+        }
+        if (!silent) {
+          pushToast(err instanceof Error ? err.message : "刷新池概览失败", "error");
+        }
+      } finally {
+        if (reqId === overviewReqIdRef.current) {
+          if (overviewAbortRef.current === controller) overviewAbortRef.current = null;
+          setReloading(false);
+        }
+      }
+    },
+    [csrf, pushToast, setOverview]
+  );
+
   const refreshOverview = useCallback(async () => {
-    setReloading(true);
-    try {
-      const next = await apiJson<PoolAdminOverview>("/ippool/api/overview", csrf);
-      setOverview(next);
-    } catch (err) {
-      pushToast(err instanceof Error ? err.message : "刷新池概览失败", "error");
-    } finally {
-      setReloading(false);
-    }
-  }, [csrf, pushToast, setOverview]);
+    await fetchLatestOverview({ silent: false });
+  }, [fetchLatestOverview]);
 
   const loadNodes = useCallback(
     async (targetPage = nodesPage, searchOverride?: string) => {
@@ -316,12 +347,13 @@ export function useIpPoolController({
     }
     wasRunningRef.current = true;
     const timer = window.setInterval(() => {
-      void apiJson<PoolAdminOverview>("/ippool/api/overview", csrf)
-        .then((next) => setOverview(next))
-        .catch(() => undefined);
+      void fetchLatestOverview({ silent: true });
     }, 3000);
-    return () => window.clearInterval(timer);
-  }, [runningJobFlag, csrf, refreshOverview, setOverview]);
+    return () => {
+      window.clearInterval(timer);
+      overviewAbortRef.current?.abort();
+    };
+  }, [runningJobFlag, fetchLatestOverview, refreshOverview]);
 
   const summary = overview.summary;
   const subsData = overview.subscriptions;

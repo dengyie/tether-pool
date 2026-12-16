@@ -50,6 +50,10 @@ export interface PoolNode {
   delay?: number | null;
   fails?: number;
   udp?: boolean;
+  source?: string;
+  region?: string;
+  group?: string;
+  tags?: string[];
 }
 
 export interface PoolCounts {
@@ -249,6 +253,9 @@ export type PageBootstrap =
       error: string;
       aligned: boolean | null;
       alignedAt: string;
+      pool_p50_latency_ms?: number | null;
+      pool_p90_latency_ms?: number | null;
+      poolShowcase?: PublicPoolShowcase | null;
     }
   | {
       page: "clients";

@@ -10,16 +10,10 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import List, Optional, Dict, Tuple, Any
-from datetime import datetime, timedelta
+from typing import Optional
+from datetime import datetime
 from contextlib import contextmanager
-from core.models import (
-    ProxyNode, ProbeResult, LeaseInfo, PoolStats, HealthStatus,
-    CircuitEvent, RelayMode, IpCooldownRecord, BatteryEventReport,
-    Tier, BindingChangeRecord, BanRecord
-)
-from core.circuit import CircuitBreaker
-from core.quality import IPQualityEvaluator
+from core.models import ProxyNode, RelayMode, Tier
 
 DB_PATH = os.environ.get("IP_POOL_DB", os.path.join(os.path.dirname(os.path.dirname(__file__)), "data", "ip_pool.db"))
 
@@ -36,15 +30,24 @@ def derive_telemetry_db_path(db_path: str) -> str:
 
 
 
+_SENTINEL_COUNTRY_CODES = frozenset({
+    "aa", "xx", "zz", "t1",
+    "xa", "xb", "xc", "xd", "xe", "xf", "xg", "xh", "xi", "xj",
+    "xl", "xm", "xn", "xo", "xp", "xq", "xr", "xs", "xt", "xu",
+    "xv", "xw", "xy", "xz",
+})
+
+
 def region_from_country(cc: Optional[str]) -> Optional[str]:
     """出口国家码 -> 池内 region 约定值 (与 sub_pool_refresh.region_of 同语义):
     us -> us-west (区域桶名), 其他国家 -> 小写 ISO 码 (de/ca/nl/...)。
-    输入为空/非法时返回 None (调用方据此跳过纠偏, 宁缺勿错)。
+    输入为空/非法或非 ISO 哨兵码 (如 Cloudflare trace 的 XX/T1/ZZ) 时返回 None
+    (调用方据此跳过纠偏, 宁缺勿错)。
     """
     if not cc or not isinstance(cc, str):
         return None
     c = cc.strip().lower()
-    if len(c) != 2 or not c.isalpha():
+    if len(c) != 2 or not c.isalpha() or c in _SENTINEL_COUNTRY_CODES:
         return None
     return "us-west" if c == "us" else c
 

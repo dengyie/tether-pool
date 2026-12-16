@@ -7,7 +7,13 @@ export interface MetricSeries {
   /** line color (any CSS color) */
   color: string;
   /** one value per point, aligned with `labels` */
-  values: number[];
+  values: Array<number | null>;
+}
+
+export interface MetricSummaryBadge {
+  label: string;
+  value: string;
+  tone?: "ok" | "warn" | "accent" | "neutral";
 }
 
 export interface MetricLineChartProps {
@@ -19,6 +25,8 @@ export interface MetricLineChartProps {
   delta?: string;
   /** direction of the delta chip */
   deltaTone?: "up" | "down" | "flat";
+  /** optional compact telemetry summary pills (e.g. P50 / P90 / Mean) */
+  summaryBadges?: MetricSummaryBadge[];
   /** time-range pills, e.g. ["24h", "7d", "30d", "90d"] */
   ranges?: string[];
   /** default active range key */
@@ -33,6 +41,13 @@ export interface MetricLineChartProps {
   onRangeChange?: (range: string) => void;
   className?: string;
 }
+
+const BADGE_TONE: Record<NonNullable<MetricSummaryBadge["tone"]>, string> = {
+  ok: "bg-[var(--ok-wash)] text-[var(--ok)]",
+  warn: "bg-[var(--warn-wash)] text-[var(--warn)]",
+  accent: "bg-[var(--accent-wash)] text-[var(--accent-ink)]",
+  neutral: "bg-[var(--surface-2)] text-[var(--ink-2)]",
+};
 
 const HEIGHT = 160;
 const PAD_LEFT = 30;
@@ -59,11 +74,34 @@ function smoothPath(pts: Array<[number, number]>): string {
   return d;
 }
 
+function segmentedSmoothPath(
+  values: Array<number | null>,
+  xAt: (i: number) => number,
+  yAt: (v: number) => number
+): string {
+  const segments: Array<Array<[number, number]>> = [];
+  let current: Array<[number, number]> = [];
+  values.forEach((v, i) => {
+    if (v === null || v === undefined) {
+      if (current.length > 0) {
+        segments.push(current);
+        current = [];
+      }
+      return;
+    }
+    const safe = typeof v === "number" && Number.isFinite(v) ? v : 0;
+    current.push([xAt(i), yAt(safe)]);
+  });
+  if (current.length > 0) segments.push(current);
+  return segments.map((seg) => smoothPath(seg)).filter(Boolean).join(" ");
+}
+
 export default function MetricLineChart({
   headline = "指标趋势",
   value = "0",
   delta,
   deltaTone = "flat",
+  summaryBadges,
   ranges = [],
   defaultRange,
   labels = [],
@@ -89,7 +127,7 @@ export default function MetricLineChart({
   );
   const rawMax = finiteValues.length > 0 ? Math.max(...finiteValues, 0) : 0;
   const max = rawMax > 0 ? rawMax : 2;
-  const hasData = n > 0 && series.some((s) => s.values.length > 0);
+  const hasData = n > 0 && series.some((s) => s.values.some((v) => v !== null && v !== undefined));
   const plotH = HEIGHT - PAD_BOTTOM - 8;
 
   const xAt = (i: number) => PAD_LEFT + (n > 1 ? (PLOT_W * i) / (n - 1) : PLOT_W / 2);
@@ -113,15 +151,15 @@ export default function MetricLineChart({
   return (
     <div
       data-metric-line-chart
-      className={`rounded-2xl border border-[var(--line)] bg-[var(--surface)] mc-glass p-5 shadow-[var(--shadow)] ${className}`}
+      className={`flex flex-col rounded-2xl border border-[var(--line)] bg-[var(--surface)] mc-glass p-5 shadow-[var(--shadow)] ${className}`}
     >
-      <div className="flex flex-wrap items-start justify-between gap-2">
-        <div>
+      <div data-metric-line-header className="flex items-start justify-between gap-2">
+        <div className="min-w-0 flex-1">
           <p data-metric-line-title className="text-xs font-medium text-[var(--ink-2)]">{headline}</p>
-          <p className="mt-0.5 flex items-center gap-2">
-            <span data-metric-line-value className="font-mono-code tabular text-2xl font-semibold text-[var(--ink)]">{value}</span>
+          <p className="mt-0.5 flex flex-wrap items-center gap-2">
+            <span data-metric-line-value className="font-mono-code tabular whitespace-nowrap text-2xl font-semibold text-[var(--ink)]">{value}</span>
             {delta ? (
-              <span data-metric-line-delta className={`tabular rounded-full px-2 py-0.5 text-[11px] font-medium ${deltaCls}`}>
+              <span data-metric-line-delta className={`tabular whitespace-nowrap rounded-full px-2 py-0.5 text-[11px] font-medium ${deltaCls}`}>
                 {deltaArrow} {delta}
               </span>
             ) : null}
@@ -132,7 +170,7 @@ export default function MetricLineChart({
             data-metric-line-ranges
             role="tablist"
             aria-label="时间范围"
-            className="flex items-center gap-0.5 rounded-lg border border-[var(--line)] bg-[var(--surface-2)] p-0.5"
+            className="flex shrink-0 items-center gap-0.5 rounded-lg border border-[var(--line)] bg-[var(--surface-2)] p-0.5"
           >
             {rangeList.map((r) => (
               <button
@@ -155,7 +193,24 @@ export default function MetricLineChart({
         )}
       </div>
 
-      <div className="relative mt-3" style={{ height: HEIGHT }}>
+      {summaryBadges && summaryBadges.length > 0 ? (
+        <div data-metric-line-badges className="mt-2 flex flex-wrap items-center gap-1.5">
+          {summaryBadges.map((b) => (
+            <span
+              key={b.label}
+              className={`font-mono-code tabular inline-flex items-center gap-1 whitespace-nowrap rounded-full px-2 py-0.5 text-[10.5px] font-medium ${
+                BADGE_TONE[b.tone || "neutral"]
+              }`}
+            >
+              <span className="opacity-80">{b.label}</span>
+              <span className="font-semibold">{b.value}</span>
+            </span>
+          ))}
+        </div>
+      ) : null}
+
+      <div className="mt-auto pt-3">
+        <div className="relative" style={{ height: HEIGHT }}>
         {!hasData ? (
           <div className="flex h-full items-center justify-center rounded-xl border border-dashed border-[var(--line)] text-xs text-[var(--ink-3)]">
             {emptyText}
@@ -188,23 +243,17 @@ export default function MetricLineChart({
             );
           })}
 
-          {series.map((s) => {
-            const pts: Array<[number, number]> = s.values.map((v, i) => [
-              xAt(i),
-              yAt(typeof v === "number" && Number.isFinite(v) ? v : 0),
-            ]);
-            return (
-              <path
-                key={s.name}
-                d={smoothPath(pts)}
-                fill="none"
-                stroke={s.color}
-                strokeWidth={2}
-                vectorEffect="non-scaling-stroke"
-                strokeLinecap="round"
-              />
-            );
-          })}
+          {series.map((s) => (
+            <path
+              key={s.name}
+              d={segmentedSmoothPath(s.values, xAt, yAt)}
+              fill="none"
+              stroke={s.color}
+              strokeWidth={2}
+              vectorEffect="non-scaling-stroke"
+              strokeLinecap="round"
+            />
+          ))}
 
           {/* hover guides + markers (SVG shapes only; text stays in HTML overlay) */}
           {hover !== null && n > 0 ? (
@@ -221,6 +270,7 @@ export default function MetricLineChart({
               />
               {series.map((s) => {
                 const rawHover = s.values[hover];
+                if (rawHover === null || rawHover === undefined) return null;
                 const safeHover =
                   typeof rawHover === "number" && Number.isFinite(rawHover) ? rawHover : 0;
                 return (
@@ -309,9 +359,8 @@ export default function MetricLineChart({
                   <span className="text-[var(--ink-2)]">{s.name}</span>
                   <span className="font-mono-code tabular ml-auto font-medium text-[var(--ink)]">
                     {typeof s.values[hover] === "number" && Number.isFinite(s.values[hover])
-                      ? s.values[hover]
-                      : 0}
-                    {unit}
+                      ? `${s.values[hover]}${unit}`
+                      : "—"}
                   </span>
                 </p>
               ))}
@@ -320,6 +369,7 @@ export default function MetricLineChart({
         </div>
         </>
         )}
+        </div>
       </div>
 
       {/* legend */}

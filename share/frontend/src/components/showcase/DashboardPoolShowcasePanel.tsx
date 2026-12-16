@@ -8,6 +8,7 @@ import { StatusIndicator } from "../awesome-ui/StatusIndicator";
 import { Tag } from "../awesome-ui/Tag";
 import { TargetGauge } from "../awesome-ui/TargetGauge";
 import { UiIcon } from "../awesome-ui/UiIcon";
+import { fmtLatencyMs, resolveShowcaseLatency } from "../../lib/format";
 import type { UserRole } from "../../types/bootstrap";
 import type { PublicPoolShowcase } from "../../types/ippool";
 
@@ -38,6 +39,7 @@ export const DashboardPoolShowcasePanel: React.FC<DashboardPoolShowcasePanelProp
   className = "",
 }) => {
   const reachable = Boolean(showcase?.pool_reachable);
+  const latencyMeta = useMemo(() => resolveShowcaseLatency(showcase), [showcase]);
 
   const stripMetrics = useMemo<MetricStripItem[]>(() => {
     if (!showcase || !reachable) return [];
@@ -60,14 +62,21 @@ export const DashboardPoolShowcasePanel: React.FC<DashboardPoolShowcasePanelProp
         deltaLabel: `精选 ${showcase.share_export.region_count} 区`,
         icon: "globe",
       },
-      {
-        label: "平均延迟",
-        value: showcase.avg_latency_ms != null ? `${Math.round(showcase.avg_latency_ms)} ms` : "—",
-        deltaLabel: "实时探测均值",
-        icon: "zap",
-      },
+      latencyMeta.hasCurated
+        ? {
+            label: "精选 P50 中位延迟",
+            value: fmtLatencyMs(latencyMeta.p50),
+            deltaLabel: `P90 ${fmtLatencyMs(latencyMeta.p90)} · 均值 ${fmtLatencyMs(latencyMeta.avg)}`,
+            icon: "zap",
+          }
+        : {
+            label: "平均延迟",
+            value: fmtLatencyMs(latencyMeta.avg),
+            deltaLabel: "实时探测均值",
+            icon: "zap",
+          },
     ];
-  }, [showcase, reachable]);
+  }, [showcase, reachable, latencyMeta]);
 
   const topShareRegions = useMemo<SegmentBreakdownItem[]>(() => {
     if (!showcase || !reachable) return [];
@@ -95,8 +104,8 @@ export const DashboardPoolShowcasePanel: React.FC<DashboardPoolShowcasePanelProp
             status={reachable ? "online" : "offline"}
             label={reachable ? "引擎在线" : "观测待机"}
             pingMs={
-              reachable && showcase?.avg_latency_ms != null
-                ? Math.round(showcase.avg_latency_ms)
+              reachable && latencyMeta.headline != null
+                ? Math.round(latencyMeta.headline)
                 : undefined
             }
           />
@@ -193,6 +202,7 @@ export const DashboardPoolShowcasePanel: React.FC<DashboardPoolShowcasePanelProp
                   headlineUnit="条精选"
                   caption="Clash 精选 Top 地区"
                   unit=" 条"
+                  compact
                   items={topShareRegions}
                 />
               ) : (

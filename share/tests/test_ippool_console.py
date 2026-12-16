@@ -1071,6 +1071,23 @@ class IpPoolConsoleTests(unittest.TestCase):
         self.assertEqual(norm["bindings_count"], 0)
         json.dumps(norm, allow_nan=False)
 
+        neg_norm = pool_admin._normalize_node_item({
+            "name": "neg-node",
+            "latency_ms": -5.0,
+            "ewma_latency_ms": float("nan"),
+        })
+        self.assertIsNone(neg_norm["latency_ms"])
+        self.assertIsNone(neg_norm["ewma_latency_ms"])
+        pos_norm = pool_admin._normalize_node_item({
+            "name": "ok-node",
+            "latency_ms": 42.36,
+            "ewma_latency_ms": 51.44,
+        })
+        self.assertEqual(pos_norm["latency_ms"], 42.4)
+        self.assertEqual(pos_norm["ewma_latency_ms"], 51.4)
+        json.dumps(neg_norm, allow_nan=False)
+        json.dumps(pos_norm, allow_nan=False)
+
         admin_cfg = pool_admin.PoolAdminConfig(api_base="http://127.0.0.1:9100", read_token="rt", admin_token="at")
         with mock.patch.object(
             pool_admin,
@@ -1298,10 +1315,14 @@ class IpPoolConsoleTests(unittest.TestCase):
                 self.assertEqual(t_data["bucket_minutes"], exp_b)
                 self.assertEqual(t_data["health_rate_pct"], [90.0, 0.0])
                 self.assertEqual(t_data["avg_latency_ms"], [44.2, None])
+                self.assertEqual(t_data["p50_latency_ms"], [])
+                self.assertEqual(t_data["p90_latency_ms"], [])
                 self.assertEqual(t_data["summary"], {
                     "current_health_rate_pct": 95.0,
                     "delta_health_rate_pct": None,
                     "current_avg_latency_ms": 42.3,
+                    "current_p50_latency_ms": None,
+                    "current_p90_latency_ms": None,
                     "total_probes": 220,
                     "ok_probes": 204,
                 })
@@ -1342,10 +1363,14 @@ class IpPoolConsoleTests(unittest.TestCase):
             self.assertEqual(empty_data["labels"], [])
             self.assertEqual(empty_data["health_rate_pct"], [])
             self.assertEqual(empty_data["avg_latency_ms"], [])
+            self.assertEqual(empty_data["p50_latency_ms"], [])
+            self.assertEqual(empty_data["p90_latency_ms"], [])
             self.assertEqual(empty_data["summary"], {
                 "current_health_rate_pct": None,
                 "delta_health_rate_pct": None,
                 "current_avg_latency_ms": None,
+                "current_p50_latency_ms": None,
+                "current_p90_latency_ms": None,
                 "total_probes": 0,
                 "ok_probes": 0,
             })
@@ -1441,6 +1466,410 @@ class IpPoolConsoleTests(unittest.TestCase):
             st_login, _, raw_login = self._req("/login")
             self.assertEqual(st_login, 200)
             self._assert_no_admin_ippool_chunk(raw_login.decode("utf-8"))
+
+    def test_wave7_canonical_region_merging_and_45_plus_labels(self):
+        import pool_admin
+
+        self.assertEqual(pool_admin.canonical_region.__module__, "mango_shared.region")
+        self.assertGreaterEqual(len(pool_admin._PUBLIC_REGION_LABELS), 45)
+
+        expected_labels = {
+            "hk": "中国香港",
+            "tw": "中国台湾",
+            "mo": "中国澳门",
+            "jp": "日本",
+            "sg": "新加坡",
+            "kr": "韩国",
+            "us": "美国",
+            "us-west": "美西",
+            "us-east": "美东",
+            "us-central": "美中",
+            "de": "德国",
+            "nl": "荷兰",
+            "gb": "英国",
+            "fr": "法国",
+            "ca": "加拿大",
+            "au": "澳大利亚",
+            "in": "印度",
+            "id": "印尼",
+            "th": "泰国",
+            "vn": "越南",
+            "my": "马来西亚",
+            "ph": "菲律宾",
+            "pl": "波兰",
+            "it": "意大利",
+            "es": "西班牙",
+            "pt": "葡萄牙",
+            "ch": "瑞士",
+            "se": "瑞典",
+            "no": "挪威",
+            "fi": "芬兰",
+            "dk": "丹麦",
+            "ie": "爱尔兰",
+            "at": "奥地利",
+            "be": "比利时",
+            "cz": "捷克",
+            "ro": "罗马尼亚",
+            "hu": "匈牙利",
+            "gr": "希腊",
+            "tr": "土耳其",
+            "ru": "俄罗斯",
+            "ua": "乌克兰",
+            "br": "巴西",
+            "ar": "阿根廷",
+            "mx": "墨西哥",
+            "cl": "智利",
+            "za": "南非",
+            "ae": "阿联酋",
+            "il": "以色列",
+            "sa": "沙特",
+            "nz": "新西兰",
+            "cm": "喀麦隆",
+            "misc": "其他地区",
+        }
+        for code, expected in expected_labels.items():
+            self.assertEqual(pool_admin._public_region_label(code), expected, code)
+
+        # Aliases and unknown region codes degrade safely without KeyError
+        self.assertEqual(pool_admin._public_region_label("Singapore"), "新加坡")
+        self.assertEqual(pool_admin._public_region_label("india"), "印度")
+        self.assertEqual(pool_admin._public_region_label("uk"), "英国")
+        self.assertEqual(pool_admin._public_region_label("zz"), "ZZ")
+        self.assertEqual(pool_admin._public_region_label("unknown_long_region"), "其他地区")
+        self.assertEqual(pool_admin._public_region_label(""), "其他地区")
+
+        # china -> cn is excluded BEFORE aggregation
+        self.assertTrue(pool_admin._is_public_excluded_region("china"))
+        self.assertTrue(pool_admin._is_public_excluded_region("China"))
+        self.assertTrue(pool_admin._is_public_excluded_region("cn-east"))
+
+        pool_admin.clear_public_showcase_cache()
+        alias_summary = {
+            "generated_at": "2026-12-17T06:00:00Z",
+            "pool_health": {"total_nodes": 50, "by_status": {"healthy": 40}},
+            "regions": {
+                "singapore": {"total": 10, "healthy": 8, "avg_latency_ms": 50.0},
+                "sg": {"total": 6, "healthy": 4, "avg_latency_ms": 80.0},
+                "india": {"total": 4, "healthy": 3, "avg_latency_ms": 90.0},
+                "in": {"total": 2, "healthy": 1, "avg_latency_ms": 130.0},
+                "uk": {"total": 5, "healthy": 5, "avg_latency_ms": 150.0},
+                "gb": {"total": 5, "healthy": 5, "avg_latency_ms": 170.0},
+                "china": {"total": 12, "healthy": 12, "avg_latency_ms": 10.0},
+                "cn": {"total": 8, "healthy": 8, "avg_latency_ms": 12.0},
+                "us-west": {"total": 4, "healthy": 4, "avg_latency_ms": 110.0},
+                "id": {"total": 3, "healthy": 2, "avg_latency_ms": 75.0},
+                "th": {"total": 2, "healthy": 2, "avg_latency_ms": 65.0},
+                "it": {"total": 1, "healthy": 1, "avg_latency_ms": 180.0},
+            },
+            "share_export": {
+                "count": 20,
+                "limit": 100,
+                "eligible": 40,
+                "qualified": 30,
+                "regions": {
+                    "singapore": 3,
+                    "sg": 4,
+                    "india": 2,
+                    "in": 1,
+                    "uk": 2,
+                    "gb": 3,
+                    "china": 9,
+                    "us-central": 2,
+                    "id": 1,
+                },
+            },
+        }
+        with mock.patch.object(pool_admin, "_pool_request", return_value=(200, alias_summary)):
+            showcase = pool_admin.fetch_public_pool_showcase(self.srv_mod.STATE)
+
+        reg_map = {r["code"]: r for r in showcase["regions"]}
+        self.assertNotIn("singapore", reg_map)
+        self.assertNotIn("india", reg_map)
+        self.assertNotIn("uk", reg_map)
+        self.assertNotIn("china", reg_map)
+        self.assertNotIn("cn", reg_map)
+        self.assertEqual(reg_map["sg"]["label"], "新加坡")
+        self.assertEqual(reg_map["sg"]["total"], 16)
+        self.assertEqual(reg_map["sg"]["healthy"], 12)
+        self.assertEqual(reg_map["sg"]["avg_latency_ms"], round((50.0 * 8 + 80.0 * 4) / 12, 1))
+        self.assertEqual(reg_map["in"]["label"], "印度")
+        self.assertEqual(reg_map["in"]["total"], 6)
+        self.assertEqual(reg_map["in"]["healthy"], 4)
+        self.assertEqual(reg_map["in"]["avg_latency_ms"], 100.0)
+        self.assertEqual(reg_map["gb"]["label"], "英国")
+        self.assertEqual(reg_map["gb"]["total"], 10)
+        self.assertEqual(reg_map["gb"]["healthy"], 10)
+        self.assertEqual(reg_map["gb"]["avg_latency_ms"], 160.0)
+        self.assertEqual(reg_map["us-west"]["label"], "美西")
+        self.assertEqual(reg_map["id"]["label"], "印尼")
+        self.assertEqual(reg_map["th"]["label"], "泰国")
+        self.assertEqual(reg_map["it"]["label"], "意大利")
+
+        se_map = {r["code"]: r for r in showcase["share_export"]["regions"]}
+        self.assertNotIn("china", se_map)
+        self.assertNotIn("cn", se_map)
+        self.assertNotIn("singapore", se_map)
+        self.assertNotIn("uk", se_map)
+        self.assertEqual(se_map["sg"], {"code": "sg", "label": "新加坡", "count": 7})
+        self.assertEqual(se_map["in"], {"code": "in", "label": "印度", "count": 3})
+        self.assertEqual(se_map["gb"], {"code": "gb", "label": "英国", "count": 5})
+        self.assertEqual(se_map["us-central"], {"code": "us-central", "label": "美中", "count": 2})
+
+        # Admin overview also canonicalizes region maps without leaking forbidden keys
+        with mock.patch.object(pool_admin, "_pool_request", return_value=(200, alias_summary)):
+            ov = pool_admin.fetch_overview(self.srv_mod.STATE)
+        ov_regs = ov["summary"]["regions"]
+        self.assertNotIn("singapore", ov_regs)
+        self.assertEqual(ov_regs["sg"]["total"], 16)
+        self.assertEqual(ov_regs["cn"]["total"], 20)
+        self.assertEqual(ov["summary"]["share_export"]["regions"]["sg"], 7)
+
+    def test_wave7_p50_p90_passthrough_null_preservation_and_poison_stripping(self):
+        import pool_admin
+
+        pool_admin.clear_public_showcase_cache()
+        summary_with_percentiles = {
+            "generated_at": "2026-12-17T06:10:00Z",
+            "pool_health": {"total_nodes": 100, "by_status": {"healthy": 85}},
+            "regions": {"hk": {"total": 20, "healthy": 18, "avg_latency_ms": 42.6}},
+            "share_export": {
+                "count": 100,
+                "limit": 100,
+                "eligible": 90,
+                "qualified": 85,
+                "regions": {"hk": 20},
+                "p50_latency_ms": 64.24,
+                "p90_latency_ms": 148.76,
+                "avg_latency_ms": 79.11,
+                "host": "10.144.144.9",
+                "password": "SECRET_EXPORT_PW",
+            },
+            "trends_24h": {
+                "current_p50_latency_ms": 68.4,
+                "current_p90_latency_ms": 152.9,
+                "current_avg_latency_ms": 88.2,
+                "host": "10.144.144.10",
+                "token": "SECRET_TREND_TOKEN",
+            },
+            "trends": {
+                "current_p50_latency_ms": 70.1,
+                "current_p90_latency_ms": 160.2,
+                "current_avg_latency_ms": 92.3,
+                "exit_ip": "203.0.113.55",
+            },
+        }
+        trends_with_percentiles = {
+            "generated_at": "2026-12-17T06:10:00Z",
+            "labels": ["04:00", "05:00", "06:00"],
+            "probe_total": [100, 100, 100],
+            "probe_ok": [90, 95, 92],
+            "health_rate_pct": [90.0, 95.0, 92.0],
+            "avg_latency_ms": [88.4, float("nan"), 75.2],
+            "p50_latency_ms": [61.2, None, ""],
+            "p90_latency_ms": [140.5, float("inf"), -12.0],
+            "summary": {
+                "current_health_rate_pct": 92.0,
+                "delta_health_rate_pct": 2.0,
+                "current_avg_latency_ms": 75.2,
+                "current_p50_latency_ms": 61.2,
+                "current_p90_latency_ms": 140.5,
+                "total_probes": 300,
+                "ok_probes": 277,
+                "token": "SECRET_SUMMARY_TOK",
+            },
+            "host": "10.144.144.12",
+            "proxy_url": "http://secret:pass@10.144.144.12:8080",
+        }
+
+        def _fake(cfg, method, path, **kw):
+            if path.startswith("/v1/observability/summary"):
+                return 200, summary_with_percentiles
+            if path.startswith("/v1/observability/trends"):
+                return 200, trends_with_percentiles
+            return 200, {}
+
+        with mock.patch.object(pool_admin, "_pool_request", side_effect=_fake):
+            st_ov, _, raw_ov = self._req("/ippool/api/public/overview")
+            self.assertEqual(st_ov, 200)
+            ov_text = raw_ov.decode("utf-8")
+            ov = json.loads(ov_text)
+            self.assertEqual(ov["share_export"]["p50_latency_ms"], 64.2)
+            self.assertEqual(ov["share_export"]["p90_latency_ms"], 148.8)
+            self.assertEqual(ov["share_export"]["avg_latency_ms"], 79.1)
+            self.assertEqual(ov["trends_24h"]["current_p50_latency_ms"], 68.4)
+            self.assertEqual(ov["trends_24h"]["current_p90_latency_ms"], 152.9)
+            self.assertEqual(ov["trends_24h"]["current_avg_latency_ms"], 88.2)
+            self.assertEqual(ov["trends"]["current_p50_latency_ms"], 70.1)
+            self.assertEqual(ov["trends"]["current_p90_latency_ms"], 160.2)
+            self.assertEqual(ov["trends"]["current_avg_latency_ms"], 92.3)
+            for secret in ("10.144.144", "SECRET_EXPORT_PW", "SECRET_TREND_TOKEN", "203.0.113.55", "exit_ip"):
+                self.assertNotIn(secret, ov_text)
+
+            st_tr, _, raw_tr = self._req("/ippool/api/public/trends?hours=24")
+            self.assertEqual(st_tr, 200)
+            tr_text = raw_tr.decode("utf-8")
+            tr = json.loads(tr_text)
+            self.assertEqual(tr["avg_latency_ms"], [88.4, None, 75.2])
+            self.assertEqual(tr["p50_latency_ms"], [61.2, None, None])
+            self.assertEqual(tr["p90_latency_ms"], [140.5, None, None])
+            self.assertEqual(tr["summary"]["current_p50_latency_ms"], 61.2)
+            self.assertEqual(tr["summary"]["current_p90_latency_ms"], 140.5)
+            self.assertEqual(tr["summary"]["current_avg_latency_ms"], 75.2)
+            for secret in ("10.144.144", "SECRET_SUMMARY_TOK", "proxy_url", "host"):
+                self.assertNotIn(secret, tr_text)
+
+            # Admin trends endpoint also sanitizes NaN/Inf/empty & strips forbidden keys
+            st_adm_tr, _, raw_adm_tr = self._req("/ippool/api/trends?hours=24", cookie=self._admin_cookie())
+            self.assertEqual(st_adm_tr, 200)
+            adm_tr_text = raw_adm_tr.decode("utf-8")
+            adm_tr = json.loads(adm_tr_text)
+            self.assertEqual(adm_tr["p50_latency_ms"], [61.2, None, None])
+            self.assertEqual(adm_tr["p90_latency_ms"], [140.5, None, None])
+            self.assertEqual(adm_tr["avg_latency_ms"], [88.4, None, 75.2])
+            self.assertEqual(adm_tr["summary"]["current_p50_latency_ms"], 61.2)
+            self.assertEqual(adm_tr["summary"]["current_p90_latency_ms"], 140.5)
+            self.assertNotIn("SECRET_SUMMARY_TOK", adm_tr_text)
+            self.assertNotIn("proxy_url", adm_tr_text)
+
+        # Empty, None, NaN, Inf MUST become None (never fake 0!)
+        pool_admin.clear_public_showcase_cache()
+        non_finite_summary = {
+            "pool_health": {"total_nodes": 5, "by_status": {"healthy": 5}},
+            "share_export": {
+                "count": 0,
+                "p50_latency_ms": float("nan"),
+                "p90_latency_ms": "",
+                "avg_latency_ms": float("inf"),
+            },
+            "trends_24h": {
+                "current_p50_latency_ms": None,
+                "current_p90_latency_ms": float("-inf"),
+                "current_avg_latency_ms": "   ",
+            },
+        }
+        non_finite_trends = {
+            "labels": ["06:00"],
+            "health_rate_pct": [0.0],
+            "avg_latency_ms": [float("nan")],
+            "p50_latency_ms": [""],
+            "p90_latency_ms": [None],
+            "summary": {
+                "current_p50_latency_ms": float("nan"),
+                "current_p90_latency_ms": float("inf"),
+                "current_avg_latency_ms": "",
+            },
+        }
+        with mock.patch.object(
+            pool_admin,
+            "_pool_request",
+            side_effect=lambda cfg, method, path, **kw: (
+                (200, non_finite_summary) if "summary" in path else (200, non_finite_trends)
+            ),
+        ):
+            sc_nf = pool_admin.fetch_public_pool_showcase(self.srv_mod.STATE)
+            self.assertIsNone(sc_nf["share_export"]["p50_latency_ms"])
+            self.assertIsNone(sc_nf["share_export"]["p90_latency_ms"])
+            self.assertIsNone(sc_nf["share_export"]["avg_latency_ms"])
+            self.assertIsNone(sc_nf["trends_24h"]["current_p50_latency_ms"])
+            self.assertIsNone(sc_nf["trends_24h"]["current_p90_latency_ms"])
+            self.assertIsNone(sc_nf["trends_24h"]["current_avg_latency_ms"])
+            json.dumps(sc_nf, allow_nan=False)
+
+            code_nf, tr_nf = pool_admin.fetch_public_trends(hours=24)
+            self.assertEqual(code_nf, 200)
+            self.assertEqual(tr_nf["avg_latency_ms"], [None])
+            self.assertEqual(tr_nf["p50_latency_ms"], [None])
+            self.assertEqual(tr_nf["p90_latency_ms"], [None])
+            self.assertIsNone(tr_nf["summary"]["current_p50_latency_ms"])
+            self.assertIsNone(tr_nf["summary"]["current_p90_latency_ms"])
+            self.assertIsNone(tr_nf["summary"]["current_avg_latency_ms"])
+            json.dumps(tr_nf, allow_nan=False)
+
+    def test_wave7_nodes_bootstrap_source_and_pool_p50_latency_ms(self):
+        import pool_admin
+
+        pool_admin.clear_public_showcase_cache()
+        fake_nodes = [
+            {
+                "name": "[自建] us-core-01",
+                "type": "vless",
+                "udp": True,
+                "status": "alive",
+                "alive": True,
+                "delay": 140,
+                "fails": 0,
+                "source": "core",
+            },
+            {
+                "name": "[ip-pool] 🇸🇬 SG · node-01",
+                "type": "http",
+                "udp": False,
+                "status": "alive",
+                "alive": True,
+                "delay": 62,
+                "fails": 0,
+                "source": "ip-pool",
+            },
+        ]
+        summary_ok = {
+            "pool_health": {"total_nodes": 10, "by_status": {"healthy": 9}},
+            "share_export": {
+                "count": 5,
+                "limit": 100,
+                "eligible": 9,
+                "qualified": 5,
+                "regions": {"sg": 5},
+                "p50_latency_ms": 62.4,
+                "p90_latency_ms": 118.9,
+                "avg_latency_ms": 70.1,
+            },
+        }
+
+        with (
+            mock.patch.object(pool_admin, "_pool_request", return_value=(200, summary_ok)),
+            mock.patch.object(self.srv_mod.STATE, "gateway_nodes", return_value=(fake_nodes, "")),
+        ):
+            st_page, _, raw_page = self._req("/nodes", cookie=self._member_cookie())
+            self.assertEqual(st_page, 200)
+            html_str = raw_page.decode("utf-8")
+            m_boot = re.search(
+                r'<script id="mc-bootstrap" type="application/json">(.*?)</script>',
+                html_str,
+                re.S,
+            )
+            self.assertIsNotNone(m_boot)
+            boot = json.loads(m_boot.group(1))
+            self.assertEqual(boot["page"], "nodes")
+            self.assertEqual(boot["pool_p50_latency_ms"], 62.4)
+            self.assertEqual(boot["pool_p90_latency_ms"], 118.9)
+            by_name = {n["name"]: n for n in boot["nodes"]}
+            self.assertEqual(by_name["[自建] us-core-01"]["source"], "core")
+            self.assertEqual(by_name["[ip-pool] 🇸🇬 SG · node-01"]["source"], "ip-pool")
+
+            st_api, _, raw_api = self._req("/nodes/api", cookie=self._member_cookie())
+            self.assertEqual(st_api, 200)
+            api_data = json.loads(raw_api.decode("utf-8"))
+            self.assertEqual(api_data["pool_p50_latency_ms"], 62.4)
+            self.assertEqual(api_data["pool_p90_latency_ms"], 118.9)
+
+        # When pool is unreachable or p50/p90 is NaN, pool_p50/p90_latency_ms becomes None (never 0)
+        pool_admin.clear_public_showcase_cache()
+        with (
+            mock.patch.object(pool_admin, "_pool_request", return_value=(502, {"error": "down"})),
+            mock.patch.object(self.srv_mod.STATE, "gateway_nodes", return_value=(fake_nodes, "")),
+        ):
+            st_down, _, raw_down = self._req("/nodes", cookie=self._member_cookie())
+            self.assertEqual(st_down, 200)
+            m_down = re.search(
+                r'<script id="mc-bootstrap" type="application/json">(.*?)</script>',
+                raw_down.decode("utf-8"),
+                re.S,
+            )
+            self.assertIsNotNone(m_down)
+            boot_down = json.loads(m_down.group(1))
+            self.assertIsNone(boot_down["pool_p50_latency_ms"])
+            self.assertIsNone(boot_down["pool_p90_latency_ms"])
+
 
 
 if __name__ == "__main__":

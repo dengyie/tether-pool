@@ -65,6 +65,29 @@ function hasToken(text: string, token: string): boolean {
   return new RegExp(`(?<![A-Za-z0-9])${escaped}(?![A-Za-z0-9])`).test(text);
 }
 
+function matchesRegionSyn(text: string, syn: RegionSearchSyn): boolean {
+  if (syn.emoji && text.includes(syn.emoji)) return true;
+  for (const tok of syn.upper) {
+    if (hasToken(text, tok)) return true;
+  }
+  const lowText = text.toLowerCase();
+  if (syn.substring) {
+    for (const sub of syn.substring) {
+      if (lowText.includes(sub)) return true;
+    }
+  }
+  for (const hint of syn.lower) {
+    if (hint.endsWith("-")) {
+      if (lowText.includes(hint)) return true;
+    } else if (/^[a-z0-9-]+$/i.test(hint)) {
+      if (hasToken(lowText, hint)) return true;
+    } else if (lowText.includes(hint)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Matches a proxy node against a plain substring query or Chinese/ISO/city region synonym.
  */
@@ -76,25 +99,102 @@ export function matchRegionSearch(nodeName: string, nodeType: string, rawQuery: 
     return true;
   }
   const syn = REGION_SEARCH_SYNONYMS[q];
-  if (!syn) return false;
-  if (syn.emoji && nodeName.includes(syn.emoji)) return true;
-  for (const tok of syn.upper) {
-    if (hasToken(nodeName, tok)) return true;
+  return syn ? matchesRegionSyn(nodeName, syn) : false;
+}
+
+const REGION_CODE_LABELS: Record<string, string> = {
+  hk: "香港",
+  jp: "日本",
+  sg: "新加坡",
+  tw: "台湾",
+  kr: "韩国",
+  us: "美国",
+  "us-west": "美国",
+  "us-east": "美国",
+  "us-central": "美国",
+  gb: "英国",
+  uk: "英国",
+  de: "德国",
+  nl: "荷兰",
+  fr: "法国",
+  ca: "加拿大",
+  au: "澳大利亚",
+  ch: "瑞士",
+  in: "印度",
+  vn: "越南",
+  th: "泰国",
+  id: "印度尼西亚",
+  ph: "菲律宾",
+  my: "马来西亚",
+  br: "巴西",
+  tr: "土耳其",
+  ru: "俄罗斯",
+  mo: "澳门",
+  cn: "中国",
+  it: "意大利",
+  es: "西班牙",
+  pl: "波兰",
+  ro: "罗马尼亚",
+  se: "瑞典",
+  fi: "芬兰",
+  no: "挪威",
+  mx: "墨西哥",
+  cm: "喀麦隆",
+};
+
+const REGION_DETECT_ORDER = [
+  "香港",
+  "日本",
+  "新加坡",
+  "美国",
+  "台湾",
+  "韩国",
+  "英国",
+  "德国",
+  "荷兰",
+  "法国",
+  "加拿大",
+  "澳大利亚",
+  "瑞士",
+  "印度",
+  "越南",
+  "泰国",
+  "印度尼西亚",
+  "菲律宾",
+  "马来西亚",
+  "巴西",
+  "土耳其",
+  "俄罗斯",
+  "澳门",
+  "中国",
+  "专用线路",
+] as const;
+
+/**
+ * Resolves a concise Chinese region label from node metadata or name/group tokens.
+ */
+export function detectNodeRegion(node: {
+  name?: string;
+  type?: string;
+  region?: string;
+  group?: string;
+}): string | null {
+  const rawRegion = String(node.region || "").trim().toLowerCase();
+  if (rawRegion && REGION_CODE_LABELS[rawRegion]) {
+    return REGION_CODE_LABELS[rawRegion];
   }
-  const lowName = nodeName.toLowerCase();
-  if (syn.substring) {
-    for (const sub of syn.substring) {
-      if (lowName.includes(sub)) return true;
-    }
+  const name = String(node.name || "");
+  const group = String(node.group || "");
+  const combined = group ? `${group} ${name}` : name;
+  const low = combined.toLowerCase();
+
+  for (const label of REGION_DETECT_ORDER) {
+    const syn = REGION_SEARCH_SYNONYMS[label];
+    if (syn && matchesRegionSyn(combined, syn)) return label;
   }
-  for (const hint of syn.lower) {
-    if (hint.endsWith("-")) {
-      if (lowName.includes(hint)) return true;
-    } else if (/^[a-z0-9-]+$/i.test(hint)) {
-      if (hasToken(lowName, hint)) return true;
-    } else if (lowName.includes(hint)) {
-      return true;
-    }
-  }
-  return false;
+  if (hasToken(combined, "PL") || low.includes("poland")) return "波兰";
+  if (hasToken(combined, "IT") || low.includes("italy") || low.includes("milan")) return "意大利";
+  if (hasToken(combined, "ES") || low.includes("spain") || low.includes("madrid")) return "西班牙";
+  if (hasToken(combined, "RO") || low.includes("romania")) return "罗马尼亚";
+  return null;
 }

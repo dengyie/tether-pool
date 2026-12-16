@@ -37,6 +37,8 @@ export interface PoolTrendsPayload {
   probe_ok: number[];
   health_rate_pct: number[];
   avg_latency_ms: Array<number | null>;
+  p50_latency_ms?: Array<number | null>;
+  p90_latency_ms?: Array<number | null>;
   circuit_transitions: number[];
   circuit_opens: number[];
   summary?: {
@@ -45,6 +47,8 @@ export interface PoolTrendsPayload {
     current_health_rate_pct?: number;
     delta_health_rate_pct?: number;
     current_avg_latency_ms?: number | null;
+    current_p50_latency_ms?: number | null;
+    current_p90_latency_ms?: number | null;
     total_probes?: number;
     total_circuit_transitions?: number;
     total_circuit_opens?: number;
@@ -53,6 +57,9 @@ export interface PoolTrendsPayload {
     avg_latency_ms?: number | null;
   } & Record<string, unknown>;
 }
+
+export type TelemetryTrendsSummary = NonNullable<PoolTrendsPayload["summary"]>;
+export type TelemetryTrendsResponse = PoolTrendsPayload;
 
 export interface RefreshRunSummary {
   run_id?: string;
@@ -130,6 +137,9 @@ export interface ShareExportSummary {
   share_allow_nodes: string[];
   share_deny_nodes: string[];
   selected_nodes?: ExportSelectedNode[];
+  p50_latency_ms?: number | null;
+  p90_latency_ms?: number | null;
+  avg_latency_ms?: number | null;
 }
 
 export interface PoolObservabilitySummary {
@@ -427,6 +437,8 @@ export interface PublicPoolRegionStat {
   healthy: number;
   health_rate_pct: number;
   avg_latency_ms: number | null;
+  p50_latency_ms?: number | null;
+  p90_latency_ms?: number | null;
 }
 
 export interface PublicShareRegionItem {
@@ -458,9 +470,14 @@ export interface PublicPoolShowcase {
     eligible: number;
     region_count: number;
     regions: PublicShareRegionItem[];
+    p50_latency_ms?: number | null;
+    p90_latency_ms?: number | null;
+    avg_latency_ms?: number | null;
   };
   region_count: number;
   avg_latency_ms: number | null;
+  p50_latency_ms?: number | null;
+  p90_latency_ms?: number | null;
   regions: PublicPoolRegionStat[];
   egress_mix: PublicEgressMixItem[];
   local_sync: {
@@ -471,6 +488,8 @@ export interface PublicPoolShowcase {
   };
 }
 
+export type PoolShowcaseData = PublicPoolShowcase;
+
 export interface PublicPoolTrends {
   ok: boolean;
   generated_at: string;
@@ -479,10 +498,15 @@ export interface PublicPoolTrends {
   labels: string[];
   health_rate_pct: number[];
   avg_latency_ms: Array<number | null>;
+  p50_latency_ms?: Array<number | null>;
+  p90_latency_ms?: Array<number | null>;
   summary: {
     current_health_rate_pct: number | null;
     delta_health_rate_pct: number | null;
     current_avg_latency_ms: number | null;
+    current_p50_latency_ms?: number | null;
+    current_p90_latency_ms?: number | null;
+    avg_latency_ms?: number | null;
     total_probes: number;
     ok_probes: number;
   };

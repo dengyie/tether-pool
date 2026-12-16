@@ -1,7 +1,7 @@
 import "./setup";
 import React from "react";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { render, screen, waitFor, within, act } from "@testing-library/react";
+import { render, screen, fireEvent, waitFor, within, act } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import App from "../App";
 import { AppShell } from "../layout/AppShell";
@@ -10,6 +10,7 @@ import { TargetGauge } from "../components/awesome-ui/TargetGauge";
 import { Tabs } from "../components/awesome-ui/Tabs";
 import { AnimatedCounter } from "../components/awesome-ui/AnimatedCounter";
 import { HygieneDrawer, NodeInspectorDrawer } from "../components/ippool/SubscriptionDrawers";
+import { labelRegion } from "../components/ippool/shared";
 import type { IpPoolBootstrap, PoolManageNode, ProbeResult, SingleProbeResult } from "../types/ippool";
 
 function makeBootstrap(overrides?: Partial<IpPoolBootstrap>): IpPoolBootstrap {
@@ -1637,5 +1638,383 @@ describe("Isolated IP-Pool Console & Relative Clash Isolation", () => {
 
     rerender(<AnimatedCounter target={67} suffix=" ms" />);
     expect(container.textContent).toBe("67 ms");
+  });
+
+  it("Wave 7 OverviewSection & ShareGovernanceSection highlight P50/P90 telemetry and fall back gracefully to '—'", async () => {
+    const user = userEvent.setup();
+    const base = makeBootstrap();
+    const bootstrap = makeBootstrap({
+      overview: {
+        ...base.overview,
+        summary: {
+          ...base.overview.summary!,
+          share_export: {
+            ...base.overview.summary!.share_export,
+            p50_latency_ms: 38.4,
+            p90_latency_ms: 74.2,
+            avg_latency_ms: 48.0,
+          },
+        },
+      },
+    });
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith("/ippool/api/trends")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            contract_version: "health-events.v1",
+            generated_at: "2026-12-17T00:00:00Z",
+            hours: 24,
+            bucket_minutes: 60,
+            labels: ["00:00", "08:00", "16:00"],
+            probe_total: [100, 100, 100],
+            probe_ok: [94, 96, 97],
+            health_rate_pct: [94, 96, 97],
+            avg_latency_ms: [160, 150, 145],
+            p50_latency_ms: [45, 42, 39],
+            p90_latency_ms: [88, 84, 76],
+            circuit_transitions: [1, 0, 0],
+            circuit_opens: [0, 0, 0],
+            summary: {
+              hours: 24,
+              bucket_minutes: 60,
+              current_health_rate_pct: 97,
+              delta_health_rate_pct: 3.0,
+              current_avg_latency_ms: 145,
+              current_p50_latency_ms: 39,
+              current_p90_latency_ms: 76,
+              total_probes: 300,
+              total_circuit_transitions: 1,
+              total_circuit_opens: 0,
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.startsWith("/ippool/api/nodes")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            total: 0,
+            page: 1,
+            page_size: 20,
+            total_pages: 1,
+            regions: [],
+            sources: [],
+            items: [],
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const view = render(<App bootstrap={bootstrap} />);
+
+    // Overview MetricStrip & StatCard subtitle show P50 / P90
+    const strip = document.querySelector("[data-metric-strip]") as HTMLElement;
+    expect(strip).toHaveTextContent("精选 P50 中位延迟");
+    expect(strip).toHaveTextContent("38 ms");
+    expect(strip).toHaveTextContent("P90 74 ms · 均值 48 ms");
+    expect(document.body.textContent).toContain("P50 38 ms · P90 74 ms");
+
+    // Latency MetricLineChart displays P50 / P90 / 均值 curves & summary badges
+    const latencyChart = document.querySelector('[data-trend-chart="latency"]') as HTMLElement;
+    await waitFor(() => {
+      expect(latencyChart.querySelector("[data-metric-line-value]")).toHaveTextContent("39 ms");
+    });
+    expect(within(latencyChart).getByText("探测延迟趋势 (P50 / P90)")).toBeInTheDocument();
+    const badges = latencyChart.querySelector("[data-metric-line-badges]") as HTMLElement;
+    expect(badges).toHaveTextContent("P5039 ms");
+    expect(badges).toHaveTextContent("P9076 ms");
+    expect(badges).toHaveTextContent("均值145 ms");
+    const legend = latencyChart.querySelector("[data-metric-line-legend]") as HTMLElement;
+    expect(legend).toHaveTextContent("P50 中位");
+    expect(legend).toHaveTextContent("P90 分位");
+    expect(legend).toHaveTextContent("24h 均值");
+
+    // ShareGovernanceSection preview shows P50 / P90 tags
+    await user.click(screen.getByRole("button", { name: /共享出口治理/ }));
+    const preview = document.querySelector("[data-share-export-preview]") as HTMLElement;
+    expect(preview).toHaveTextContent("P50 38 ms");
+    expect(preview).toHaveTextContent("P90 74 ms");
+    expect(preview).toHaveTextContent("导出均值 48 ms");
+
+    view.unmount();
+
+    // Null fallback check -> renders "—" and never "0 ms"
+    const nullBootstrap = makeBootstrap({
+      overview: {
+        ...base.overview,
+        summary: {
+          ...base.overview.summary!,
+          share_export: {
+            ...base.overview.summary!.share_export,
+            p50_latency_ms: null,
+            p90_latency_ms: null,
+            avg_latency_ms: null,
+          },
+        },
+      },
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.startsWith("/ippool/api/trends")) {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              labels: ["00:00", "12:00"],
+              probe_total: [0, 0],
+              probe_ok: [0, 0],
+              health_rate_pct: [0, 0],
+              avg_latency_ms: [null, null],
+              p50_latency_ms: [null, null],
+              p90_latency_ms: [null, null],
+              circuit_transitions: [0, 0],
+              circuit_opens: [0, 0],
+              summary: {
+                current_p50_latency_ms: null,
+                current_p90_latency_ms: null,
+                current_avg_latency_ms: null,
+              },
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response(JSON.stringify({}), { status: 200 });
+      })
+    );
+    window.history.replaceState(null, "", "/ippool#overview");
+    render(<App bootstrap={nullBootstrap} />);
+    const nullStrip = document.querySelector("[data-metric-strip]") as HTMLElement;
+    expect(nullStrip).toHaveTextContent("精选 P50 中位延迟—");
+    expect(nullStrip).toHaveTextContent("P90 —");
+    const nullChart = document.querySelector('[data-trend-chart="latency"]') as HTMLElement;
+    await waitFor(() => {
+      expect(within(nullChart).getByText("暂无延迟趋势样本")).toBeInTheDocument();
+    });
+    expect(nullChart.querySelector("[data-metric-line-value]")).toHaveTextContent("—");
+    expect(nullStrip.textContent).not.toContain("0 ms");
+  });
+
+  it("aligns MetricLineChart header range tabs separately from summaryBadges and maps extended region labels", () => {
+    const headerChart = render(
+      <MetricLineChart
+        headline="平均延迟"
+        value="380 ms"
+        series={[
+          { name: "P50 中位", color: "var(--accent)", values: [360, 380] },
+          { name: "P90 分位", color: "var(--warn)", values: [810, 890] },
+        ]}
+        labels={["00:00", "12:00"]}
+        ranges={["24h", "72h", "7d"]}
+        defaultRange="24h"
+        summaryBadges={[
+          { label: "P50", value: "380 ms", tone: "ok" },
+          { label: "P90", value: "890 ms", tone: "warn" },
+          { label: "均值", value: "664 ms", tone: "neutral" },
+        ]}
+      />
+    );
+
+    const card = headerChart.container.querySelector("[data-metric-line-chart]") as HTMLElement;
+    const header = card.querySelector("[data-metric-line-header]") as HTMLElement;
+    const badges = card.querySelector("[data-metric-line-badges]") as HTMLElement;
+    const ranges = header.querySelector("[data-metric-line-ranges]") as HTMLElement;
+
+    expect(header).toBeInTheDocument();
+    expect(ranges).toBeInTheDocument();
+    expect(ranges.className).toContain("shrink-0");
+    // summaryBadges live on their own compact flex-wrap row below [data-metric-line-header]
+    expect(header.contains(badges)).toBe(false);
+    expect(badges).toBeInTheDocument();
+
+    // Verify extended _PUBLIC_REGION_LABELS parity in labelRegion()
+    const expectedRegions: Array<[string, string]> = [
+      ["id", "ID · 印尼"],
+      ["th", "TH · 泰国"],
+      ["us-west", "US-W · 美西"],
+      ["us-east", "US-E · 美东"],
+      ["us-central", "US-C · 美中"],
+      ["mo", "MO · 中国澳门"],
+      ["in", "IN · 印度"],
+      ["vn", "VN · 越南"],
+      ["my", "MY · 马来西亚"],
+      ["ph", "PH · 菲律宾"],
+      ["pl", "PL · 波兰"],
+      ["it", "IT · 意大利"],
+      ["es", "ES · 西班牙"],
+      ["pt", "PT · 葡萄牙"],
+      ["ch", "CH · 瑞士"],
+      ["se", "SE · 瑞典"],
+      ["no", "NO · 挪威"],
+      ["fi", "FI · 芬兰"],
+      ["dk", "DK · 丹麦"],
+      ["ie", "IE · 爱尔兰"],
+      ["at", "AT · 奥地利"],
+      ["be", "BE · 比利时"],
+      ["cz", "CZ · 捷克"],
+      ["ro", "RO · 罗马尼亚"],
+      ["hu", "HU · 匈牙利"],
+      ["gr", "GR · 希腊"],
+      ["tr", "TR · 土耳其"],
+      ["ru", "RU · 俄罗斯"],
+      ["ua", "UA · 乌克兰"],
+      ["br", "BR · 巴西"],
+      ["ar", "AR · 阿根廷"],
+      ["mx", "MX · 墨西哥"],
+      ["cl", "CL · 智利"],
+      ["za", "ZA · 南非"],
+      ["ae", "AE · 阿联酋"],
+      ["il", "IL · 以色列"],
+      ["sa", "SA · 沙特"],
+      ["nz", "NZ · 新西兰"],
+      ["cm", "CM · 喀麦隆"],
+      ["eu", "EU · 欧洲"],
+      ["misc", "MISC · 其他地区"],
+    ];
+    for (const [code, label] of expectedRegions) {
+      expect(labelRegion(code)).toBe(label);
+      expect(labelRegion(code.toUpperCase())).toBe(label);
+    }
+  });
+
+  it("aborts stale 3s job-poll /ippool/api/overview calls on refreshOverview and renders zero/null avg_latency_ms as —", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const base = makeBootstrap();
+      const runningOverview: typeof base.overview = {
+        ...base.overview,
+        summary: {
+          ...base.overview.summary!,
+          regions: {
+            hk: { total: 40, healthy: 34, avg_latency_ms: 0 },
+          },
+          share_export: {
+            ...base.overview.summary!.share_export,
+            p50_latency_ms: 52,
+            p90_latency_ms: 108,
+            avg_latency_ms: 88,
+          },
+        },
+        subscriptions: {
+          ...base.overview.subscriptions!,
+          sources: base.overview.subscriptions!.sources.map((src, i) =>
+            i === 0
+              ? { ...src, live_nodes: { ...src.live_nodes, avg_latency_ms: 0 } }
+              : src
+          ),
+        },
+        jobs: {
+          ...base.overview.jobs!,
+          running: true,
+        },
+      };
+
+      let resolveSlowPoll!: (resp: Response) => void;
+      let overviewCount = 0;
+      const overviewSignals: Array<AbortSignal | null | undefined> = [];
+
+      vi.stubGlobal(
+        "fetch",
+        vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+          const url = String(input);
+          if (url === "/ippool/api/overview") {
+            overviewCount += 1;
+            overviewSignals.push(init?.signal);
+            if (overviewCount === 1) {
+              return new Promise<Response>((resolve) => {
+                resolveSlowPoll = resolve;
+              });
+            }
+            return Promise.resolve(
+              new Response(
+                JSON.stringify({
+                  ...runningOverview,
+                  summary: {
+                    ...runningOverview.summary!,
+                    share_export: {
+                      ...runningOverview.summary!.share_export,
+                      p50_latency_ms: 61,
+                      p90_latency_ms: 120,
+                    },
+                  },
+                  jobs: { ...runningOverview.jobs!, running: false },
+                }),
+                { status: 200 }
+              )
+            );
+          }
+          if (url.startsWith("/ippool/api/trends")) {
+            return Promise.resolve(
+              new Response(
+                JSON.stringify({ ok: true, labels: [], probe_total: [], probe_ok: [], health_rate_pct: [], avg_latency_ms: [], circuit_transitions: [], circuit_opens: [] }),
+                { status: 200 }
+              )
+            );
+          }
+          return Promise.resolve(new Response(JSON.stringify({}), { status: 200 }));
+        })
+      );
+
+      window.history.replaceState(null, "", "/ippool#overview");
+      const view = render(<App bootstrap={{ ...base, overview: runningOverview }} />);
+
+      // OverviewSection region avg_latency_ms: 0 must render "—" and never standalone "0 ms"
+      expect(document.body.textContent).not.toMatch(/(?:^|[^0-9])0\s*ms/);
+      expect(document.querySelector("[data-metric-strip]")).toHaveTextContent("52 ms");
+
+      // Advance 3s so background job-poll starts slow request #1
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3050);
+      });
+      expect(overviewCount).toBe(1);
+      expect(overviewSignals[0]?.aborted).toBe(false);
+
+      // Manual refreshOverview() aborts slow poll #1 and sets P50 = 61 ms
+      fireEvent.click(screen.getByRole("button", { name: "重新加载" }));
+      expect(overviewSignals[0]?.aborted).toBe(true);
+      expect(overviewCount).toBeGreaterThanOrEqual(2);
+      await waitFor(() => {
+        expect(document.querySelector("[data-metric-strip]")).toHaveTextContent("61 ms");
+      });
+
+      // Late resolution of stale poll #1 must NOT revert P50 to 999 ms
+      await act(async () => {
+        resolveSlowPoll(
+          new Response(
+            JSON.stringify({
+              ...runningOverview,
+              summary: {
+                ...runningOverview.summary!,
+                share_export: {
+                  ...runningOverview.summary!.share_export,
+                  p50_latency_ms: 999,
+                  p90_latency_ms: 1999,
+                },
+              },
+            }),
+            { status: 200 }
+          )
+        );
+        await Promise.resolve();
+      });
+      expect(document.querySelector("[data-metric-strip]")).toHaveTextContent("61 ms");
+      expect(document.body.textContent).not.toContain("999 ms");
+
+      // Check SubscriptionsSection source with avg_latency_ms: 0 also renders "—" instead of "0 ms"
+      fireEvent.click(screen.getByRole("button", { name: /订阅源自动维护/ }));
+      expect(document.body.textContent).toContain("平均延迟 —");
+      expect(document.body.textContent).not.toMatch(/(?:^|[^0-9])0\s*ms/);
+
+      view.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

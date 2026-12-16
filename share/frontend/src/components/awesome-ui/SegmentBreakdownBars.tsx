@@ -16,6 +16,7 @@ export interface SegmentBreakdownBarsProps {
   caption?: string;
   items: SegmentBreakdownItem[];
   unit?: string;
+  compact?: boolean;
   className?: string;
 }
 
@@ -34,6 +35,7 @@ export const SegmentBreakdownBars: React.FC<SegmentBreakdownBarsProps> = ({
   caption,
   items,
   unit,
+  compact = false,
   className = "",
 }) => {
   const total = Math.round(items.reduce((sum, item) => sum + Math.max(0, item.value), 0) * 100) / 100 || 0;
@@ -44,7 +46,7 @@ export const SegmentBreakdownBars: React.FC<SegmentBreakdownBarsProps> = ({
     <div
       data-segment-breakdown
       role="table"
-      className={`rounded-2xl border border-[var(--line)] bg-[var(--surface)] p-5 shadow-[var(--shadow)] ${className}`}
+      className={`rounded-2xl border border-[var(--line)] bg-[var(--surface)] ${compact ? "p-4" : "p-5"} shadow-[var(--shadow)] ${className}`}
     >
       <p className="tabular border-l-2 border-[var(--accent)] pl-2.5 text-2xl font-semibold tracking-tight text-[var(--ink)]">
         {headline}
@@ -58,19 +60,22 @@ export const SegmentBreakdownBars: React.FC<SegmentBreakdownBarsProps> = ({
           const share = Math.max(0, item.value);
           const width = Math.min(100, Math.round((share / max) * 100));
           const tone = TONE_BAR[item.tone || "accent"];
+          const rowGapClass = compact ? "gap-2" : "gap-2.5 sm:gap-3";
+          const labelWidthClass = compact ? "w-20" : "w-20 sm:w-24";
+          const countWidthClass = compact ? "w-12" : "w-14 sm:w-16";
           return (
-            <div key={`${item.label}-${index}`} role="row" data-segment-index={index} className="flex items-center gap-3">
-              <span className="w-28 shrink-0 truncate text-xs font-medium text-[var(--ink)]">
+            <div key={`${item.label}-${index}`} role="row" data-segment-index={index} className={`flex items-center ${rowGapClass}`}>
+              <span className={`${labelWidthClass} shrink-0 truncate text-xs font-medium text-[var(--ink)]`}>
                 {item.label}
               </span>
-              <span className="relative h-2.5 min-w-0 flex-1 overflow-hidden rounded-full bg-[var(--surface-2)]">
+              <span className="relative h-2.5 min-w-[44px] flex-1 overflow-hidden rounded-full bg-[var(--surface-2)]">
                 <span
                   data-segment-bar
                   className={`absolute inset-y-0 left-0 rounded-full transition-all duration-300 ${tone}`}
                   style={{ width: `${width}%` }}
                 />
               </span>
-              <span className="tabular w-16 shrink-0 text-right text-xs font-semibold text-[var(--ink)]">
+              <span className={`tabular ${countWidthClass} shrink-0 whitespace-nowrap text-right text-xs font-semibold text-[var(--ink)]`}>
                 {share}
                 {item.unit ?? unit ?? ""}
               </span>

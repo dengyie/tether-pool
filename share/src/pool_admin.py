@@ -10,17 +10,38 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import math
 import os
 import re
+import sys
 import threading
 import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote, urlencode, urlsplit
+
+_SHARED_ROOT = Path(__file__).resolve().parents[2] / "shared"
+if _SHARED_ROOT.is_dir() and str(_SHARED_ROOT) not in sys.path:
+    sys.path.insert(0, str(_SHARED_ROOT))
+
+LOGGER = logging.getLogger("mango-share.pool-admin")
+
+try:
+    from mango_shared.region import canonical_region
+except ImportError as exc:  # deployed legacy share tarballs have no monorepo sibling
+    LOGGER.warning(
+        "mango-share pool_admin: shared region library unavailable; "
+        "using legacy canonical_region fallback: %s",
+        exc,
+    )
+
+    def canonical_region(value: Optional[str]) -> str:
+        return (value or "").strip().lower()
 
 try:  # package import (`src.pool_admin`)
     from . import pool_feed
@@ -45,26 +66,62 @@ _PUBLIC_TREND_BUCKET_MAP: Dict[int, int] = {24: 60, 72: 180, 168: 360}
 _PUBLIC_EXCLUDED_REGIONS = frozenset({"cn", "china"})
 
 _PUBLIC_REGION_LABELS: Dict[str, str] = {
-    "hk": "香港",
+    "hk": "中国香港",
+    "tw": "中国台湾",
+    "mo": "中国澳门",
     "jp": "日本",
     "sg": "新加坡",
+    "kr": "韩国",
     "us": "美国",
+    "us-west": "美西",
+    "us-east": "美东",
+    "us-central": "美中",
     "us-w": "美西",
     "us-e": "美东",
-    "tw": "台湾",
-    "kr": "韩国",
+    "us-c": "美中",
+    "de": "德国",
+    "nl": "荷兰",
     "gb": "英国",
     "uk": "英国",
-    "de": "德国",
     "fr": "法国",
-    "nl": "荷兰",
     "ca": "加拿大",
     "au": "澳大利亚",
-    "eu": "欧洲",
-    "it": "意大利",
     "in": "印度",
-    "br": "巴西",
+    "id": "印尼",
+    "th": "泰国",
+    "vn": "越南",
+    "my": "马来西亚",
+    "ph": "菲律宾",
+    "pl": "波兰",
+    "it": "意大利",
+    "es": "西班牙",
+    "pt": "葡萄牙",
+    "ch": "瑞士",
+    "se": "瑞典",
+    "no": "挪威",
+    "fi": "芬兰",
+    "dk": "丹麦",
+    "ie": "爱尔兰",
+    "at": "奥地利",
+    "be": "比利时",
+    "cz": "捷克",
+    "ro": "罗马尼亚",
+    "hu": "匈牙利",
+    "gr": "希腊",
     "tr": "土耳其",
+    "ru": "俄罗斯",
+    "ua": "乌克兰",
+    "br": "巴西",
+    "ar": "阿根廷",
+    "mx": "墨西哥",
+    "cl": "智利",
+    "za": "南非",
+    "ae": "阿联酋",
+    "il": "以色列",
+    "sa": "沙特",
+    "nz": "新西兰",
+    "cm": "喀麦隆",
+    "eu": "欧洲",
     "misc": "其他地区",
     "global": "全球",
 }
@@ -146,6 +203,207 @@ def _safe_int(value: Any, default: int = 0) -> int:
     if not math.isfinite(num):
         return default
     return int(num)
+
+
+def _sanitize_latency_ms(value: Any, *, digits: int = 1) -> Optional[float]:
+    if isinstance(value, str) and not value.strip():
+        return None
+    val = _safe_float(value, None)
+    if val is None or val < 0.0:
+        return None
+    return round(val, digits)
+
+
+def _sanitize_latency_series(raw_series: Any) -> List[Optional[float]]:
+    if not isinstance(raw_series, list):
+        return []
+    return [_sanitize_latency_ms(item) for item in raw_series]
+
+
+def _sanitize_rate_series(raw_series: Any) -> List[float]:
+    if not isinstance(raw_series, list):
+        return []
+    out: List[float] = []
+    for item in raw_series:
+        val = _safe_float(item, 0.0)
+        out.append(round(val if val is not None else 0.0, 1))
+    return out
+
+
+def _sanitize_public_trends_snapshot(raw: Any) -> Dict[str, Any]:
+    src = raw if isinstance(raw, dict) else {}
+    if isinstance(src.get("summary"), dict):
+        merged = {**src["summary"], **src}
+    else:
+        merged = src
+    out: Dict[str, Any] = {
+        "current_p50_latency_ms": _sanitize_latency_ms(merged.get("current_p50_latency_ms")),
+        "current_p90_latency_ms": _sanitize_latency_ms(merged.get("current_p90_latency_ms")),
+        "current_avg_latency_ms": _sanitize_latency_ms(merged.get("current_avg_latency_ms")),
+    }
+    cur_health = _safe_float(merged.get("current_health_rate_pct"), None)
+    if cur_health is not None:
+        out["current_health_rate_pct"] = round(cur_health, 1)
+    delta_health = _safe_float(merged.get("delta_health_rate_pct"), None)
+    if delta_health is not None:
+        out["delta_health_rate_pct"] = round(delta_health, 1)
+    return out
+
+
+def _merge_region_count_map(raw_map: Any, *, exclude_public: bool = False) -> Dict[str, int]:
+    if not isinstance(raw_map, dict):
+        return {}
+    merged: Dict[str, int] = {}
+    for r_code, r_cnt in raw_map.items():
+        code = canonical_region(str(r_code or ""))
+        if not code:
+            continue
+        if exclude_public and _is_public_excluded_region(code):
+            continue
+        cnt = max(0, _safe_int(r_cnt, 0))
+        if cnt > 0:
+            merged[code] = merged.get(code, 0) + cnt
+    return merged
+
+
+def _merge_region_stats_map(
+    raw_regions: Any,
+    *,
+    exclude_public: bool = False,
+    skip_zero_total: bool = False,
+) -> Dict[str, Dict[str, Any]]:
+    if not isinstance(raw_regions, dict):
+        return {}
+    acc: Dict[str, Dict[str, Any]] = {}
+    for r_code, r_info in raw_regions.items():
+        if not isinstance(r_info, dict):
+            continue
+        code = canonical_region(str(r_code or ""))
+        if not code:
+            continue
+        if exclude_public and _is_public_excluded_region(code):
+            continue
+        r_total = max(0, _safe_int(r_info.get("total"), 0))
+        if skip_zero_total and r_total <= 0:
+            continue
+        r_healthy = max(0, _safe_int(r_info.get("healthy"), 0))
+        r_lat = _sanitize_latency_ms(r_info.get("avg_latency_ms"))
+        r_p50 = _sanitize_latency_ms(r_info.get("p50_latency_ms")) if "p50_latency_ms" in r_info else None
+        r_p90 = _sanitize_latency_ms(r_info.get("p90_latency_ms")) if "p90_latency_ms" in r_info else None
+        if code not in acc:
+            acc[code] = {
+                "total": r_total,
+                "healthy": r_healthy,
+                "_lat_sum": (r_lat * r_healthy) if (r_lat is not None and r_healthy > 0) else 0.0,
+                "_lat_w": r_healthy if (r_lat is not None and r_healthy > 0) else 0,
+                "_exact_lat": r_lat,
+                "_p50": r_p50,
+                "_p90": r_p90,
+                "_has_p50": "p50_latency_ms" in r_info,
+                "_has_p90": "p90_latency_ms" in r_info,
+                "_collisions": 0,
+            }
+        else:
+            m = acc[code]
+            m["total"] += r_total
+            m["healthy"] += r_healthy
+            m["_collisions"] += 1
+            if r_lat is not None and r_healthy > 0:
+                m["_lat_sum"] += r_lat * r_healthy
+                m["_lat_w"] += r_healthy
+            elif m["_exact_lat"] is None and r_lat is not None:
+                m["_exact_lat"] = r_lat
+            m["_has_p50"] = m["_has_p50"] or ("p50_latency_ms" in r_info)
+            m["_has_p90"] = m["_has_p90"] or ("p90_latency_ms" in r_info)
+
+    out: Dict[str, Dict[str, Any]] = {}
+    for code, m in acc.items():
+        if m["_collisions"] == 0:
+            r_lat = m["_exact_lat"]
+        elif m["_lat_w"] > 0:
+            r_lat = round(m["_lat_sum"] / m["_lat_w"], 1)
+        else:
+            r_lat = m["_exact_lat"]
+        row: Dict[str, Any] = {
+            "total": m["total"],
+            "healthy": m["healthy"],
+            "avg_latency_ms": r_lat,
+        }
+        if m["_has_p50"]:
+            row["p50_latency_ms"] = m["_p50"] if m["_collisions"] == 0 else None
+        if m["_has_p90"]:
+            row["p90_latency_ms"] = m["_p90"] if m["_collisions"] == 0 else None
+        out[code] = row
+    return out
+
+
+def _normalize_overview_summary(summary_data: Dict[str, Any]) -> Dict[str, Any]:
+    """Sanitize backbone secrets, canonicalize region maps, and sanitize P50/P90 latencies."""
+    clean = dict(_sanitize_backbone_summary(summary_data))
+
+    if isinstance(clean.get("regions"), dict):
+        merged_regs = _merge_region_stats_map(
+            clean["regions"], exclude_public=False, skip_zero_total=False
+        )
+        clean["regions"] = dict(sorted(merged_regs.items()))
+
+    raw_se = clean.get("share_export")
+    if isinstance(raw_se, dict):
+        se = dict(raw_se)
+        if isinstance(se.get("regions"), dict):
+            se["regions"] = dict(
+                sorted(_merge_region_count_map(se["regions"], exclude_public=False).items())
+            )
+        se["p50_latency_ms"] = _sanitize_latency_ms(se.get("p50_latency_ms"))
+        se["p90_latency_ms"] = _sanitize_latency_ms(se.get("p90_latency_ms"))
+        se["avg_latency_ms"] = _sanitize_latency_ms(se.get("avg_latency_ms"))
+        if isinstance(se.get("selected_nodes"), list):
+            norm_selected: List[Dict[str, Any]] = []
+            for item in se["selected_nodes"]:
+                if isinstance(item, dict):
+                    row = {k: v for k, v in item.items() if k not in _FORBIDDEN_SUMMARY_KEYS}
+                    if "region" in row:
+                        row["region"] = canonical_region(str(row.get("region") or "global")) or "global"
+                    if "latency_ms" in row:
+                        row["latency_ms"] = _sanitize_latency_ms(row.get("latency_ms"))
+                    if "quality_score" in row:
+                        q_val = _safe_float(row.get("quality_score"), 0.0)
+                        row["quality_score"] = round(q_val if q_val is not None else 0.0, 1)
+                    norm_selected.append(row)
+            se["selected_nodes"] = norm_selected
+        clean["share_export"] = se
+
+    raw_bindings = clean.get("bindings")
+    if isinstance(raw_bindings, dict) and isinstance(raw_bindings.get("by_region"), dict):
+        clean["bindings"] = {
+            **raw_bindings,
+            "by_region": dict(
+                sorted(
+                    _merge_region_count_map(
+                        raw_bindings["by_region"], exclude_public=False
+                    ).items()
+                )
+            ),
+        }
+
+    for tr_key in ("trends_24h", "trends"):
+        raw_tr = clean.get(tr_key)
+        if isinstance(raw_tr, dict):
+            tr_clean = {k: v for k, v in raw_tr.items() if k not in _FORBIDDEN_SUMMARY_KEYS}
+            for lat_k in ("current_p50_latency_ms", "current_p90_latency_ms", "current_avg_latency_ms"):
+                if lat_k in tr_clean or tr_key == "trends_24h":
+                    tr_clean[lat_k] = _sanitize_latency_ms(tr_clean.get(lat_k))
+            if isinstance(tr_clean.get("summary"), dict):
+                tr_sum = {
+                    k: v for k, v in tr_clean["summary"].items() if k not in _FORBIDDEN_SUMMARY_KEYS
+                }
+                for lat_k in ("current_p50_latency_ms", "current_p90_latency_ms", "current_avg_latency_ms"):
+                    if lat_k in tr_sum:
+                        tr_sum[lat_k] = _sanitize_latency_ms(tr_sum.get(lat_k))
+                tr_clean["summary"] = tr_sum
+            clean[tr_key] = tr_clean
+
+    return clean
 
 
 @dataclass
@@ -264,7 +522,7 @@ def fetch_overview(
     pool_reachable = summary_code == 200 and isinstance(summary_data, dict) and "pool_health" in summary_data
     errors: List[str] = []
     if pool_reachable and isinstance(summary_data, dict):
-        summary_data = _sanitize_backbone_summary(summary_data)
+        summary_data = _normalize_overview_summary(summary_data)
     if not pool_reachable:
         errors.append(str(summary_data.get("error") or f"observability HTTP {summary_code}"))
 
@@ -333,7 +591,7 @@ def _node_source_tag(tags: List[str]) -> str:
 def _normalize_node_item(node: Dict[str, Any]) -> Dict[str, Any]:
     """Normalize an upstream node object while stripping any secret/topology fields."""
     tags = [str(t) for t in (node.get("tags") or [])]
-    n_reg = str(node.get("region") or "global").lower()
+    n_reg = canonical_region(str(node.get("region") or "global")) or "global"
     n_status = str(node.get("status") or "unprobed").lower()
     n_policy = str(node.get("share_policy") or "").strip().lower()
     if n_policy not in ("allow", "deny", "auto"):
@@ -343,8 +601,8 @@ def _normalize_node_item(node: Dict[str, Any]) -> Dict[str, Any]:
     clean_err = _redact_error(raw_err) if raw_err else None
     last_probed = node.get("last_probed_at")
     q_score = _safe_float(node.get("quality_score"), 0.0)
-    lat_ms = _safe_float(node.get("latency_ms"), None)
-    return {
+    lat_ms = _sanitize_latency_ms(node.get("latency_ms"))
+    out = {
         "name": str(node.get("name") or ""),
         "region": n_reg,
         "status": n_status,
@@ -354,7 +612,7 @@ def _normalize_node_item(node: Dict[str, Any]) -> Dict[str, Any]:
         "egress_type": str(node.get("egress_type") or ""),
         "tier": str(node.get("tier") or "standard"),
         "quality_score": round(q_score if q_score is not None else 0.0, 1),
-        "latency_ms": round(lat_ms, 1) if lat_ms is not None else None,
+        "latency_ms": lat_ms,
         "consecutive_failures": _safe_int(node.get("consecutive_failures"), 0),
         "share_policy": n_policy,
         "source": n_source,
@@ -369,6 +627,9 @@ def _normalize_node_item(node: Dict[str, Any]) -> Dict[str, Any]:
         "last_probed_at": str(last_probed) if last_probed else None,
         "is_quarantined": bool(node.get("is_quarantined", False)),
     }
+    if "ewma_latency_ms" in node:
+        out["ewma_latency_ms"] = _sanitize_latency_ms(node.get("ewma_latency_ms"))
+    return out
 
 
 def _sort_nodes(items: List[Dict[str, Any]], sort_key: str) -> None:
@@ -449,7 +710,7 @@ def fetch_nodes(
     tok = conf.admin_token or conf.read_token
     q_raw = (q or "").strip()
     q_norm = q_raw.lower()
-    reg_norm = (region or "").strip().lower()
+    reg_norm = canonical_region(region) if (region or "").strip() else ""
     st_norm = (status or "").strip().lower()
     pol_norm = (policy or "").strip().lower()
     src_norm = (source or "").strip().lower()
@@ -499,7 +760,7 @@ def fetch_nodes(
         raw_regions = obs_payload.get("regions")
         raw_sources = obs_payload.get("sources")
         regions = (
-            sorted({str(r).lower() for r in raw_regions if r})
+            sorted({canonical_region(r) or str(r).lower() for r in raw_regions if r})
             if isinstance(raw_regions, list)
             else sorted({item["region"] for item in norm_items if item["region"]})
         )
@@ -626,10 +887,30 @@ def fetch_trends(
     )
     if code != 200:
         return code, {"ok": False, "error": str(payload.get("error") or f"HTTP {code}")}
-    out = dict(payload)
+    out = {k: v for k, v in payload.items() if k not in _FORBIDDEN_SUMMARY_KEYS}
     out["ok"] = True
     out.setdefault("hours", safe_hours)
     out.setdefault("bucket_minutes", safe_bucket)
+    if "health_rate_pct" in out and isinstance(out["health_rate_pct"], list):
+        out["health_rate_pct"] = _sanitize_rate_series(out["health_rate_pct"])
+    out["avg_latency_ms"] = _sanitize_latency_series(payload.get("avg_latency_ms"))
+    out["p50_latency_ms"] = _sanitize_latency_series(payload.get("p50_latency_ms"))
+    out["p90_latency_ms"] = _sanitize_latency_series(payload.get("p90_latency_ms"))
+    raw_sum = payload.get("summary")
+    sum_dict = (
+        {k: v for k, v in raw_sum.items() if k not in _FORBIDDEN_SUMMARY_KEYS}
+        if isinstance(raw_sum, dict)
+        else {}
+    )
+    for lat_key in ("current_avg_latency_ms", "current_p50_latency_ms", "current_p90_latency_ms"):
+        sum_dict[lat_key] = _sanitize_latency_ms(sum_dict.get(lat_key))
+    if "avg_latency_ms" in sum_dict:
+        sum_dict["avg_latency_ms"] = _sanitize_latency_ms(sum_dict.get("avg_latency_ms"))
+    for pct_key in ("current_health_rate_pct", "delta_health_rate_pct", "avg_health_rate_pct"):
+        if pct_key in sum_dict:
+            pct_val = _safe_float(sum_dict.get(pct_key), None)
+            sum_dict[pct_key] = round(pct_val, 1) if pct_val is not None else None
+    out["summary"] = sum_dict
     return 200, out
 
 
@@ -1118,22 +1399,16 @@ def clear_public_showcase_cache() -> None:
 
 
 def _is_public_excluded_region(code: str) -> bool:
-    norm = str(code or "").strip().lower()
+    norm = canonical_region(code)
     return norm in _PUBLIC_EXCLUDED_REGIONS or norm.startswith(("cn-", "cn_", "zh-cn", "zh_cn"))
 
 
 def _public_region_label(code: str) -> str:
-    norm = str(code or "").strip().lower()
+    norm = canonical_region(code)
     if not norm:
         return "其他地区"
     if norm in _PUBLIC_REGION_LABELS:
         return _PUBLIC_REGION_LABELS[norm]
-    if norm == "us-west":
-        return "美西"
-    if norm == "us-east":
-        return "美东"
-    if norm == "us-central":
-        return "美国"
     return norm.upper() if len(norm) <= 6 and norm.isascii() else "其他地区"
 
 
@@ -1232,16 +1507,7 @@ def _build_public_showcase_from_summary(
 
     raw_se = summary_data.get("share_export")
     se_dict = raw_se if isinstance(raw_se, dict) else {}
-    export_region_counts: Dict[str, int] = {}
-    raw_se_regions = se_dict.get("regions")
-    if isinstance(raw_se_regions, dict):
-        for r_code, r_cnt in raw_se_regions.items():
-            code = str(r_code or "").strip().lower()
-            if not code or _is_public_excluded_region(code):
-                continue
-            cnt = max(0, _safe_int(r_cnt, 0))
-            if cnt > 0:
-                export_region_counts[code] = export_region_counts.get(code, 0) + cnt
+    export_region_counts = _merge_region_count_map(se_dict.get("regions"), exclude_public=True)
     export_regions_sorted = [
         {"code": code, "label": _public_region_label(code), "count": cnt}
         for code, cnt in sorted(
@@ -1250,64 +1516,32 @@ def _build_public_showcase_from_summary(
         )
     ]
 
-    raw_regions = summary_data.get("regions")
+    merged_regions = _merge_region_stats_map(
+        summary_data.get("regions"),
+        exclude_public=True,
+        skip_zero_total=True,
+    )
     region_rows: List[Dict[str, Any]] = []
     healthy_region_count = 0
     weighted_lat_sum = 0.0
     weighted_lat_weight = 0
-    if isinstance(raw_regions, dict):
-        merged_regions: Dict[str, Dict[str, Any]] = {}
-        for r_code, r_info in raw_regions.items():
-            if not isinstance(r_info, dict):
-                continue
-            code = str(r_code or "").strip().lower()
-            if not code or _is_public_excluded_region(code):
-                continue
-            r_total = max(0, _safe_int(r_info.get("total"), 0))
-            if r_total <= 0:
-                continue
-            r_healthy = max(0, _safe_int(r_info.get("healthy"), 0))
-            lat_raw = _safe_float(r_info.get("avg_latency_ms"), None)
-            r_lat = round(lat_raw, 1) if (lat_raw is not None and lat_raw >= 0.0) else None
-            if code not in merged_regions:
-                merged_regions[code] = {
-                    "total": r_total,
-                    "healthy": r_healthy,
-                    "_lat_sum": (r_lat * r_healthy) if (r_lat is not None and r_healthy > 0) else 0.0,
-                    "_lat_w": r_healthy if (r_lat is not None and r_healthy > 0) else 0,
-                    "_exact_lat": r_lat,
-                    "_collisions": 0,
-                }
-            else:
-                m = merged_regions[code]
-                m["total"] += r_total
-                m["healthy"] += r_healthy
-                m["_collisions"] += 1
-                if r_lat is not None and r_healthy > 0:
-                    m["_lat_sum"] += r_lat * r_healthy
-                    m["_lat_w"] += r_healthy
-        for code, m in merged_regions.items():
-            r_total = m["total"]
-            r_healthy = m["healthy"]
-            if m["_collisions"] == 0:
-                r_lat = m["_exact_lat"]
-            elif m["_lat_w"] > 0:
-                r_lat = round(m["_lat_sum"] / m["_lat_w"], 1)
-            else:
-                r_lat = m["_exact_lat"]
-            if r_healthy > 0:
-                healthy_region_count += 1
-                if r_lat is not None:
-                    weighted_lat_sum += r_lat * r_healthy
-                    weighted_lat_weight += r_healthy
-            region_rows.append({
-                "code": code,
-                "label": _public_region_label(code),
-                "total": r_total,
-                "healthy": r_healthy,
-                "health_rate_pct": round(r_healthy / r_total * 100.0, 1) if r_total > 0 else 0.0,
-                "avg_latency_ms": r_lat,
-            })
+    for code, m in merged_regions.items():
+        r_total = m["total"]
+        r_healthy = m["healthy"]
+        r_lat = m["avg_latency_ms"]
+        if r_healthy > 0:
+            healthy_region_count += 1
+            if r_lat is not None:
+                weighted_lat_sum += r_lat * r_healthy
+                weighted_lat_weight += r_healthy
+        region_rows.append({
+            "code": code,
+            "label": _public_region_label(code),
+            "total": r_total,
+            "healthy": r_healthy,
+            "health_rate_pct": round(r_healthy / r_total * 100.0, 1) if r_total > 0 else 0.0,
+            "avg_latency_ms": r_lat,
+        })
 
     region_rows.sort(
         key=lambda item: (
@@ -1319,7 +1553,13 @@ def _build_public_showcase_from_summary(
     )
     avg_latency_ms = int(round(weighted_lat_sum / weighted_lat_weight)) if weighted_lat_weight > 0 else None
 
-    return {
+    raw_trends_24h = summary_data.get("trends_24h")
+    raw_trends = summary_data.get("trends")
+    trends_snapshot = _sanitize_public_trends_snapshot(
+        raw_trends_24h if isinstance(raw_trends_24h, dict) else raw_trends
+    )
+
+    out: Dict[str, Any] = {
         "ok": True,
         "pool_reachable": True,
         "generated_at": str(summary_data.get("generated_at") or now_iso)[:64],
@@ -1336,12 +1576,19 @@ def _build_public_showcase_from_summary(
             "eligible": max(0, _safe_int(se_dict.get("eligible"), 0)),
             "region_count": len(export_regions_sorted),
             "regions": export_regions_sorted[:12],
+            "p50_latency_ms": _sanitize_latency_ms(se_dict.get("p50_latency_ms")),
+            "p90_latency_ms": _sanitize_latency_ms(se_dict.get("p90_latency_ms")),
+            "avg_latency_ms": _sanitize_latency_ms(se_dict.get("avg_latency_ms")),
         },
+        "trends_24h": trends_snapshot,
         "regions": region_rows[:16],
         "region_count": healthy_region_count,
         "avg_latency_ms": avg_latency_ms,
         "egress_mix": _aggregate_public_egress(summary_data.get("egress_types")),
     }
+    if isinstance(raw_trends, dict):
+        out["trends"] = _sanitize_public_trends_snapshot(raw_trends)
+    return out
 
 
 def fetch_public_pool_showcase(
@@ -1407,7 +1654,11 @@ def fetch_public_pool_showcase(
                 "eligible": 0,
                 "region_count": 0,
                 "regions": [],
+                "p50_latency_ms": None,
+                "p90_latency_ms": None,
+                "avg_latency_ms": None,
             },
+            "trends_24h": _sanitize_public_trends_snapshot(None),
             "regions": [],
             "region_count": 0,
             "avg_latency_ms": None,
@@ -1451,19 +1702,10 @@ def fetch_public_trends(
     raw_labels = payload.get("labels")
     labels = [str(item)[:32] for item in raw_labels] if isinstance(raw_labels, list) else []
 
-    raw_health_list = payload.get("health_rate_pct")
-    health_rate_pct: List[float] = []
-    if isinstance(raw_health_list, list):
-        for item in raw_health_list:
-            val = _safe_float(item, 0.0)
-            health_rate_pct.append(round(val if val is not None else 0.0, 1))
-
-    raw_lat_list = payload.get("avg_latency_ms")
-    avg_latency_ms: List[Optional[float]] = []
-    if isinstance(raw_lat_list, list):
-        for item in raw_lat_list:
-            val = _safe_float(item, None)
-            avg_latency_ms.append(round(val, 1) if (val is not None and val >= 0.0) else None)
+    health_rate_pct = _sanitize_rate_series(payload.get("health_rate_pct"))
+    avg_latency_ms = _sanitize_latency_series(payload.get("avg_latency_ms"))
+    p50_latency_ms = _sanitize_latency_series(payload.get("p50_latency_ms"))
+    p90_latency_ms = _sanitize_latency_series(payload.get("p90_latency_ms"))
 
     raw_summary = payload.get("summary")
     summary_dict = raw_summary if isinstance(raw_summary, dict) else {}
@@ -1481,7 +1723,6 @@ def fetch_public_trends(
     )
     cur_health = _safe_float(summary_dict.get("current_health_rate_pct"), None)
     delta_health = _safe_float(summary_dict.get("delta_health_rate_pct"), None)
-    cur_lat = _safe_float(summary_dict.get("current_avg_latency_ms"), None)
 
     out: Dict[str, Any] = {
         "ok": True,
@@ -1491,10 +1732,14 @@ def fetch_public_trends(
         "labels": labels,
         "health_rate_pct": health_rate_pct,
         "avg_latency_ms": avg_latency_ms,
+        "p50_latency_ms": p50_latency_ms,
+        "p90_latency_ms": p90_latency_ms,
         "summary": {
             "current_health_rate_pct": round(cur_health, 1) if cur_health is not None else None,
             "delta_health_rate_pct": round(delta_health, 1) if delta_health is not None else None,
-            "current_avg_latency_ms": round(cur_lat, 1) if (cur_lat is not None and cur_lat >= 0.0) else None,
+            "current_avg_latency_ms": _sanitize_latency_ms(summary_dict.get("current_avg_latency_ms")),
+            "current_p50_latency_ms": _sanitize_latency_ms(summary_dict.get("current_p50_latency_ms")),
+            "current_p90_latency_ms": _sanitize_latency_ms(summary_dict.get("current_p90_latency_ms")),
             "total_probes": max(0, _safe_int(summary_dict.get("total_probes"), fallback_total_probes)),
             "ok_probes": max(0, _safe_int(summary_dict.get("ok_probes"), fallback_ok_probes)),
         },

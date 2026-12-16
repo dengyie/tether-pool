@@ -1,4 +1,6 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+// Source: awesome-ui v3.19.0 llms.txt #265 SegmentedControl (prompt #57), #77 MetricStrip,
+// #96 FilterToolbar, #80 PageHeader, #70 Tag
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AppShell } from "../layout/AppShell";
 import { AlertBanner } from "../components/awesome-ui/AlertBanner";
 import { DataTable, type DataTableColumn, type DataTableRow } from "../components/awesome-ui/DataTable";
@@ -9,15 +11,16 @@ import { MetricStrip, type MetricStripItem } from "../components/awesome-ui/Metr
 import { NoResultsState } from "../components/awesome-ui/NoResultsState";
 import { PageHeader } from "../components/awesome-ui/PageHeader";
 import { SegmentBreakdownBars, type SegmentBreakdownItem } from "../components/awesome-ui/SegmentBreakdownBars";
+import { SegmentedControl } from "../components/awesome-ui/SegmentedControl";
 import { SideDrawer } from "../components/awesome-ui/SideDrawer";
 import { SpotlightGlareCard } from "../components/awesome-ui/SpotlightGlareCard";
 import { StatusIndicator, type StatusType } from "../components/awesome-ui/StatusIndicator";
 import { Tabs, type TabItem } from "../components/awesome-ui/Tabs";
 import { Tag, type TagTone } from "../components/awesome-ui/Tag";
 import { UiIcon } from "../components/awesome-ui/UiIcon";
-import { matchRegionSearch } from "../lib/regionSearch";
+import { detectNodeRegion, matchRegionSearch } from "../lib/regionSearch";
 import { copyText } from "../lib/clipboard";
-import { fmtIsoLocal } from "../lib/format";
+import { calcPercentile, fmtIsoLocal, fmtLatencyMs, isValidLatency } from "../lib/format";
 import { useToast } from "../lib/toast";
 import type { PageBootstrap, PoolNode } from "../types/bootstrap";
 
@@ -29,6 +32,63 @@ export interface NodesPageProps {
 
 type NodeStatusKey = "alive" | "suspect" | "dead" | "pending" | "unmanaged";
 type FilterTabId = "all" | "alive" | "suspect" | "dead" | "other";
+export type NodeSourceBucket = "all" | "ip-pool" | "core";
+
+/**
+ * Classifies a /nodes item into IP-Pool curated or self-built core using source/group/tags/name metadata.
+ */
+export function classifyNodeSource(node: PoolNode): Exclude<NodeSourceBucket, "all"> {
+  const src = String(node.source || "").trim().toLowerCase();
+  if (src === "ip-pool" || src === "ippool" || src === "pool") {
+    return "ip-pool";
+  }
+  if (src) {
+    return "core";
+  }
+  const grp = String(node.group || "").trim().toLowerCase();
+  if (grp === "ip-pool" || grp === "ippool" || grp.includes("ip-pool")) {
+    return "ip-pool";
+  }
+  if (Array.isArray(node.tags)) {
+    const hasPoolTag = node.tags.some((t) => {
+      const low = String(t || "").trim().toLowerCase();
+      return low === "ip-pool" || low === "ippool";
+    });
+    if (hasPoolTag) return "ip-pool";
+  }
+  const lowName = String(node.name || "").trim().toLowerCase();
+  if (lowName.startsWith("[ip-pool]") || lowName.startsWith("ip-pool ") || lowName.includes("[ip-pool]")) {
+    return "ip-pool";
+  }
+  return "core";
+}
+
+function countNodeStatuses(list: ReadonlyArray<PoolNode>) {
+  let alive = 0;
+  let suspect = 0;
+  let dead = 0;
+  let pending = 0;
+  let unmanaged = 0;
+
+  for (const node of list) {
+    const st = normalizeStatus(node);
+    if (st === "alive") alive += 1;
+    else if (st === "suspect") suspect += 1;
+    else if (st === "dead") dead += 1;
+    else if (st === "pending") pending += 1;
+    else unmanaged += 1;
+  }
+
+  return {
+    alive,
+    suspect,
+    dead,
+    pending,
+    unmanaged,
+    other: pending + unmanaged,
+    total: list.length,
+  };
+}
 
 const STATUS_META: Record<
   NodeStatusKey,
@@ -57,16 +117,12 @@ function normalizeStatus(node: PoolNode): NodeStatusKey {
 }
 
 function isTimed(node: PoolNode, status: NodeStatusKey): node is PoolNode & { delay: number } {
-  return (
-    (status === "alive" || status === "suspect") &&
-    typeof node.delay === "number" &&
-    Number.isFinite(node.delay)
-  );
+  return (status === "alive" || status === "suspect") && isValidLatency(node.delay);
 }
 
 function formatDelayLabel(node: PoolNode, status: NodeStatusKey): string {
   if (isTimed(node, status)) {
-    return `${Math.round(node.delay)} ms`;
+    return fmtLatencyMs(node.delay);
   }
   if (status === "suspect" && node.fails) {
     return `连续失败 ${Math.round(node.fails)} 次`;
@@ -97,10 +153,29 @@ function formatTimeStampNow(): string {
 const NodesInner: React.FC<NodesPageProps> = ({ data }) => {
   const { pushToast } = useToast();
   const [nodes, setNodes] = useState<PoolNode[]>(data.nodes || []);
+  const [poolP50, setPoolP50] = useState<number | null>(() =>
+    isValidLatency(data.pool_p50_latency_ms)
+      ? data.pool_p50_latency_ms
+      : isValidLatency(data.poolShowcase?.share_export?.p50_latency_ms)
+        ? data.poolShowcase.share_export.p50_latency_ms
+        : null
+  );
+  const [poolP90, setPoolP90] = useState<number | null>(() =>
+    isValidLatency(data.pool_p90_latency_ms)
+      ? data.pool_p90_latency_ms
+      : isValidLatency(data.poolShowcase?.share_export?.p90_latency_ms)
+        ? data.poolShowcase.share_export.p90_latency_ms
+        : null
+  );
   const [probeError, setProbeError] = useState<string>(data.error || "");
   const [updatedStamp, setUpdatedStamp] = useState<string>("已加载");
   const [refreshing, setRefreshing] = useState(false);
+  const refreshAbortRef = useRef<AbortController | null>(null);
+  const refreshReqIdRef = useRef(0);
 
+  const [sourceFilter, setSourceFilter] = useState<NodeSourceBucket>("all");
+  const [regionFilter, setRegionFilter] = useState<string | null>(null);
+  const [showAllRegions, setShowAllRegions] = useState<boolean>(false);
   const [statusTab, setStatusTab] = useState<FilterTabId>("all");
   const [protocolFilter, setProtocolFilter] = useState<string>("all");
   const [search, setSearch] = useState(() => {
@@ -113,27 +188,63 @@ const NodesInner: React.FC<NodesPageProps> = ({ data }) => {
 
   const refreshNodes = useCallback(
     async (manual: boolean) => {
+      const reqId = ++refreshReqIdRef.current;
+      refreshAbortRef.current?.abort();
+      const controller = new AbortController();
+      refreshAbortRef.current = controller;
+
       setRefreshing(true);
       try {
-        const resp = await fetch("/nodes/api", { credentials: "same-origin" });
+        const resp = await fetch("/nodes/api", {
+          credentials: "same-origin",
+          signal: controller.signal,
+        });
         const payload = (await resp.json()) as {
           ok?: boolean;
           nodes?: PoolNode[];
           error?: string | null;
+          pool_p50_latency_ms?: number | null;
+          pool_p90_latency_ms?: number | null;
         };
+        if (reqId !== refreshReqIdRef.current || controller.signal.aborted) return;
         if (resp.ok && payload && payload.ok) {
           setNodes(Array.isArray(payload.nodes) ? payload.nodes : []);
           setProbeError(payload.error || "");
+          if ("pool_p50_latency_ms" in payload) {
+            setPoolP50(
+              isValidLatency(payload.pool_p50_latency_ms)
+                ? payload.pool_p50_latency_ms
+                : null
+            );
+          }
+          if ("pool_p90_latency_ms" in payload) {
+            setPoolP90(
+              isValidLatency(payload.pool_p90_latency_ms)
+                ? payload.pool_p90_latency_ms
+                : null
+            );
+          }
           setUpdatedStamp(formatTimeStampNow());
           if (manual) pushToast("节点状态已刷新", "success");
         } else {
           if (payload?.error) setProbeError(payload.error);
           if (manual) pushToast("节点池暂时不可用", "warning");
         }
-      } catch {
+      } catch (err) {
+        if (
+          controller.signal.aborted ||
+          reqId !== refreshReqIdRef.current ||
+          (err instanceof DOMException && err.name === "AbortError") ||
+          (err instanceof Error && err.name === "AbortError")
+        ) {
+          return;
+        }
         if (manual) pushToast("刷新失败，请稍后重试", "error");
       } finally {
-        setRefreshing(false);
+        if (reqId === refreshReqIdRef.current) {
+          if (refreshAbortRef.current === controller) refreshAbortRef.current = null;
+          setRefreshing(false);
+        }
       }
     },
     [pushToast]
@@ -145,49 +256,55 @@ const NodesInner: React.FC<NodesPageProps> = ({ data }) => {
         void refreshNodes(false);
       }
     }, 15000);
-    return () => window.clearInterval(timer);
+    return () => {
+      window.clearInterval(timer);
+      refreshAbortRef.current?.abort();
+      refreshAbortRef.current = null;
+    };
   }, [refreshNodes]);
 
-  const counts = useMemo(() => {
-    let alive = 0;
-    let suspect = 0;
-    let dead = 0;
-    let pending = 0;
-    let unmanaged = 0;
-    let delaySum = 0;
-    let delayCount = 0;
+  const counts = useMemo(() => countNodeStatuses(nodes), [nodes]);
 
+  const sourceCounts = useMemo(() => {
+    let ipPool = 0;
+    let core = 0;
     for (const node of nodes) {
-      const st = normalizeStatus(node);
-      if (st === "alive") {
-        alive += 1;
-        if (typeof node.delay === "number" && Number.isFinite(node.delay)) {
-          delaySum += node.delay;
-          delayCount += 1;
-        }
-      } else if (st === "suspect") {
-        suspect += 1;
-      } else if (st === "dead") {
-        dead += 1;
-      } else if (st === "pending") {
-        pending += 1;
-      } else {
-        unmanaged += 1;
+      if (classifyNodeSource(node) === "ip-pool") ipPool += 1;
+      else core += 1;
+    }
+    return { all: nodes.length, ipPool, core };
+  }, [nodes]);
+
+  const sourceScopedNodes = useMemo(
+    () =>
+      sourceFilter === "all"
+        ? nodes
+        : nodes.filter((node) => classifyNodeSource(node) === sourceFilter),
+    [nodes, sourceFilter]
+  );
+
+  const scopedCounts = useMemo(() => countNodeStatuses(sourceScopedNodes), [sourceScopedNodes]);
+
+  const regionOptions = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const node of sourceScopedNodes) {
+      const reg = detectNodeRegion(node);
+      if (reg) {
+        map.set(reg, (map.get(reg) || 0) + 1);
       }
     }
+    return Array.from(map.entries()).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], "zh-CN"));
+  }, [sourceScopedNodes]);
 
-    const avgDelay = delayCount > 0 ? Math.floor(delaySum / delayCount) : 0;
-    return {
-      alive,
-      suspect,
-      dead,
-      pending,
-      unmanaged,
-      other: pending + unmanaged,
-      total: nodes.length,
-      avgDelay,
-    };
-  }, [nodes]);
+  const visibleRegionOptions = useMemo(() => {
+    if (showAllRegions || regionOptions.length <= 12) return regionOptions;
+    const head = regionOptions.slice(0, 12);
+    if (regionFilter && !head.some(([reg]) => reg === regionFilter)) {
+      const activeEntry = regionOptions.find(([reg]) => reg === regionFilter);
+      if (activeEntry) return [...head, activeEntry];
+    }
+    return head;
+  }, [regionOptions, showAllRegions, regionFilter]);
 
   const probedCount = counts.alive + counts.suspect + counts.dead;
   const healthStatus: StatusType =
@@ -201,12 +318,12 @@ const NodesInner: React.FC<NodesPageProps> = ({ data }) => {
 
   const protocolBreakdown = useMemo(() => {
     const map = new Map<string, number>();
-    for (const node of nodes) {
+    for (const node of sourceScopedNodes) {
       const proto = String(node.type || "unknown").toLowerCase();
       map.set(proto, (map.get(proto) || 0) + 1);
     }
     return Array.from(map.entries()).sort((a, b) => b[1] - a[1]);
-  }, [nodes]);
+  }, [sourceScopedNodes]);
 
   const segmentItems: SegmentBreakdownItem[] = useMemo(
     () =>
@@ -218,37 +335,31 @@ const NodesInner: React.FC<NodesPageProps> = ({ data }) => {
     [protocolBreakdown]
   );
 
-  const metricItems: MetricStripItem[] = [
-    { label: "可用", value: counts.alive, icon: "check-circle" },
-    { label: "存疑", value: counts.suspect, icon: "alert-triangle" },
-    { label: "死亡", value: counts.dead, icon: "circle-x" },
-    {
-      label: "平均延迟",
-      value: counts.avgDelay > 0 ? `${counts.avgDelay} ms` : "—",
-      deltaLabel: `共 ${counts.total} 个节点`,
-      icon: "clock",
-    },
-  ];
-
   const statusTabs: TabItem[] = useMemo(
     () => [
-      { id: "all", label: "全部", badge: counts.total },
-      { id: "alive", label: "可用", badge: counts.alive, icon: "check-circle" },
-      { id: "suspect", label: "存疑", badge: counts.suspect, icon: "alert-triangle" },
-      { id: "dead", label: "死亡", badge: counts.dead, icon: "circle-x" },
-      { id: "other", label: "未探测", badge: counts.other, icon: "clock" },
+      { id: "all", label: "全部", badge: scopedCounts.total },
+      { id: "alive", label: "可用", badge: scopedCounts.alive, icon: "check-circle" },
+      { id: "suspect", label: "存疑", badge: scopedCounts.suspect, icon: "alert-triangle" },
+      { id: "dead", label: "死亡", badge: scopedCounts.dead, icon: "circle-x" },
+      { id: "other", label: "未探测", badge: scopedCounts.other, icon: "clock" },
     ],
-    [counts.total, counts.alive, counts.suspect, counts.dead, counts.other]
+    [scopedCounts.total, scopedCounts.alive, scopedCounts.suspect, scopedCounts.dead, scopedCounts.other]
   );
 
   const filteredNodes = useMemo(() => {
     const term = search.trim().toLowerCase();
-    return nodes.filter((node) => {
+    return sourceScopedNodes.filter((node) => {
       const st = normalizeStatus(node);
       if (statusTab === "other") {
         if (st !== "pending" && st !== "unmanaged") return false;
       } else if (statusTab !== "all" && st !== statusTab) {
         return false;
+      }
+      if (regionFilter) {
+        const reg = detectNodeRegion(node);
+        if (reg !== regionFilter && !matchRegionSearch(String(node.name || ""), String(node.type || ""), regionFilter)) {
+          return false;
+        }
       }
       if (protocolFilter !== "all") {
         const proto = String(node.type || "unknown").toLowerCase();
@@ -259,7 +370,48 @@ const NodesInner: React.FC<NodesPageProps> = ({ data }) => {
       }
       return true;
     });
-  }, [nodes, statusTab, protocolFilter, search]);
+  }, [sourceScopedNodes, statusTab, regionFilter, protocolFilter, search]);
+
+  const hasFilters =
+    sourceFilter !== "all" ||
+    regionFilter !== null ||
+    statusTab !== "all" ||
+    protocolFilter !== "all" ||
+    search.trim() !== "";
+
+  const latencyMetrics = useMemo(() => {
+    const timedDelays: number[] = [];
+    for (const node of filteredNodes) {
+      const st = normalizeStatus(node);
+      if (isTimed(node, st) && node.delay > 0) {
+        timedDelays.push(node.delay);
+      }
+    }
+    const clientP50 = calcPercentile(timedDelays, 0.5);
+    const clientP90 = calcPercentile(timedDelays, 0.9);
+    const bootstrapP50 = !hasFilters && timedDelays.length === 0 ? poolP50 : null;
+    const bootstrapP90 = !hasFilters && timedDelays.length === 0 ? poolP90 : null;
+    return {
+      p50: clientP50 ?? bootstrapP50,
+      p90: clientP90 ?? bootstrapP90,
+      sampleCount: timedDelays.length,
+    };
+  }, [filteredNodes, hasFilters, poolP50, poolP90]);
+
+  const metricItems: MetricStripItem[] = [
+    { label: "可用", value: scopedCounts.alive, icon: "check-circle" },
+    { label: "存疑", value: scopedCounts.suspect, icon: "alert-triangle" },
+    { label: "死亡", value: scopedCounts.dead, icon: "circle-x" },
+    {
+      label: "P50 中位延迟",
+      value: fmtLatencyMs(latencyMetrics.p50),
+      deltaLabel:
+        isValidLatency(latencyMetrics.p90)
+          ? `P90 ${fmtLatencyMs(latencyMetrics.p90)} · ${filteredNodes.length} 节点`
+          : `共 ${filteredNodes.length} 个节点`,
+      icon: "zap",
+    },
+  ];
 
   const sortedNodes = useMemo(() => {
     if (!sortState) return filteredNodes;
@@ -286,6 +438,22 @@ const NodesInner: React.FC<NodesPageProps> = ({ data }) => {
 
   const activeChips: FilterChip[] = useMemo(() => {
     const list: FilterChip[] = [];
+    if (sourceFilter !== "all") {
+      list.push({
+        label: "来源",
+        value: sourceFilter === "ip-pool" ? "IP-Pool 精选" : "自建与核心",
+        valueTone: sourceFilter === "ip-pool" ? "emerald" : "accent",
+        removable: true,
+      });
+    }
+    if (regionFilter) {
+      list.push({
+        label: "区域",
+        value: regionFilter,
+        valueTone: "accent",
+        removable: true,
+      });
+    }
     if (statusTab !== "all") {
       const tabLabel = statusTabs.find((t) => t.id === statusTab)?.label || statusTab;
       list.push({
@@ -312,9 +480,7 @@ const NodesInner: React.FC<NodesPageProps> = ({ data }) => {
       });
     }
     return list;
-  }, [statusTab, protocolFilter, statusTabs, search]);
-
-  const hasFilters = statusTab !== "all" || protocolFilter !== "all" || search.trim() !== "";
+  }, [sourceFilter, regionFilter, statusTab, protocolFilter, statusTabs, search]);
 
   const clearUrlQueryIfNeeded = () => {
     if (
@@ -332,6 +498,8 @@ const NodesInner: React.FC<NodesPageProps> = ({ data }) => {
   };
 
   const handleChipRemove = (_index: number, chip: FilterChip) => {
+    if (chip.label === "来源") setSourceFilter("all");
+    if (chip.label === "区域") setRegionFilter(null);
     if (chip.label === "状态") setStatusTab("all");
     if (chip.label === "协议") setProtocolFilter("all");
     if (chip.label === "筛选") handleSearchChange("");
@@ -339,6 +507,8 @@ const NodesInner: React.FC<NodesPageProps> = ({ data }) => {
 
   const clearAllFilters = () => {
     handleSearchChange("");
+    setSourceFilter("all");
+    setRegionFilter(null);
     setStatusTab("all");
     setProtocolFilter("all");
   };
@@ -374,12 +544,19 @@ const NodesInner: React.FC<NodesPageProps> = ({ data }) => {
     if (!selectedNode) return [];
     const st = normalizeStatus(selectedNode);
     const meta = STATUS_META[st];
+    const sourceBucket = classifyNodeSource(selectedNode);
+    const detectedRegion = detectNodeRegion(selectedNode);
     return [
       {
         id: "basic",
         title: "基础属性",
         tags: [
           { key: "节点名称", value: selectedNode.name, link: true },
+          {
+            key: "节点来源",
+            value: sourceBucket === "ip-pool" ? "IP-Pool 精选" : "自建与核心",
+          },
+          ...(detectedRegion ? [{ key: "所属区域", value: detectedRegion }] : []),
           { key: "协议类型", value: selectedNode.type || "unknown" },
           { key: "传输支持", value: selectedNode.udp ? "支持 UDP" : "仅 TCP" },
           { key: "当前状态", value: meta.label },
@@ -416,13 +593,21 @@ const NodesInner: React.FC<NodesPageProps> = ({ data }) => {
           description="站点自维护节点池：每个节点都经网关真实链路（含中继）定期探测；死亡节点自动移出订阅并每日复测，未纳管节点不探测也不移除。本页不含服务器地址与凭据。"
           actions={[
             {
+              id: "ippool-showcase",
+              label: "全局数据看板",
+              icon: "activity",
+              variant: "secondary",
+              href: "/ippool",
+            },
+            {
+              id: "refresh-nodes",
               label: refreshing ? "刷新中..." : "刷新",
               icon: "refresh",
               variant: "secondary",
             },
           ]}
-          onAction={() => {
-            if (!refreshing) void refreshNodes(true);
+          onAction={(action) => {
+            if (action.id === "refresh-nodes" && !refreshing) void refreshNodes(true);
           }}
         />
 
@@ -431,7 +616,7 @@ const NodesInner: React.FC<NodesPageProps> = ({ data }) => {
             <StatusIndicator
               status={healthStatus}
               label={healthLabel}
-              pingMs={counts.avgDelay > 0 ? counts.avgDelay : undefined}
+              pingMs={latencyMetrics.p50 != null ? Math.round(latencyMetrics.p50) : undefined}
             />
             <span className="tabular text-[var(--ink-3)]">
               可用 {counts.alive} / {counts.total} 个节点
@@ -467,11 +652,12 @@ const NodesInner: React.FC<NodesPageProps> = ({ data }) => {
         </div>
       )}
 
+      {/* Source: awesome-ui v3.19.0 llms.txt #77 MetricStrip */}
       <MetricStrip metrics={metricItems} className="mc-glass-card" />
 
       {segmentItems.length > 0 ? (
         <SegmentBreakdownBars
-          headline={counts.total}
+          headline={scopedCounts.total}
           headlineUnit="个节点"
           caption="节点池协议分布"
           items={segmentItems}
@@ -482,7 +668,25 @@ const NodesInner: React.FC<NodesPageProps> = ({ data }) => {
 
       <section className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="overflow-x-auto">
+          {/* Source: awesome-ui v3.19.0 llms.txt #265 SegmentedControl (prompt #57) */}
+          <div className="max-w-full overflow-x-auto pb-0.5">
+            <SegmentedControl
+              ariaLabel="节点来源筛选"
+              size="sm"
+              value={sourceFilter}
+              onChange={(val) => setSourceFilter(val as NodeSourceBucket)}
+              options={[
+                { value: "all", label: "全部", badge: sourceCounts.all },
+                { value: "ip-pool", label: "IP-Pool 精选", badge: sourceCounts.ipPool, icon: "layers" },
+                { value: "core", label: "自建与核心", badge: sourceCounts.core, icon: "shield" },
+              ]}
+              className="mc-glass"
+            />
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="max-w-full overflow-x-auto">
             <Tabs
               tabs={statusTabs}
               activeId={statusTab}
@@ -524,19 +728,77 @@ const NodesInner: React.FC<NodesPageProps> = ({ data }) => {
           ) : null}
         </div>
 
-        <FilterToolbar
-          chips={activeChips}
-          searchValue={search}
-          searchPlaceholder="按名称筛选"
-          view={viewMode}
-          viewOnChange={setViewMode}
-          actionLabel={hasFilters ? "重置筛选" : undefined}
-          actionIcon="refresh"
-          onAction={clearAllFilters}
-          onSearch={handleSearchChange}
-          onChipRemove={handleChipRemove}
-          className="mc-glass"
-        />
+        {/* Source: awesome-ui v3.19.0 llms.txt #96 FilterToolbar + Region Toggle Chips */}
+        <div className="mc-glass space-y-2.5 rounded-2xl border border-[var(--line)] bg-[var(--surface)] p-3 shadow-[var(--shadow)]">
+          <FilterToolbar
+            chips={activeChips}
+            searchValue={search}
+            searchPlaceholder="按名称筛选"
+            view={viewMode}
+            viewOnChange={setViewMode}
+            actionLabel={hasFilters ? "重置筛选" : undefined}
+            actionIcon="refresh"
+            onAction={clearAllFilters}
+            onSearch={handleSearchChange}
+            onChipRemove={handleChipRemove}
+            className="!border-0 !bg-transparent !p-0 !shadow-none"
+          />
+
+          {regionOptions.length > 0 ? (
+            <div
+              data-region-chips
+              role="group"
+              aria-label="快捷区域筛选"
+              className="flex flex-wrap items-center gap-1.5 border-t border-[var(--line)] pt-2.5"
+            >
+              <span className="inline-flex items-center gap-1 px-1 text-[11px] font-medium text-[var(--ink-3)]">
+                <UiIcon name="globe" size={12} className="text-[var(--accent)]" />
+                <span>区域</span>
+              </span>
+              <button
+                type="button"
+                aria-pressed={regionFilter === null}
+                onClick={() => setRegionFilter(null)}
+                className={`inline-flex items-center gap-1 whitespace-nowrap rounded-full border px-2.5 py-1 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] ${
+                  regionFilter === null
+                    ? "border-[var(--accent)] bg-[var(--accent-wash)] font-semibold text-[var(--accent-ink)]"
+                    : "border-[var(--line)] bg-[var(--paper)] text-[var(--ink-2)] hover:text-[var(--ink)]"
+                }`}
+              >
+                全部地区
+              </button>
+              {visibleRegionOptions.map(([reg, count]) => {
+                const active = regionFilter === reg;
+                return (
+                  <button
+                    key={reg}
+                    type="button"
+                    data-region-chip={reg}
+                    aria-pressed={active}
+                    onClick={() => setRegionFilter(active ? null : reg)}
+                    className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-full border px-2.5 py-1 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] ${
+                      active
+                        ? "border-[var(--accent)] bg-[var(--accent-wash)] font-semibold text-[var(--accent-ink)]"
+                        : "border-[var(--line)] bg-[var(--paper)] text-[var(--ink-2)] hover:text-[var(--ink)]"
+                    }`}
+                  >
+                    <span>{reg}</span>
+                    <span className="font-mono-code tabular text-[10px] opacity-75">{count}</span>
+                  </button>
+                );
+              })}
+              {regionOptions.length > 12 ? (
+                <button
+                  type="button"
+                  onClick={() => setShowAllRegions((prev) => !prev)}
+                  className="inline-flex items-center gap-1 whitespace-nowrap rounded-full border border-dashed border-[var(--line-2)] px-2.5 py-1 text-[11px] font-medium text-[var(--ink-2)] hover:text-[var(--ink)]"
+                >
+                  <span>{showAllRegions ? "收起地区" : `+${regionOptions.length - 12} 更多`}</span>
+                </button>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
 
         {nodes.length === 0 ? (
           <div className="mc-glass rounded-2xl border border-[var(--line)] bg-[var(--surface)] shadow-[var(--shadow)]">
@@ -565,6 +827,7 @@ const NodesInner: React.FC<NodesPageProps> = ({ data }) => {
               const timed = isTimed(node, st);
               const delayLabel = formatDelayLabel(node, st);
               const barPct = timed ? Math.max(6, Math.min(100, node.delay / 10)) : 0;
+              const nodeSource = classifyNodeSource(node);
 
               return (
                 <SpotlightGlareCard
@@ -615,6 +878,11 @@ const NodesInner: React.FC<NodesPageProps> = ({ data }) => {
                     <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 text-[11px] text-[var(--ink-2)]">
                       <div className="flex items-center gap-1.5">
                         <Tag label={node.type || "unknown"} tone="accent" size="sm" />
+                        <Tag
+                          label={nodeSource === "ip-pool" ? "IP-Pool" : "自建"}
+                          tone={nodeSource === "ip-pool" ? "emerald" : "neutral"}
+                          size="sm"
+                        />
                         <span className="rounded bg-[var(--sunken)] px-1.5 py-0.5 font-mono text-[10px]">
                           {node.udp ? "UDP" : "TCP"}
                         </span>

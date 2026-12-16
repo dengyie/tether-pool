@@ -12,7 +12,6 @@ Provides:
 from __future__ import annotations
 
 import json
-import math
 import os
 import re
 import sys
@@ -25,7 +24,7 @@ from pathlib import Path
 from typing import Any, Callable, Deque, Dict, List, Literal, Optional, Tuple, Union
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field
 
 from api import clash_export_cache
 from core.export_selector import (
@@ -35,6 +34,7 @@ from core.export_selector import (
 )
 from core.storage_base import canonical_region
 from core.store_entries import publish_ttl_seconds
+from core.store_events import finite_latency_ms, summarize_latencies
 from core.subscription_parser import redact_secrets
 
 _REPO_SHARED = Path(__file__).resolve().parents[2] / "shared"
@@ -223,20 +223,6 @@ def _source_tag_for(tags: Any) -> str:
         if cand in tag_list:
             return cand
     return "other"
-
-
-def _finite_latency_ms(raw: Any, *, non_negative: bool = False) -> Optional[float]:
-    if raw is None:
-        return None
-    try:
-        val = float(raw)
-    except (TypeError, ValueError):
-        return None
-    if not math.isfinite(val):
-        return None
-    if non_negative and val < 0.0:
-        return None
-    return val
 
 
 def _share_policy_for(tags: Any) -> str:
@@ -501,7 +487,7 @@ def build_observability_router(
             reg_bucket["total"] += 1
             if st == "healthy":
                 reg_bucket["healthy"] += 1
-            lat_val = _finite_latency_ms(n.latency_ms, non_negative=True)
+            lat_val = finite_latency_ms(n.latency_ms, non_negative=True)
             if lat_val is not None:
                 region_lat_sum[reg] = region_lat_sum.get(reg, 0.0) + lat_val
                 region_lat_cnt[reg] = region_lat_cnt.get(reg, 0) + 1
@@ -530,7 +516,7 @@ def build_observability_router(
         for n in snap.nodes:
             canon = canonical_region(n.region) or "global"
             export_regions[canon] = export_regions.get(canon, 0) + 1
-            lat_val = _finite_latency_ms(n.latency_ms)
+            lat_val = finite_latency_ms(n.latency_ms, non_negative=True)
             selected_nodes.append({
                 "name": n.name,
                 "region": canon,
@@ -544,6 +530,9 @@ def build_observability_router(
                 "source": _source_tag_for(n.tags),
                 "share_policy": _share_policy_for(n.tags),
             })
+        share_avg_lat, share_p50_lat, share_p90_lat = summarize_latencies(
+            n.latency_ms for n in snap.nodes
+        )
 
         bindings_dist = storage.get_metrics_bindings_distribution()
         bindings_by_region: Dict[str, int] = {}
@@ -686,6 +675,9 @@ def build_observability_router(
                 "qualified": snap.qualified,
                 "generation": snap.generation,
                 "membership_hash": snap.membership_hash,
+                "avg_latency_ms": share_avg_lat,
+                "p50_latency_ms": share_p50_lat,
+                "p90_latency_ms": share_p90_lat,
                 "regions": dict(sorted(export_regions.items())),
                 "sources": dict(sorted((snap.composition.get("sources") or {}).items())),
                 "share_allow_nodes": sorted(share_allow_nodes),
@@ -836,7 +828,7 @@ def build_observability_router(
                 raw_last_err = getattr(n, "last_error", None)
             last_error_val = redact_secrets(str(raw_last_err).strip()) if (raw_last_err and str(raw_last_err).strip()) else None
 
-            lat_val = _finite_latency_ms(n.latency_ms)
+            lat_val = finite_latency_ms(n.latency_ms, non_negative=True)
             matched.append({
                 "name": name_val,
                 "region": canon_reg,
@@ -910,6 +902,8 @@ def build_observability_router(
                 "probe_ok": [],
                 "health_rate_pct": [],
                 "avg_latency_ms": [],
+                "p50_latency_ms": [],
+                "p90_latency_ms": [],
                 "circuit_transitions": [],
                 "circuit_opens": [],
                 "summary": {
@@ -918,6 +912,8 @@ def build_observability_router(
                     "current_health_rate_pct": 0.0,
                     "delta_health_rate_pct": 0.0,
                     "current_avg_latency_ms": 0.0,
+                    "current_p50_latency_ms": None,
+                    "current_p90_latency_ms": None,
                     "total_probes": 0,
                     "total_circuit_transitions": 0,
                     "total_circuit_opens": 0,

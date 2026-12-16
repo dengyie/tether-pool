@@ -10,15 +10,16 @@ import random
 import threading
 from typing import List, Optional, Dict, Tuple, Any, Sequence
 from datetime import datetime, timedelta
-from contextlib import contextmanager
 from core.models import (
-    ProxyNode, ProbeResult, LeaseInfo, PoolStats, HealthStatus,
-    CircuitEvent, RelayMode, IpCooldownRecord, BatteryEventReport,
-    Tier, BindingChangeRecord, BanRecord
+    ProxyNode, ProbeResult, PoolStats, HealthStatus,
+    CircuitEvent, Tier
 )
 from core.circuit import CircuitBreaker
 from core.storage_base import region_from_country, regions_match
 from core.quality import IPQualityEvaluator
+
+_UNCLASSIFIED_REGIONS = frozenset({"", "misc", "global", "unknown"})
+_GEO_LOCKED_TAGS = frozenset({"geo-locked", "region-override", "private", "residential"})
 
 
 # 节点 upsert 单源 SQL (2026-12-05 可用性 review): 抽成模块常量供
@@ -399,12 +400,28 @@ class NodeStore:
                         new_tags = [tag for tag in new_tags if tag != "frozen"]
                     new_region, new_provider_region = node.region, node.provider_region
                     probe_region = region_from_country(res.country_code)
-                    if probe_region and not regions_match(node.region, probe_region) and "genproxy" in node.tags:
+                    cur_region_norm = (node.region or "").strip().lower()
+                    probe_region_norm = (probe_region or "").strip().lower()
+                    tags_lower = {str(t).strip().lower() for t in (node.tags or []) if t}
+                    hard_locked = bool(tags_lower & {"geo-locked", "region-override"})
+                    unclassified_locked = bool(tags_lower & _GEO_LOCKED_TAGS) or any(
+                        t == "geo-fixed" or t.endswith("-geo-fixed") for t in tags_lower
+                    )
+                    can_auto_fix = (
+                        ("genproxy" in tags_lower and not hard_locked)
+                        or (cur_region_norm in _UNCLASSIFIED_REGIONS and not unclassified_locked)
+                    )
+                    if (
+                        probe_region
+                        and probe_region_norm not in _UNCLASSIFIED_REGIONS
+                        and not regions_match(node.region, probe_region)
+                        and can_auto_fix
+                    ):
                         new_region = probe_region
                         new_provider_region = probe_region
                         if "geo-fixed" not in new_tags:
                             new_tags = list(new_tags) + ["geo-fixed"]
-                        drift_labels = {"from": node.region, "to": probe_region}
+                        drift_labels = {"from": node.region or "unknown", "to": probe_region}
                     conn.execute("""
                         UPDATE nodes SET
                             exit_ip = ?,

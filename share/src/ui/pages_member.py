@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any, Dict, List, Optional
 
 from ui.qr import qr_svg
@@ -99,9 +100,19 @@ def reveal_page(url: str, *, back: str = '/dashboard',
     return _shell(f'{VISIBLE_BRAND} · 订阅链接', payload)
 
 
+def _sanitize_page_latency(value: Optional[float]) -> Optional[float]:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        f_val = float(value)
+        if math.isfinite(f_val) and f_val >= 0.0:
+            return round(f_val, 1)
+    return None
+
+
 def nodes_page(nodes: List[Dict[str, Any]], error: str, *, active: str = 'nodes',
                role: str = 'user', logout_csrf: str = '',
-               aligned: Any = None, aligned_at: str = '') -> str:
+               aligned: Any = None, aligned_at: str = '',
+               pool_p50_latency_ms: Optional[float] = None,
+               pool_p90_latency_ms: Optional[float] = None) -> str:
     del active  # React AppShell binds active='nodes' directly
     norm_role = role if role in ('user', 'admin') else 'user'
     safe_nodes: List[Dict[str, Any]] = []
@@ -115,11 +126,24 @@ def nodes_page(nodes: List[Dict[str, Any]], error: str, *, active: str = 'nodes'
         if 'alive' in n:
             item['alive'] = bool(n['alive'])
         if 'delay' in n:
-            item['delay'] = n['delay'] if isinstance(n['delay'], (int, float)) else None
+            raw_delay = n['delay']
+            if (isinstance(raw_delay, (int, float))
+                    and not isinstance(raw_delay, bool)
+                    and math.isfinite(float(raw_delay))):
+                item['delay'] = raw_delay
+            else:
+                item['delay'] = None
         if 'fails' in n and n['fails'] is not None:
             item['fails'] = int(n['fails'])
         if 'udp' in n:
             item['udp'] = bool(n['udp'])
+        raw_src = str(n.get('source') or '').strip().lower()
+        if raw_src in ('ip-pool', 'core'):
+            item['source'] = raw_src
+        elif item['name'].startswith('[ip-pool] '):
+            item['source'] = 'ip-pool'
+        else:
+            item['source'] = 'core'
         safe_nodes.append(item)
 
     payload = {
@@ -130,6 +154,8 @@ def nodes_page(nodes: List[Dict[str, Any]], error: str, *, active: str = 'nodes'
         'error': str(error or ''),
         'aligned': bool(aligned) if aligned is not None else None,
         'alignedAt': str(aligned_at or ''),
+        'pool_p50_latency_ms': _sanitize_page_latency(pool_p50_latency_ms),
+        'pool_p90_latency_ms': _sanitize_page_latency(pool_p90_latency_ms),
     }
     return _shell(f'{VISIBLE_BRAND} · 节点现状', payload)
 

@@ -17,7 +17,12 @@ import { StatusIndicator } from "../awesome-ui/StatusIndicator";
 import { Tag } from "../awesome-ui/Tag";
 import { TargetGauge } from "../awesome-ui/TargetGauge";
 import { UiIcon } from "../awesome-ui/UiIcon";
-import { fmtIsoLocal } from "../../lib/format";
+import {
+  fmtIsoLocal,
+  fmtLatencyMs,
+  resolveLatencyTrendView,
+  resolveShowcaseLatency,
+} from "../../lib/format";
 import type { UserRole } from "../../types/bootstrap";
 import type { PublicPoolShowcase, PublicPoolTrends } from "../../types/ippool";
 
@@ -268,7 +273,7 @@ export const PoolShowcaseBoard: React.FC<PoolShowcaseBoardProps> = ({
   const shareLimit = activeShowcase.share_export.limit;
   const shareQualified = activeShowcase.share_export.qualified;
   const shareRegionCount = activeShowcase.share_export.region_count;
-  const avgLatency = activeShowcase.avg_latency_ms;
+  const showcaseLatency = useMemo(() => resolveShowcaseLatency(activeShowcase), [activeShowcase]);
 
   const donutCards = useMemo(() => {
     if (!reachable) return [];
@@ -319,7 +324,7 @@ export const PoolShowcaseBoard: React.FC<PoolShowcaseBoardProps> = ({
         .slice(0, 10)
         .map((r) => ({
           label: `${r.label} · ${r.healthy}/${r.total} 健康 (${Math.round(r.health_rate_pct)}%)`,
-          value: r.avg_latency_ms != null ? `${Math.round(r.avg_latency_ms)} ms` : "—",
+          value: fmtLatencyMs(r.avg_latency_ms),
           ratio: r.healthy,
           icon: "globe" as const,
         })),
@@ -343,9 +348,6 @@ export const PoolShowcaseBoard: React.FC<PoolShowcaseBoardProps> = ({
 
   const trendLabels = Array.isArray(trends?.labels) ? trends.labels : [];
   const trendHealthValues = Array.isArray(trends?.health_rate_pct) ? trends.health_rate_pct : [];
-  const trendLatencyValues = Array.isArray(trends?.avg_latency_ms)
-    ? trends.avg_latency_ms.map((v) => (typeof v === "number" && Number.isFinite(v) ? Math.round(v) : 0))
-    : [];
 
   const latestHealthVal =
     typeof trends?.summary?.current_health_rate_pct === "number"
@@ -372,16 +374,10 @@ export const PoolShowcaseBoard: React.FC<PoolShowcaseBoardProps> = ({
         ? "up"
         : "flat";
 
-  const nonZeroLatencies = (trends?.avg_latency_ms || []).filter(
-    (v): v is number => typeof v === "number" && Number.isFinite(v) && v > 0
+  const latencyTrendView = useMemo(
+    () => resolveLatencyTrendView(trends, { publicLabel: true }),
+    [trends]
   );
-  const latestLatencyVal =
-    typeof trends?.summary?.current_avg_latency_ms === "number" &&
-    trends.summary.current_avg_latency_ms > 0
-      ? `${Math.round(trends.summary.current_avg_latency_ms)} ms`
-      : nonZeroLatencies.length
-        ? `${Math.round(nonZeroLatencies[nonZeroLatencies.length - 1])} ms`
-        : "—";
 
   const handleTrendRangeChange = (next: string) => {
     if (next === "24h" || next === "72h" || next === "7d") {
@@ -422,7 +418,11 @@ export const PoolShowcaseBoard: React.FC<PoolShowcaseBoardProps> = ({
               <StatusIndicator
                 status={loadingOverview ? "connecting" : reachable ? "online" : "offline"}
                 label={loadingOverview ? "同步中" : reachable ? "全池在线" : "节点池暂不可达"}
-                pingMs={reachable && avgLatency != null ? Math.round(avgLatency) : undefined}
+                pingMs={
+                  reachable && showcaseLatency.headline != null
+                    ? Math.round(showcaseLatency.headline)
+                    : undefined
+                }
               />
               {reachable && activeShowcase.local_sync?.status ? (
                 <Tag
@@ -544,13 +544,13 @@ export const PoolShowcaseBoard: React.FC<PoolShowcaseBoardProps> = ({
         />
 
         <StatCard
-          label="全池平均探测延迟"
+          label={showcaseLatency.hasCurated ? "精选 P50 中位延迟" : "全池平均探测延迟"}
           icon="zap"
           value={
-            reachable && avgLatency != null ? (
+            reachable && showcaseLatency.headline != null ? (
               <AnimatedCounter
-                key={Math.round(avgLatency)}
-                target={Math.round(avgLatency)}
+                key={Math.round(showcaseLatency.headline)}
+                target={Math.round(showcaseLatency.headline)}
                 suffix=" ms"
                 duration={700}
               />
@@ -560,9 +560,11 @@ export const PoolShowcaseBoard: React.FC<PoolShowcaseBoardProps> = ({
           }
           subtitle={
             reachable
-              ? avgLatency != null
-                ? "基于在线健康节点的最新探测均值"
-                : "等待下一轮探测延迟样本"
+              ? showcaseLatency.hasCurated
+                ? `P90 ${fmtLatencyMs(showcaseLatency.p90)} · 全池均值 ${fmtLatencyMs(showcaseLatency.avg)}`
+                : showcaseLatency.avg != null
+                  ? "基于在线健康节点的最新探测均值"
+                  : "等待下一轮探测延迟样本"
               : "暂无探测延迟样本"
           }
         />
@@ -663,15 +665,16 @@ export const PoolShowcaseBoard: React.FC<PoolShowcaseBoardProps> = ({
             <div data-public-trend-chart="latency">
               <MetricLineChart
                 key={`public-latency-${trendRange}`}
-                headline="全球平均探测延迟趋势"
-                value={latestLatencyVal}
+                headline={latencyTrendView.headline}
+                value={latencyTrendView.headlineValue}
                 delta={trends?.bucket_minutes ? `${trends.bucket_minutes}m 粒度` : undefined}
                 deltaTone="flat"
+                summaryBadges={latencyTrendView.summaryBadges}
                 ranges={["24h", "72h", "7d"]}
                 defaultRange={trendRange}
                 labels={trendLabels}
                 unit=" ms"
-                series={[{ name: "平均延迟", color: "var(--accent)", values: trendLatencyValues }]}
+                series={latencyTrendView.series}
                 emptyText={trendsLoading ? "正在加载延迟趋势…" : trendsError || "暂无延迟趋势样本"}
                 onRangeChange={handleTrendRangeChange}
               />
@@ -788,7 +791,7 @@ export const PoolShowcaseBoard: React.FC<PoolShowcaseBoardProps> = ({
                             />
                           </td>
                           <td className="font-mono-code tabular px-4 py-2.5 text-right text-[var(--ink-2)]">
-                            {reg.avg_latency_ms != null ? `${Math.round(reg.avg_latency_ms)} ms` : "—"}
+                            {fmtLatencyMs(reg.avg_latency_ms)}
                           </td>
                         </tr>
                       );

@@ -16,6 +16,7 @@ import { Stepper, type StepperStep } from "../components/awesome-ui/Stepper";
 import { BentoFeatureGrid, type BentoTile } from "../components/awesome-ui/BentoFeatureGrid";
 import { LogoCloud } from "../components/awesome-ui/LogoCloud";
 import { UiIcon } from "../components/awesome-ui/UiIcon";
+import { fmtLatencyMs, resolveShowcaseLatency } from "../lib/format";
 import type { PageBootstrap } from "../types/bootstrap";
 
 export interface LandingPageProps {
@@ -37,6 +38,10 @@ export const LandingPage: React.FC<LandingPageProps> = ({ data }) => {
   const partitioned = useMemo(
     () => partitionLandingRegions(data.regions, data.nodeCount),
     [data.regions, data.nodeCount]
+  );
+  const showcaseLatency = useMemo(
+    () => resolveShowcaseLatency(data.poolShowcase),
+    [data.poolShowcase]
   );
 
   const [focusZone, setFocusZone] = useState<ClashFocusZone>("all");
@@ -238,6 +243,24 @@ export const LandingPage: React.FC<LandingPageProps> = ({ data }) => {
             </p>
           </div>
         </div>
+
+        {data.poolShowcase?.pool_reachable && showcaseLatency.hasCurated ? (
+          <div
+            data-landing-curated-latency
+            className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--line)] bg-[var(--paper)]/70 px-3 py-2 text-xs"
+          >
+            <span className="flex items-center gap-1.5 font-medium text-[var(--ink-2)]">
+              <UiIcon name="zap" size={13} className="text-[var(--ok)]" />
+              <span>精选 P50 中位延迟</span>
+            </span>
+            <span className="tabular font-mono-code font-semibold text-[var(--ink)]">
+              {fmtLatencyMs(showcaseLatency.p50)}
+              <span className="ml-2 text-[11px] font-normal text-[var(--ink-3)]">
+                P90 {fmtLatencyMs(showcaseLatency.p90)} · 均值 {fmtLatencyMs(showcaseLatency.avg)}
+              </span>
+            </span>
+          </div>
+        ) : null}
 
         <div>
           <div className="mb-2 flex items-center justify-between text-[11px] text-[var(--ink-3)]">
@@ -460,9 +483,10 @@ export const LandingPage: React.FC<LandingPageProps> = ({ data }) => {
                         />
                       ),
                       label: "覆盖地区",
-                      note:
-                        data.poolShowcase.avg_latency_ms != null
-                          ? `全池平均探测延迟 ${Math.round(data.poolShowcase.avg_latency_ms)} ms`
+                      note: showcaseLatency.hasCurated
+                        ? `精选 P50 ${fmtLatencyMs(showcaseLatency.p50)} · P90 ${fmtLatencyMs(showcaseLatency.p90)}`
+                        : showcaseLatency.avg != null
+                          ? `全池平均探测延迟 ${Math.round(showcaseLatency.avg)} ms`
                           : "按节点地区标签自动归类",
                     },
                     {

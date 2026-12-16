@@ -62,7 +62,7 @@ export const MetricStrip: React.FC<MetricStripProps> = ({
               {metric.label}
             </span>
             <span className="flex items-baseline gap-2">
-              <span className="tabular text-xl font-semibold tracking-tight text-[var(--ink)]">{metric.value}</span>
+              <span className="tabular whitespace-nowrap text-xl font-semibold tracking-tight text-[var(--ink)]">{metric.value}</span>
               {metric.delta !== undefined ? (
                 <span className={`tabular flex items-center gap-0.5 text-[10px] font-medium ${deltaTone}`}>
                   {deltaIcon ? <UiIcon name={deltaIcon} size={11} /> : null}

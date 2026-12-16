@@ -516,6 +516,7 @@ class ShareState:
                               if last else None),
                 'fails': int(rec.get('fails') or 0),
                 'since': int(rec.get('since') or 0),
+                'source': ('ip-pool' if name.startswith(pool_feed.POOL_PREFIX) else 'core'),
             })
 
         if self.pool_feed_enabled():

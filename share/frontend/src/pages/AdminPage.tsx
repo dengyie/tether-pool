@@ -16,7 +16,7 @@ import { ConfirmDialog } from "../components/awesome-ui/ConfirmDialog";
 import { EmptyState } from "../components/awesome-ui/EmptyState";
 import { UiIcon } from "../components/awesome-ui/UiIcon";
 import { PoolShowcaseBoard } from "../components/showcase/PoolShowcaseBoard";
-import { fmtBytes, fmtDate, fmtTs } from "../lib/format";
+import { fmtBytes, fmtDate, fmtLatencyMs, fmtTs, resolveShowcaseLatency } from "../lib/format";
 import type { AdminUserRow, PageBootstrap } from "../types/bootstrap";
 
 const LazyIpPoolOpsWorkspace = React.lazy(() => import("../components/ippool/IpPoolOpsWorkspace"));
@@ -475,6 +475,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({ data }) => {
   );
 
   const poolShowcase = data.poolShowcase;
+  const poolLatency = useMemo(() => resolveShowcaseLatency(poolShowcase), [poolShowcase]);
 
   return (
     <AppShell role={data.role} active="admin" logoutCsrf={data.logoutCsrf}>
@@ -569,14 +570,18 @@ export const AdminPage: React.FC<AdminPageProps> = ({ data }) => {
                         value: `${poolShowcase.region_count} 地区`,
                         icon: "globe",
                       },
-                      {
-                        label: "全池平均延迟",
-                        value:
-                          poolShowcase.avg_latency_ms != null
-                            ? `${Math.round(poolShowcase.avg_latency_ms)} ms`
-                            : "—",
-                        icon: "zap",
-                      },
+                      poolLatency.hasCurated
+                        ? {
+                            label: "精选 P50 中位延迟",
+                            value: fmtLatencyMs(poolLatency.p50),
+                            deltaLabel: `P90 ${fmtLatencyMs(poolLatency.p90)} · 均值 ${fmtLatencyMs(poolLatency.avg)}`,
+                            icon: "zap",
+                          }
+                        : {
+                            label: "全池平均延迟",
+                            value: fmtLatencyMs(poolLatency.avg),
+                            icon: "zap",
+                          },
                     ]
                   : [
                       {

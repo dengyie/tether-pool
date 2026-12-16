@@ -85,7 +85,7 @@ class ExportSnapshot:
     served_from_cache: bool = True
 
 
-def _cache_map(state: Any) -> Dict[Tuple[int, int, Optional[str]], _Entry]:
+def _cache_map(state: Any) -> Dict[Tuple[Any, ...], _Entry]:
     cache = getattr(state, "_clash_export_cache", None)
     if not isinstance(cache, dict):
         cache = {}
@@ -115,6 +115,47 @@ def _key_tuple(
     return (int(limit), int(min_score), norm_region)
 
 
+_SHARE_BASE_REGION_FLOORS: Tuple[Tuple[str, int], ...] = (
+    ("hk", 10),
+    ("jp", 10),
+    ("sg", 10),
+    ("us", 10),
+    ("eu", 8),
+    ("tw", 4),
+    ("kr", 3),
+)
+
+
+def _scale_share_region_floors(limit: int) -> Dict[str, int]:
+    """Scale base share floors by limit/100 while capping total at int(limit * 0.75)."""
+    lim = int(limit)
+    if lim < 4:
+        return {}
+    max_total = int(lim * 0.75)
+    if max_total <= 0:
+        return {}
+    floors: Dict[str, int] = {}
+    for reg, base in _SHARE_BASE_REGION_FLOORS:
+        scaled = int((base * lim) / 100.0 + 0.5)
+        if scaled > 0:
+            floors[reg] = scaled
+    if not floors:
+        return {}
+    while sum(floors.values()) > max_total:
+        trimmed = False
+        for reg, _ in reversed(_SHARE_BASE_REGION_FLOORS):
+            if floors.get(reg, 0) > 0:
+                floors[reg] -= 1
+                if floors[reg] == 0:
+                    del floors[reg]
+                trimmed = True
+                if sum(floors.values()) <= max_total:
+                    break
+        if not trimmed:
+            break
+    return floors
+
+
 def _config(state: Any, key: Tuple[Any, ...]) -> SelectionConfig:
     limit, min_score, region = key[0], key[1], key[2]
     is_share = len(key) > 3 and key[3] == "share"
@@ -130,6 +171,7 @@ def _config(state: Any, key: Tuple[Any, ...]) -> SelectionConfig:
         eff_exclude_warp = bool(getattr(state, "_EXPORT_CLASH_SHARE_EXCLUDE_WARP", True))
         base_max_new = int(getattr(state, "_EXPORT_CLASH_MAX_NEW", 5))
         eff_max_new = max(base_max_new, math.ceil(limit * 0.15))
+        eff_region_floors = {} if region else _scale_share_region_floors(limit)
         return SelectionConfig(
             limit=limit,
             min_score=min_score,
@@ -142,6 +184,8 @@ def _config(state: Any, key: Tuple[Any, ...]) -> SelectionConfig:
             region_cap=eff_region_cap,
             max_new=eff_max_new,
             use_source_diversity=True,
+            region_floors=eff_region_floors,
+            deprioritize_misc=True,
         )
     eff_region_cap = 0 if region else state_region_cap
     return SelectionConfig(
@@ -162,7 +206,7 @@ def _normalize_region(region: Optional[str]) -> Optional[str]:
     return canonical_region(cleaned) if cleaned else None
 
 
-def _prev_names(state: Any, key: Tuple[int, int, Optional[str]]) -> Tuple[str, ...]:
+def _prev_names(state: Any, key: Tuple[Any, ...]) -> Tuple[str, ...]:
     """Previous membership for hysteresis, scoped strictly to the same key."""
     entry = _cache_map(state).get(key)
     return entry.selection.names if entry else ()
@@ -172,7 +216,7 @@ def _record_metrics(
     state: Any,
     selection: Selection,
     trigger: str,
-    key: Tuple[int, int, Optional[str]],
+    key: Tuple[Any, ...],
     *,
     had_previous: bool = False,
 ) -> None:
@@ -200,7 +244,7 @@ def _record_metrics(
         logger.warning("export metrics write failed", exc_info=True)
 
 
-def _prune_cache(cache: Dict[Tuple[int, int, Optional[str]], _Entry]) -> None:
+def _prune_cache(cache: Dict[Tuple[Any, ...], _Entry]) -> None:
     """Evict least-recently-used non-default keys while keeping DEFAULT_KEY pinned."""
     if len(cache) <= _MAX_CACHED_KEYS:
         return
@@ -215,8 +259,8 @@ def _prune_cache(cache: Dict[Tuple[int, int, Optional[str]], _Entry]) -> None:
 
 def _rebuild(
     state: Any,
-    key: Tuple[int, int, Optional[str]],
-    cache: Dict[Tuple[int, int, Optional[str]], _Entry],
+    key: Tuple[Any, ...],
+    cache: Dict[Tuple[Any, ...], _Entry],
     trigger: str,
     *,
     healthy_nodes: Optional[Sequence[ProxyNode]] = None,

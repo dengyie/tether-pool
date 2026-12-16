@@ -20,6 +20,7 @@ import { apiJson } from "./shared";
 import { EditSubscriptionDrawer, ImportSubscriptionDrawer } from "./SubscriptionDrawers";
 import { SubscriptionsSection } from "./SubscriptionsSection";
 import { useIpPoolController } from "./useIpPoolController";
+import { fmtLatencyMs } from "../../lib/format";
 import type { PoolAdminOverview } from "../../types/ippool";
 
 const EMPTY_OVERVIEW: PoolAdminOverview = {
@@ -343,7 +344,7 @@ export const IpPoolOpsWorkspace: React.FC<IpPoolOpsWorkspaceProps> = ({
                     duration={600}
                   />
                 }
-                subtitle={`合格 ${summary?.share_export.qualified || 0} · Generation #${summary?.share_export.generation || 0}`}
+                subtitle={`合格 ${summary?.share_export.qualified || 0} · P50 ${fmtLatencyMs(summary?.share_export.p50_latency_ms)} · P90 ${fmtLatencyMs(summary?.share_export.p90_latency_ms)} · Gen #${summary?.share_export.generation || 0}`}
                 icon="sliders"
               />
               <StatCard
@@ -430,6 +431,9 @@ export const IpPoolOpsWorkspace: React.FC<IpPoolOpsWorkspaceProps> = ({
                   summary?.share_export?.limit ?? overview.local?.pool_feed?.limit ?? 100
                 }
                 exportRegions={summary?.share_export?.regions ?? {}}
+                exportP50LatencyMs={summary?.share_export?.p50_latency_ms}
+                exportP90LatencyMs={summary?.share_export?.p90_latency_ms}
+                exportAvgLatencyMs={summary?.share_export?.avg_latency_ms}
                 selectedExportNodes={ctrl.selectedExportNodes}
                 nodes={ctrl.nodes}
                 displayedNodes={ctrl.displayedNodes}

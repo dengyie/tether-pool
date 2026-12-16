@@ -5,7 +5,7 @@ import { ToggleSwitch } from "../awesome-ui/ToggleSwitch";
 import { AlertBanner } from "../awesome-ui/AlertBanner";
 import { EmptyState } from "../awesome-ui/EmptyState";
 import { UiIcon } from "../awesome-ui/UiIcon";
-import { fmtBytes, fmtDate } from "../../lib/format";
+import { fmtBytes, fmtDate, fmtLatencyMs } from "../../lib/format";
 import type { SubscriptionRegistryData, SubscriptionSource } from "../../types/ippool";
 import type { BatchProbeSummary, PendingConfirm, SubFilterBucket } from "./shared";
 
@@ -212,9 +212,7 @@ export const SubscriptionsSection: React.FC<SubscriptionsSectionProps> = ({
                         <span>
                           平均延迟{" "}
                           <strong className="tabular text-[var(--ink)]">
-                            {src.live_nodes.avg_latency_ms != null
-                              ? `${Math.round(src.live_nodes.avg_latency_ms)} ms`
-                              : "—"}
+                            {fmtLatencyMs(src.live_nodes.avg_latency_ms)}
                           </strong>
                         </span>
                         <span>粘性槽位 {src.slot_count}</span>

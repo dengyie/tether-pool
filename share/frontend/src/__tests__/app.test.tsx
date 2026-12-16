@@ -11,7 +11,15 @@ import { buildClashRoutingArcs, partitionLandingRegions, projectLatLon } from ".
 import { ClashNodeGlobe } from "../components/globe/ClashNodeGlobe";
 import { PoolShowcaseBoard } from "../components/showcase/PoolShowcaseBoard";
 import { mountBootstrapApp } from "../lib/bootstrapMount";
-import { matchRegionSearch } from "../lib/regionSearch";
+import { calcPercentile, fmtLatencyMs } from "../lib/format";
+import { detectNodeRegion, matchRegionSearch } from "../lib/regionSearch";
+import { classifyNodeSource } from "../pages/NodesPage";
+// @ts-expect-error Vite raw query for static chunk-isolation verification in Vitest
+import nodesPageSource from "../pages/NodesPage.tsx?raw";
+// @ts-expect-error Vite raw query for static chunk-isolation verification in Vitest
+import dashboardPageSource from "../pages/DashboardPage.tsx?raw";
+// @ts-expect-error Vite raw query for static chunk-isolation verification in Vitest
+import landingPageSource from "../pages/LandingPage.tsx?raw";
 import type { PageBootstrap, QrTarget } from "../types/bootstrap";
 import type { PublicPoolShowcase } from "../types/ippool";
 
@@ -2195,6 +2203,467 @@ describe("2. Global Chrome & Controls", () => {
       expect(within(host).getByRole("link", { name: "返回首页" })).toHaveAttribute("href", "/");
     } finally {
       host.remove();
+    }
+  });
+});
+
+describe("3. Wave 7 / M17 P50/P90 Prominence & Member /nodes Upgrades", () => {
+  const CURATED_SHOWCASE: PublicPoolShowcase = {
+    ...SAMPLE_POOL_SHOWCASE,
+    avg_latency_ms: 1556.1,
+    share_export: {
+      ...SAMPLE_POOL_SHOWCASE.share_export,
+      p50_latency_ms: 42.3,
+      p90_latency_ms: 88.6,
+      avg_latency_ms: 51.0,
+    },
+  };
+
+  it("renders P50/P90 prominence across LandingPage, DashboardPage, AdminPage, and PoolShowcaseBoard + trends", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith("/ippool/api/public/trends")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            generated_at: "2026-12-17T00:00:00Z",
+            hours: 24,
+            bucket_minutes: 60,
+            labels: ["00:00", "08:00", "16:00"],
+            health_rate_pct: [90, 92, 94],
+            avg_latency_ms: [1620, 1510, 1556],
+            p50_latency_ms: [44, 41, 42],
+            p90_latency_ms: [90, 86, 89],
+            summary: {
+              current_health_rate_pct: 94,
+              delta_health_rate_pct: 4,
+              current_avg_latency_ms: 1556,
+              current_p50_latency_ms: 42,
+              current_p90_latency_ms: 89,
+              total_probes: 300,
+              ok_probes: 282,
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    // 1) LandingPage telemetry strip & live overview card
+    const landingView = render(
+      <App
+        bootstrap={{
+          page: "landing",
+          role: "anon",
+          logoutCsrf: "",
+          nodeCount: 100,
+          regions: [{ region: "香港", count: 24 }, { region: "美国", count: 16 }],
+          clients: ["Clash Verge Rev"],
+          formatCount: 5,
+          poolShowcase: CURATED_SHOWCASE,
+        }}
+      />
+    );
+    expect(document.querySelector("[data-stats-band]")).toHaveTextContent("精选 P50 42 ms · P90 89 ms");
+    const landingLatency = document.querySelector("[data-landing-curated-latency]") as HTMLElement;
+    expect(landingLatency).toBeInTheDocument();
+    expect(landingLatency).toHaveTextContent("精选 P50 中位延迟");
+    expect(landingLatency).toHaveTextContent("42 ms");
+    expect(landingLatency).toHaveTextContent("P90 89 ms · 均值 1556 ms");
+    landingView.unmount();
+
+    // 2) DashboardPoolShowcasePanel
+    const dashView = render(
+      <App
+        bootstrap={{
+          page: "dashboard",
+          role: "user",
+          logoutCsrf: "logout-csrf",
+          csrf: "dash-csrf",
+          user: {
+            id: "u-1",
+            username: "alice",
+            role: "user",
+            status: "active",
+            quotaBytes: 100 * 1024 ** 3,
+            usedBytes: 10 * 1024 ** 3,
+            expireTs: 0,
+            cycleStart: 1700000000,
+            resetDay: 1,
+          },
+          statusReason: "",
+          subUrl: "https://sub.example.test/sub/tok123",
+          subKind: "token",
+          exportUrl: "/sub/download",
+          clientLinks: SAMPLE_CLIENT_LINKS,
+          qrTargets: SEVEN_QR_TARGETS,
+          nodeCount: 100,
+          lastUsed: 0,
+          cycleStart: 1700000000,
+          nextReset: "2026-12-31",
+          resetDay: 1,
+          msg: "",
+          err: "",
+          poolShowcase: CURATED_SHOWCASE,
+        }}
+      />
+    );
+    const dashPanel = document.querySelector("[data-dashboard-pool-showcase]") as HTMLElement;
+    expect(dashPanel).toHaveTextContent("精选 P50 中位延迟");
+    expect(dashPanel).toHaveTextContent("42 ms");
+    expect(dashPanel).toHaveTextContent("P90 89 ms · 均值 1556 ms");
+    // Compact SegmentBreakdownBars keeps wide colored bar track inside narrow 2-col dashboard card
+    const dashBreakdown = dashPanel.querySelector("[data-segment-breakdown]") as HTMLElement;
+    expect(dashBreakdown.className).toContain("p-4");
+    const dashFirstRow = dashBreakdown.querySelector('[data-segment-index="0"]') as HTMLElement;
+    expect(dashFirstRow.children[0].className).toContain("w-20");
+    expect(dashFirstRow.children[1].className).toContain("min-w-[44px]");
+    expect(dashFirstRow.children[2].className).toContain("whitespace-nowrap");
+    dashView.unmount();
+
+    // 3) AdminPage telemetry strip
+    const adminView = render(
+      <App
+        bootstrap={{
+          page: "admin",
+          role: "admin",
+          logoutCsrf: "logout-csrf",
+          csrf: "admin-csrf",
+          users: [],
+          expiring: [],
+          nearQuota: [],
+          q: "",
+          msg: "",
+          err: "",
+          totalCount: 0,
+          activeCount: 0,
+          poolShowcase: CURATED_SHOWCASE,
+        }}
+      />
+    );
+    const adminTelemetry = document.querySelector("[data-admin-pool-telemetry]") as HTMLElement;
+    expect(adminTelemetry).toHaveTextContent("精选 P50 中位延迟");
+    expect(adminTelemetry).toHaveTextContent("42 ms");
+    expect(adminTelemetry).toHaveTextContent("P90 89 ms · 均值 1556 ms");
+    adminView.unmount();
+
+    // 4) PoolShowcaseBoard KPI + P50/P90 trend curves & summary badges
+    render(<PoolShowcaseBoard initialShowcase={CURATED_SHOWCASE} role="anon" />);
+    const board = document.querySelector("[data-pool-showcase-board]") as HTMLElement;
+    expect(board).toHaveTextContent("精选 P50 中位延迟");
+    expect(board).toHaveTextContent("P90 89 ms · 全池均值 1556 ms");
+
+    const latencyChart = document.querySelector('[data-public-trend-chart="latency"]') as HTMLElement;
+    await waitFor(() => {
+      expect(latencyChart.querySelector("[data-metric-line-value]")).toHaveTextContent("42 ms");
+    });
+    expect(within(latencyChart).getByText("全球探测延迟趋势 (P50 / P90)")).toBeInTheDocument();
+    const badges = latencyChart.querySelector("[data-metric-line-badges]") as HTMLElement;
+    expect(badges).toHaveTextContent("P5042 ms");
+    expect(badges).toHaveTextContent("P9089 ms");
+    expect(badges).toHaveTextContent("均值1556 ms");
+    const legend = latencyChart.querySelector("[data-metric-line-legend]") as HTMLElement;
+    expect(legend).toHaveTextContent("P50 中位");
+    expect(legend).toHaveTextContent("P90 分位");
+    expect(legend).toHaveTextContent("24h 均值");
+  });
+
+  it("formats null, undefined, zero, and non-finite P50/P90 latencies as '—' and never '0 ms'", async () => {
+    expect(fmtLatencyMs(null)).toBe("—");
+    expect(fmtLatencyMs(undefined)).toBe("—");
+    expect(fmtLatencyMs(0)).toBe("—");
+    expect(fmtLatencyMs(-12)).toBe("—");
+    expect(fmtLatencyMs(Number.NaN)).toBe("—");
+    expect(fmtLatencyMs(Number.POSITIVE_INFINITY)).toBe("—");
+
+    const nullShowcase: PublicPoolShowcase = {
+      ...SAMPLE_POOL_SHOWCASE,
+      avg_latency_ms: null,
+      share_export: {
+        ...SAMPLE_POOL_SHOWCASE.share_export,
+        p50_latency_ms: null,
+        p90_latency_ms: null,
+        avg_latency_ms: null,
+      },
+    };
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith("/ippool/api/public/trends")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            generated_at: "2026-12-17T00:00:00Z",
+            hours: 24,
+            bucket_minutes: 60,
+            labels: ["00:00", "08:00"],
+            health_rate_pct: [90, 92],
+            avg_latency_ms: [null, null],
+            p50_latency_ms: [null, null],
+            p90_latency_ms: [null, null],
+            summary: {
+              current_health_rate_pct: 92,
+              delta_health_rate_pct: 2,
+              current_avg_latency_ms: null,
+              current_p50_latency_ms: null,
+              current_p90_latency_ms: null,
+              total_probes: 20,
+              ok_probes: 18,
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<PoolShowcaseBoard initialShowcase={nullShowcase} role="anon" />);
+
+    const board = document.querySelector("[data-pool-showcase-board]") as HTMLElement;
+    expect(board).toHaveTextContent("精选 P50 中位延迟");
+    expect(board).toHaveTextContent("P90 — · 全池均值 —");
+
+    const latencyChart = document.querySelector('[data-public-trend-chart="latency"]') as HTMLElement;
+    await waitFor(() => {
+      expect(within(latencyChart).getByText("暂无延迟趋势样本")).toBeInTheDocument();
+    });
+    expect(latencyChart.querySelector("[data-metric-line-value]")).toHaveTextContent("—");
+    expect(board.textContent).not.toContain("0 ms");
+  });
+
+  it("NodesPage renders SegmentedControl source filter, region chips, outlier-resistant P50 KPI, /ippool header link, and zero src/components/ippool imports", async () => {
+    const user = userEvent.setup();
+
+    // 1. Static chunk isolation guard
+    expect(nodesPageSource).not.toMatch(/components\/ippool|IpPoolPage/);
+    expect(dashboardPageSource).not.toMatch(/components\/ippool|IpPoolPage/);
+    expect(landingPageSource).not.toMatch(/components\/ippool|IpPoolPage/);
+
+    // 2. Unit assertions on classifyNodeSource, calcPercentile, detectNodeRegion
+    expect(classifyNodeSource({ name: "[ip-pool] 🇭🇰 HK · a", type: "http" })).toBe("ip-pool");
+    expect(classifyNodeSource({ name: "edge-1", type: "http", source: "ip-pool" })).toBe("ip-pool");
+    expect(classifyNodeSource({ name: "edge-2", type: "vless", group: "IP-Pool 精选" })).toBe("ip-pool");
+    expect(classifyNodeSource({ name: "[自建] 🇯🇵 日本-01", type: "vless" })).toBe("core");
+    expect(calcPercentile([35, 12000, 55, 85, 145], 0.5)).toBe(85);
+    expect(calcPercentile([null, 0, Number.NaN, -5], 0.5)).toBeNull();
+    expect(detectNodeRegion({ name: "[ip-pool] 🇺🇸 US-W · node-2", type: "http" })).toBe("美国");
+
+    render(
+      <App
+        bootstrap={{
+          page: "nodes",
+          role: "user",
+          logoutCsrf: "logout-csrf",
+          error: "",
+          aligned: true,
+          alignedAt: "2026-12-17T01:00:00Z",
+          nodes: [
+            { name: "[ip-pool] 🇭🇰 HK · node-1", type: "http", source: "ip-pool", status: "alive", alive: true, delay: 35, udp: true },
+            { name: "[ip-pool] 🇺🇸 US-W · node-2", type: "http", source: "ip-pool", status: "alive", alive: true, delay: 145, udp: true },
+            { name: "[ip-pool] 🇯🇵 JP · node-3", type: "socks5", status: "alive", alive: true, delay: 55, udp: false },
+            { name: "[自建] 🇯🇵 日本-东京-01", type: "vless", source: "core", status: "alive", alive: true, delay: 85, udp: true },
+            { name: "[自建] 🇺🇸 美国-家宽-02", type: "trojan", group: "核心节点", status: "suspect", alive: false, delay: 12000, fails: 1, udp: true },
+            { name: "[自建] 🇭🇰 香港-备用-03", type: "vless", status: "dead", alive: false, delay: null, udp: false },
+          ],
+        }}
+      />
+    );
+
+    // PageHeader has 全局数据看板 -> /ippool link
+    const boardLink = screen.getByRole("link", { name: "全局数据看板" });
+    expect(boardLink).toHaveAttribute("href", "/ippool");
+
+    // MetricStrip features outlier-resistant P50 median (85 ms instead of 2464 ms mean)
+    const metricStrip = document.querySelector("[data-metric-strip]") as HTMLElement;
+    expect(metricStrip).toHaveTextContent("P50 中位延迟");
+    expect(metricStrip).toHaveTextContent("85 ms");
+    const latencyValueEl = Array.from(metricStrip.querySelectorAll("span")).find(
+      (el) => el.textContent === "85 ms"
+    );
+    expect(latencyValueEl).toBeTruthy();
+    expect(latencyValueEl!.className).toContain("whitespace-nowrap");
+
+    // SegmentedControl source filter: 全部 / IP-Pool 精选 / 自建与核心
+    const sourceGroup = screen.getByRole("radiogroup", { name: "节点来源筛选" });
+    const allRadio = within(sourceGroup).getByRole("radio", { name: /全部/ });
+    const poolRadio = within(sourceGroup).getByRole("radio", { name: /IP-Pool 精选/ });
+    const coreRadio = within(sourceGroup).getByRole("radio", { name: /自建与核心/ });
+    expect(allRadio).toHaveAttribute("aria-checked", "true");
+
+    await user.click(poolRadio);
+    expect(poolRadio).toHaveAttribute("aria-checked", "true");
+    expect(screen.getByText("[ip-pool] 🇭🇰 HK · node-1")).toBeInTheDocument();
+    expect(screen.getByText("[ip-pool] 🇯🇵 JP · node-3")).toBeInTheDocument();
+    expect(screen.queryByText("[自建] 🇯🇵 日本-东京-01")).not.toBeInTheDocument();
+    // Median of [35, 55, 145] = 55 ms
+    expect(metricStrip).toHaveTextContent("55 ms");
+
+    await user.click(coreRadio);
+    expect(coreRadio).toHaveAttribute("aria-checked", "true");
+    expect(screen.getByText("[自建] 🇯🇵 日本-东京-01")).toBeInTheDocument();
+    expect(screen.queryByText("[ip-pool] 🇭🇰 HK · node-1")).not.toBeInTheDocument();
+
+    await user.click(allRadio);
+    expect(screen.getByText("[ip-pool] 🇭🇰 HK · node-1")).toBeInTheDocument();
+    expect(screen.getByText("[自建] 🇯🇵 日本-东京-01")).toBeInTheDocument();
+
+    // Quick region toggle chips
+    const regionChips = document.querySelector("[data-region-chips]") as HTMLElement;
+    expect(regionChips).toBeInTheDocument();
+    const usChip = regionChips.querySelector('[data-region-chip="美国"]') as HTMLButtonElement;
+    expect(usChip).toBeInTheDocument();
+    await user.click(usChip);
+    expect(usChip).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByText("[ip-pool] 🇺🇸 US-W · node-2")).toBeInTheDocument();
+    expect(screen.getByText("[自建] 🇺🇸 美国-家宽-02")).toBeInTheDocument();
+    expect(screen.queryByText("[ip-pool] 🇭🇰 HK · node-1")).not.toBeInTheDocument();
+
+    // Toggle region chip off clears filter
+    await user.click(usChip);
+    expect(usChip).toHaveAttribute("aria-pressed", "false");
+    expect(screen.getByText("[ip-pool] 🇭🇰 HK · node-1")).toBeInTheDocument();
+
+    // Filtering to dead nodes (no positive delays) falls back to "—" and never "0 ms"
+    const statusTablist = screen.getByRole("tablist", { name: "按节点状态筛选" });
+    await user.click(within(statusTablist).getByRole("tab", { name: /死亡/ }));
+    expect(metricStrip).toHaveTextContent("—");
+    expect(metricStrip.textContent).not.toContain("0 ms");
+  });
+
+  it("updates pool_p50/p90 on /nodes/api refresh, aborts overlapping refreshes, and never renders 0 ms for zero-delay nodes", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      let resolveFirst!: (resp: Response) => void;
+      const signals: Array<AbortSignal | null | undefined> = [];
+      let callIdx = 0;
+
+      const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === "/nodes/api") {
+          callIdx += 1;
+          signals.push(init?.signal);
+          if (callIdx === 1) {
+            return new Promise<Response>((resolve) => {
+              resolveFirst = resolve;
+            });
+          }
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                ok: true,
+                nodes: [
+                  {
+                    name: "[ip-pool] 🇭🇰 HK · pending-after-refresh",
+                    type: "http",
+                    source: "ip-pool",
+                    status: "pending",
+                    alive: false,
+                    delay: 0,
+                  },
+                ],
+                pool_p50_latency_ms: 73,
+                pool_p90_latency_ms: 142,
+                error: null,
+              }),
+              { status: 200 }
+            )
+          );
+        }
+        return Promise.resolve(new Response(JSON.stringify({}), { status: 200 }));
+      });
+      vi.stubGlobal("fetch", fetchMock);
+
+      const { unmount } = render(
+        <App
+          bootstrap={{
+            page: "nodes",
+            role: "user",
+            logoutCsrf: "logout-csrf",
+            error: "",
+            aligned: true,
+            alignedAt: "2026-12-17T01:00:00Z",
+            pool_p50_latency_ms: 48,
+            pool_p90_latency_ms: 95,
+            nodes: [
+              {
+                name: "[ip-pool] 🇭🇰 HK · zero-delay",
+                type: "http",
+                source: "ip-pool",
+                status: "alive",
+                alive: true,
+                delay: 0,
+              },
+              {
+                name: "[自建] 🇺🇸 US · dead-1",
+                type: "vless",
+                status: "dead",
+                alive: false,
+                delay: null,
+              },
+            ],
+          }}
+        />
+      );
+
+      const strip = document.querySelector("[data-metric-strip]") as HTMLElement;
+      expect(strip).toHaveTextContent("48 ms");
+      expect(strip).toHaveTextContent("P90 95 ms");
+      // Alive node with delay: 0 renders fallback "未测" and never "0 ms"
+      expect(document.body.textContent).not.toContain("0 ms");
+
+      // 1) Manual refresh starts request #1 (remains pending)
+      fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+      expect(callIdx).toBe(1);
+      expect(signals[0]?.aborted).toBe(false);
+
+      // 2) 15s auto-poll overlaps -> aborts request #1 and updates live pool_p50/p90
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(15050);
+      });
+      expect(callIdx).toBe(2);
+      expect(signals[0]?.aborted).toBe(true);
+      await waitFor(() => {
+        expect(strip).toHaveTextContent("73 ms");
+        expect(strip).toHaveTextContent("P90 142 ms");
+      });
+      expect(screen.getByText("[ip-pool] 🇭🇰 HK · pending-after-refresh")).toBeInTheDocument();
+      expect(document.body.textContent).not.toContain("0 ms");
+
+      // 3) Late resolution of stale request #1 must NOT overwrite fresher state
+      await act(async () => {
+        resolveFirst(
+          new Response(
+            JSON.stringify({
+              ok: true,
+              nodes: [
+                {
+                  name: "[ip-pool] 🇸🇬 SG · stale-node",
+                  type: "http",
+                  source: "ip-pool",
+                  status: "pending",
+                  alive: false,
+                  delay: null,
+                },
+              ],
+              pool_p50_latency_ms: 999,
+              pool_p90_latency_ms: 1999,
+              error: null,
+            }),
+            { status: 200 }
+          )
+        );
+        await Promise.resolve();
+      });
+      expect(strip).toHaveTextContent("73 ms");
+      expect(strip).toHaveTextContent("P90 142 ms");
+      expect(screen.queryByText("[ip-pool] 🇸🇬 SG · stale-node")).not.toBeInTheDocument();
+
+      unmount();
+    } finally {
+      vi.useRealTimers();
     }
   });
 });

@@ -9,11 +9,14 @@ membership), which is what makes the churn/diversity rules testable in isolation
 import itertools
 
 from core.export_selector import (
+    EU_REGION_CODES,
     SHARE_ALLOW_TAG,
     SHARE_DENY_TAG,
     SelectionConfig,
     effective_latency,
     export_score,
+    floor_bucket_of,
+    is_misc_region,
     is_node_export_shareable,
     select_nodes,
     source_bucket_of,
@@ -389,3 +392,206 @@ def test_share_warp_guard_source_bucket_and_dual_cap_upgrade_swap():
     tight1 = select_nodes([s8_hk, s28_jp], cfg_tight)
     tight2 = select_nodes([s8_hk, s28_jp, s8_jp_fast], cfg_tight, prev_names=tight1.names)
     assert _names(tight2) == ["s8-hk", "s28-jp"]
+
+
+def test_floor_bucket_matching_eu_us_and_exact_regions():
+    floor_keys = ("hk", "jp", "sg", "us", "eu", "tw", "kr")
+    assert floor_bucket_of("hongkong", floor_keys) == "hk"
+    assert floor_bucket_of("tokyo", floor_keys) == "jp"
+    assert floor_bucket_of("us", floor_keys) == "us"
+    assert floor_bucket_of("us-west", floor_keys) == "us"
+    assert floor_bucket_of("us-east", floor_keys) == "us"
+    assert floor_bucket_of("us-central", floor_keys) == "us"
+    assert floor_bucket_of("united-states", floor_keys) == "us"
+    assert floor_bucket_of("eu", floor_keys) == "eu"
+    assert floor_bucket_of("eu-west", floor_keys) == "eu"
+    assert floor_bucket_of("germany", floor_keys) == "eu"
+    assert floor_bucket_of("uk", floor_keys) == "eu"
+    for iso in sorted(EU_REGION_CODES):
+        assert floor_bucket_of(iso, floor_keys) == "eu", iso
+    assert floor_bucket_of("ru", floor_keys) is None
+    assert floor_bucket_of("au", floor_keys) is None
+    assert floor_bucket_of("misc", floor_keys) is None
+    assert floor_bucket_of("", floor_keys) is None
+    assert is_misc_region("") is True
+    assert is_misc_region("misc") is True
+    assert is_misc_region("unknown") is True
+    assert is_misc_region("us-west") is False
+
+
+def test_us_starvation_regression_with_region_floors_and_misc_deprioritized():
+    # 226 US-West nodes with slower EWMA band (67) vs 100+ faster APAC/misc nodes (92)
+    nodes = []
+    ip_seq = itertools.count(1)
+
+    def _next_ip():
+        idx = next(ip_seq)
+        return f"198.{(idx // 250) + 51}.100.{idx % 250 + 1}"
+
+    for i in range(226):
+        nodes.append(
+            _n(
+                f"usw-{i:03d}",
+                region="us-west",
+                egress_type="clash_proxy",
+                tags=["clash", f"s{(i % 6) + 1}"],
+                latency=900 + (i % 50),
+                latency_ewma=900 + (i % 50),
+                exit_ip=_next_ip(),
+            )
+        )
+    for reg, count in (("hk", 35), ("jp", 35), ("sg", 35), ("tw", 10), ("kr", 10)):
+        for i in range(count):
+            nodes.append(
+                _n(
+                    f"{reg}-{i:02d}",
+                    region=reg,
+                    egress_type="clash_proxy",
+                    tags=["clash", f"s{(i % 6) + 1}"],
+                    latency=120 + i,
+                    latency_ewma=120 + i,
+                    exit_ip=_next_ip(),
+                )
+            )
+    for i, iso in enumerate(("de", "nl", "gb", "fr", "pl", "it", "es", "se", "ch", "fi")):
+        nodes.append(
+            _n(
+                f"eu-{iso}",
+                region=iso,
+                egress_type="clash_proxy",
+                tags=["clash", f"s{(i % 6) + 1}"],
+                latency=850 + i,
+                latency_ewma=850 + i,
+                exit_ip=_next_ip(),
+            )
+        )
+    for i in range(30):
+        nodes.append(
+            _n(
+                f"misc-{i:02d}",
+                region="misc",
+                egress_type="clash_proxy",
+                tags=["clash", f"s{(i % 6) + 1}"],
+                latency=80 + i,
+                latency_ewma=80 + i,
+                exit_ip=_next_ip(),
+            )
+        )
+
+    cfg = SelectionConfig(
+        limit=100,
+        min_score=65,
+        fault_domain_cap=22,
+        region_cap=20,
+        max_new=15,
+        use_source_diversity=True,
+        region_floors={"hk": 10, "jp": 10, "sg": 10, "us": 10, "eu": 8, "tw": 4, "kr": 3},
+        deprioritize_misc=True,
+    )
+    sel = select_nodes(nodes, cfg)
+    assert len(sel.nodes) == 100
+    floor_counts = {}
+    for n in sel.nodes:
+        fb = floor_bucket_of(n.region, cfg.region_floors.keys())
+        if fb:
+            floor_counts[fb] = floor_counts.get(fb, 0) + 1
+    assert floor_counts["us"] >= 10
+    assert floor_counts["eu"] >= 8
+    assert floor_counts["hk"] >= 10
+    assert floor_counts["jp"] >= 10
+    assert floor_counts["sg"] >= 10
+    assert floor_counts["tw"] >= 4
+    assert floor_counts["kr"] >= 3
+    assert all(not is_misc_region(n.region) for n in sel.nodes)
+
+
+def test_pass3_hysteresis_protects_region_floors_across_buckets():
+    us_nodes = [
+        _n(f"us-{i}", region="us-west", latency=1500, fault_domain=f"fd-us-{i}")
+        for i in range(3)
+    ]  # score 67, at floor=3
+    hk_nodes = [
+        _n(f"hk-{i}", region="hk", latency=500, fault_domain=f"fd-hk-{i}")
+        for i in range(7)
+    ]  # score 83
+    cfg = SelectionConfig(
+        limit=10,
+        fault_domain_cap=0,
+        region_cap=0,
+        max_new=3,
+        region_floors={"us": 3},
+    )
+    gen1 = select_nodes(us_nodes + hk_nodes, cfg)
+    assert sum(1 for n in gen1.nodes if n.region == "us-west") == 3
+
+    # 1) Cross-bucket same-band challenger (sg score 83 > us score 67, but <= hk score 83):
+    #    MUST NOT displace protected us nodes (score 67), and must NOT displace hk (equal band).
+    sg_same = [_n("sg-same", region="sg", latency=400, fault_domain="fd-sg-0")]
+    gen2_same = select_nodes(us_nodes + hk_nodes + sg_same, cfg, prev_names=gen1.names)
+    assert set(_names(gen2_same)) == set(_names(gen1))
+    assert gen2_same.newcomers == 0
+
+    # 2) Cross-bucket superior challenger (sg score 92 > weakest displaceable hk score 83):
+    #    Displaces hk-6 (NOT us), keeping us at floor=3!
+    sg_fast = [_n("sg-fast", region="sg", latency=100, fault_domain="fd-sg-1")]
+    gen2_fast = select_nodes(us_nodes + hk_nodes + sg_fast, cfg, prev_names=gen1.names)
+    assert sum(1 for n in gen2_fast.nodes if n.region == "us-west") == 3
+    assert "sg-fast" in _names(gen2_fast)
+    assert len(gen2_fast.nodes) == 10
+
+    # 3) Same-bucket superior challenger (us-fast score 92): CAN displace weakest us incumbent (score 67).
+    us_fast = [_n("us-fast", region="us-west", latency=100, fault_domain="fd-us-new")]
+    gen2_us = select_nodes(us_nodes + hk_nodes + us_fast, cfg, prev_names=gen1.names)
+    assert sum(1 for n in gen2_us.nodes if n.region == "us-west") == 3
+    assert "us-fast" in _names(gen2_us)
+
+    # 4) Pass 3 cap-swap path also refuses to drop floor-protected member from another bucket.
+    #    us nodes share fd="shared", jp nodes share fd="shared"; cap=5 (2 us + 3 jp).
+    us_cap = [_n(f"usc-{i}", region="us-west", latency=1500, fault_domain="shared") for i in range(2)]
+    jp_cap = [_n(f"jpc-{i}", region="jp", latency=500, fault_domain="shared") for i in range(3)]
+    hk_free = [_n(f"hkf-{i}", region="hk", latency=400, fault_domain=f"fd-{i}") for i in range(3)]
+    cfg_cap = SelectionConfig(
+        limit=8,
+        fault_domain_cap=5,
+        max_new=2,
+        region_floors={"us": 2, "jp": 3},
+    )
+    cap_gen1 = select_nodes(us_cap + jp_cap + hk_free, cfg_cap)
+    # Challenger in fd="shared" and region="sg" (score 100): fd="shared" is full, and ALL 5
+    # members in fd="shared" are at their floors (us=2, jp=3), so swap must NOT break floors.
+    sg_blocked = [_n("sg-shared", region="sg", latency=50, fault_domain="shared")]
+    cap_gen2 = select_nodes(us_cap + jp_cap + hk_free + sg_blocked, cfg_cap, prev_names=cap_gen1.names)
+    assert set(_names(cap_gen2)) == set(_names(cap_gen1))
+
+
+def test_deprioritize_misc_precedence_and_backfill():
+    known = [
+        _n(f"jp-{i}", region="jp", latency=1500, fault_domain=f"fd-jp-{i}")
+        for i in range(3)
+    ]  # score 67
+    misc_fast = [
+        _n(f"misc-{i}", region=reg, latency=80, fault_domain=f"fd-m-{i}")
+        for i, reg in enumerate(("misc", "", "unknown", "misc"))
+    ]  # score 100
+
+    # With deprioritize_misc=False (legacy), misc_fast outranks known jp nodes
+    legacy = select_nodes(known + misc_fast, SelectionConfig(limit=4, deprioritize_misc=False))
+    assert all(is_misc_region(n.region) for n in legacy.nodes)
+
+    # With deprioritize_misc=True, known-geo take precedence and misc backfills remaining slots
+    deprio = select_nodes(known + misc_fast, SelectionConfig(limit=5, deprioritize_misc=True))
+    assert [n.name for n in deprio.nodes[:3]] == ["jp-0", "jp-1", "jp-2"]
+    assert len(deprio.nodes) == 5
+    assert sum(1 for n in deprio.nodes if is_misc_region(n.region)) == 2
+
+    # Warm sweep: when new known-geo nodes arrive, they reclaim slots from misc incumbents;
+    # misc challenger cannot displace known-geo incumbent in Pass 3.
+    more_jp = [_n(f"jp-new-{i}", region="jp", latency=1600, fault_domain=f"fd-jpn-{i}") for i in range(2)]
+    warm = select_nodes(known + more_jp + misc_fast, SelectionConfig(limit=5, max_new=1, deprioritize_misc=True), prev_names=deprio.names)
+    assert all(n.region == "jp" for n in warm.nodes)
+
+    # Misc challenger (score 100) must not displace known-geo incumbent (score 67)
+    extra_misc = [_n("misc-ultra", region="misc", latency=50, fault_domain="fd-mu")]
+    stay = select_nodes(known + more_jp + extra_misc, SelectionConfig(limit=5, max_new=2, deprioritize_misc=True), prev_names=warm.names)
+    assert all(n.region == "jp" for n in stay.nodes)
+    assert "misc-ultra" not in _names(stay)

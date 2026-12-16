@@ -2,6 +2,7 @@ import React from "react";
 import { Tag } from "../awesome-ui/Tag";
 import { Pagination } from "../awesome-ui/Pagination";
 import { UiIcon } from "../awesome-ui/UiIcon";
+import { fmtLatencyMs, isValidLatency } from "../../lib/format";
 import type {
   ExportSelectedNode,
   NodePresetOption,
@@ -17,6 +18,9 @@ export interface ShareGovernanceSectionProps {
   exportQualified: number;
   exportLimit?: number;
   exportRegions?: Record<string, number>;
+  exportP50LatencyMs?: number | null;
+  exportP90LatencyMs?: number | null;
+  exportAvgLatencyMs?: number | null;
   selectedExportNodes: ExportSelectedNode[];
   nodes: PoolManageNode[];
   displayedNodes: PoolManageNode[];
@@ -69,6 +73,9 @@ export const ShareGovernanceSection: React.FC<ShareGovernanceSectionProps> = ({
   exportQualified,
   exportLimit,
   exportRegions,
+  exportP50LatencyMs,
+  exportP90LatencyMs,
+  exportAvgLatencyMs,
   selectedExportNodes,
   nodes,
   displayedNodes,
@@ -135,12 +142,25 @@ export const ShareGovernanceSection: React.FC<ShareGovernanceSectionProps> = ({
             </h3>
             <p className="mt-0.5 text-[11px] text-[var(--ink-2)]">
               Generation #{generation || 0} · 指纹{" "}
-              <span className="font-mono-code">{(membershipHash || "—").slice(0, 12)}</span> · 仅展示非密运维字段
+              <span className="font-mono-code">{(membershipHash || "—").slice(0, 12)}</span>
+              {isValidLatency(exportAvgLatencyMs)
+                ? ` · 导出均值 ${fmtLatencyMs(exportAvgLatencyMs)}`
+                : ""}{" "}
+              · 仅展示非密运维字段
             </p>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
             <Tag tone="emerald" label={`已导出 ${exportCount ?? selectedExportNodes.length} 条`} />
             <Tag tone="accent" label={`合格候选 ${exportQualified ?? 0}`} />
+            <Tag
+              tone="emerald"
+              icon="zap"
+              label={`P50 ${fmtLatencyMs(exportP50LatencyMs)}`}
+            />
+            <Tag
+              tone="amber"
+              label={`P90 ${fmtLatencyMs(exportP90LatencyMs)}`}
+            />
           </div>
         </div>
 

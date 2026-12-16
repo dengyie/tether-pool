@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import sys
 import time
-from typing import Optional
+from typing import Optional, Tuple
 from urllib.parse import parse_qs, quote, urlsplit
 
 import clients
@@ -22,6 +22,30 @@ from .base import _html_security_headers
 def _user_has_relay(user: dict) -> bool:
     creds = user.get('credentials') or {}
     return bool((creds.get(render_public.SUBSCRIBER_RELAY_CRED_KEY) or {}).get('uuid'))
+
+
+def _nodes_pool_latencies_ms(state: object) -> Tuple[Optional[float], Optional[float]]:
+    """Resolve sanitized non-secret IP-Pool P50/P90 latencies (ms) for /nodes."""
+    try:
+        showcase = pool_admin.fetch_public_pool_showcase(state)
+    except Exception:
+        return None, None
+    if not isinstance(showcase, dict) or not showcase.get('pool_reachable'):
+        return None, None
+    p50: Optional[float] = None
+    p90: Optional[float] = None
+    se = showcase.get('share_export')
+    if isinstance(se, dict):
+        p50 = pool_admin._sanitize_latency_ms(se.get('p50_latency_ms'))
+        p90 = pool_admin._sanitize_latency_ms(se.get('p90_latency_ms'))
+    for key in ('trends_24h', 'trends'):
+        tr = showcase.get(key)
+        if isinstance(tr, dict):
+            if p50 is None:
+                p50 = pool_admin._sanitize_latency_ms(tr.get('current_p50_latency_ms'))
+            if p90 is None:
+                p90 = pool_admin._sanitize_latency_ms(tr.get('current_p90_latency_ms'))
+    return p50, p90
 
 
 class MemberRoutesMixin:
@@ -133,11 +157,14 @@ class MemberRoutesMixin:
         nodes, err = state.gateway_nodes(
             include_owner_only=is_admin, relay=_user_has_relay(user))
         meta = state.read_meta()
+        pool_p50, pool_p90 = _nodes_pool_latencies_ms(state)
         html_body = self._ctx.pages.nodes_page(
             nodes, err, active='nodes',
             role=str(user.get('role') or 'user'), logout_csrf=tok,
             aligned=meta.get('aligned'),
-            aligned_at=str(meta.get('generated_at') or ''))
+            aligned_at=str(meta.get('generated_at') or ''),
+            pool_p50_latency_ms=pool_p50,
+            pool_p90_latency_ms=pool_p90)
         self._send_authed_html(html_body, user, setc)
 
     def _serve_nodes_api(self) -> None:
@@ -162,6 +189,7 @@ class MemberRoutesMixin:
                 st = n.get('status')
                 if st in counts:
                     counts[st] += 1
+        pool_p50, pool_p90 = _nodes_pool_latencies_ms(state)
         payload = {
             'ok': True, 'nodes': nodes,
             'fetchedAt': int(time.time()),
@@ -169,6 +197,8 @@ class MemberRoutesMixin:
             'counts': counts,
             'lastRound': state.pool.last_round,
             'error': err or None,
+            'pool_p50_latency_ms': pool_p50,
+            'pool_p90_latency_ms': pool_p90,
         }
         self._send(200, json.dumps(payload, ensure_ascii=False).encode(),
                    headers=[('Cache-Control', 'no-store')])

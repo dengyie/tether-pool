@@ -227,6 +227,9 @@ components:
         qualified: {type: integer}
         generation: {type: integer}
         membership_hash: {type: string}
+        avg_latency_ms: {type: [number, 'null']}
+        p50_latency_ms: {type: [number, 'null']}
+        p90_latency_ms: {type: [number, 'null']}
         regions: {type: object, additionalProperties: {type: integer}}
         sources: {type: object, additionalProperties: {type: integer}}
         share_allow_nodes:
@@ -313,6 +316,8 @@ components:
         current_health_rate_pct: {type: number}
         delta_health_rate_pct: {type: number}
         current_avg_latency_ms: {type: number}
+        current_p50_latency_ms: {type: [number, 'null']}
+        current_p90_latency_ms: {type: [number, 'null']}
         total_probes: {type: integer}
         total_circuit_transitions: {type: integer}
         total_circuit_opens: {type: integer}
@@ -349,6 +354,12 @@ components:
         avg_latency_ms:
           type: array
           items: {type: number}
+        p50_latency_ms:
+          type: array
+          items: {type: [number, 'null']}
+        p90_latency_ms:
+          type: array
+          items: {type: [number, 'null']}
         circuit_transitions:
           type: array
           items: {type: integer}
