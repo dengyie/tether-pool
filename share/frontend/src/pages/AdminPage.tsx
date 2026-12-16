@@ -360,12 +360,19 @@ export const AdminPage: React.FC<AdminPageProps> = ({ data }) => {
   };
 
   const headerActions: PageHeaderAction[] = [
-    { label: "审计流水", variant: "secondary", icon: "history" },
-    { label: "+ 新建用户", variant: "primary", icon: "plus" },
+    ...(data.role === "admin"
+      ? [{ id: "open-ippool", label: "IP-Pool 运维台", icon: "layers" as const, variant: "secondary" as const }]
+      : []),
+    { id: "audit-log", label: "审计流水", variant: "secondary", icon: "history" },
+    { id: "create-user", label: "新建用户", variant: "primary", icon: "plus" },
   ];
 
   const handleHeaderAction = (action: PageHeaderAction) => {
-    if (action.label === "审计流水") {
+    if (action.id === "open-ippool" || action.label === "IP-Pool 运维台") {
+      window.location.assign("/ippool");
+      return;
+    }
+    if (action.id === "audit-log" || action.label === "审计流水") {
       window.location.assign("/admin/audit");
       return;
     }
@@ -566,9 +573,9 @@ export const AdminPage: React.FC<AdminPageProps> = ({ data }) => {
                 description={
                   hasActiveFilter
                     ? "换个关键词或重置筛选试试"
-                    : "点击右上角「+ 新建用户」创建第一个受邀账号"
+                    : "点击右上角「新建用户」创建第一个受邀账号"
                 }
-                actionLabel={hasActiveFilter ? "重置筛选" : "+ 新建用户"}
+                actionLabel={hasActiveFilter ? "重置筛选" : "新建用户"}
                 onAction={() => {
                   if (!hasActiveFilter) {
                     setCreateError("");
@@ -889,7 +896,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({ data }) => {
                   onClick={handlePrepareAction}
                   className={`inline-flex h-9 w-full items-center justify-center gap-1.5 rounded-xl px-4 text-xs font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 disabled:cursor-not-allowed disabled:opacity-50 ${
                     DANGER_ACTIONS.has(manageAction)
-                      ? "bg-[var(--bad)] text-white hover:opacity-90 focus-visible:ring-[var(--bad)]"
+                      ? "bg-[var(--bad)] text-[var(--bad-fg)] hover:opacity-90 focus-visible:ring-[var(--bad)]"
                       : "bg-[var(--accent)] text-[var(--accent-fg)] hover:bg-[var(--accent-hover)] focus-visible:ring-[var(--accent)]"
                   }`}
                 >

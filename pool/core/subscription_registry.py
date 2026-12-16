@@ -670,17 +670,16 @@ class SubscriptionRegistry:
             raw.pop(str(slot), None)
             _atomic_write_0600(self.fails_file, json.dumps(raw, ensure_ascii=False, indent=1) + "\n")
 
-    def list_sources(self, storage: Any) -> Dict[str, Any]:
-        """List all subscription sources combined with live pool node & slot telemetry."""
-        with self._locked():
-            _, entries = self._parse_env_state()
-            meta = self._read_meta().get("sources", {})
-            fails = self._fail_counts()
-            slot_counts = self._slot_counts()
-
-        # Aggregate live node metrics per s<N> source tag.
+    def _assemble_source_items(
+        self,
+        nodes: List[Any],
+        entries: Dict[int, Dict[str, Any]],
+        meta: Dict[str, Any],
+        fails: Dict[str, int],
+        slot_counts: Dict[int, int],
+    ) -> Tuple[List[Dict[str, Any]], int, int, int]:
+        """Build sanitized per-slot source telemetry items from snapshot inputs."""
         node_agg: Dict[int, Dict[str, Any]] = {}
-        nodes = storage.list_nodes() if storage is not None else []
         for node in nodes:
             src_slot: Optional[int] = None
             for tag in (node.tags or []):
@@ -708,7 +707,6 @@ class SubscriptionRegistry:
             reg = str(node.region or "misc").lower()
             bucket["regions"][reg] = bucket["regions"].get(reg, 0) + 1
 
-        # Include metadata-only slots if any exist alongside env slots.
         all_slots = sorted(set(entries.keys()) | {int(k) for k in meta.keys() if str(k).isdigit()})
         items: List[Dict[str, Any]] = []
         enabled_count = 0
@@ -728,10 +726,11 @@ class SubscriptionRegistry:
             avg_lat = round(live["lat_sum"] / live["lat_cnt"], 1) if live["lat_cnt"] > 0 else None
             last_probe = m_rec.get("last_probe") if isinstance(m_rec.get("last_probe"), dict) else None
 
+            zero_healthy_streak = int(m_rec.get("zero_healthy_streak") or 0)
             enabled = bool(env_rec.get("enabled", True))
             if enabled:
                 enabled_count += 1
-                if fail_streak > 0 or (last_probe and last_probe.get("ok") is False):
+                if fail_streak > 0 or zero_healthy_streak >= 3 or (last_probe and last_probe.get("ok") is False):
                     warning_count += 1
             else:
                 disabled_count += 1
@@ -749,6 +748,8 @@ class SubscriptionRegistry:
                 "notes": str(m_rec.get("notes") or ""),
                 "region_override": str(m_rec.get("region_override") or ""),
                 "fail_streak": fail_streak,
+                "zero_healthy_streak": zero_healthy_streak,
+                "last_healthy_at": m_rec.get("last_healthy_at"),
                 "slot_count": int(slot_counts.get(slot, 0)),
                 "live_nodes": {
                     "total": live["total"],
@@ -762,6 +763,21 @@ class SubscriptionRegistry:
                 "created_at": m_rec.get("created_at"),
                 "updated_at": m_rec.get("updated_at"),
             })
+
+        return items, enabled_count, disabled_count, warning_count
+
+    def list_sources(self, storage: Any) -> Dict[str, Any]:
+        """List all subscription sources combined with live pool node & slot telemetry."""
+        nodes = storage.list_nodes() if storage is not None else []
+        with self._locked():
+            _, entries = self._parse_env_state()
+            meta = self._read_meta().get("sources", {})
+            fails = self._fail_counts()
+            slot_counts = self._slot_counts()
+
+        items, enabled_count, disabled_count, warning_count = self._assemble_source_items(
+            nodes, entries, meta, fails, slot_counts
+        )
 
         return {
             "contract_version": CONTRACT_VERSION,
@@ -906,12 +922,13 @@ class SubscriptionRegistry:
                     relay=new_relay,
                     enabled=new_enabled,
                 )
-            if url_rotated:
-                self._clear_fail_count(int(slot))
-
             meta = self._read_meta()
             sources_meta = meta.setdefault("sources", {})
             rec_meta = dict(sources_meta.get(str(slot)) or {})
+            if url_rotated:
+                self._clear_fail_count(int(slot))
+                rec_meta["zero_healthy_streak"] = 0
+                rec_meta["created_at"] = _utc_now_iso()
             if label is not None:
                 rec_meta["label"] = str(label).strip()[:64] or f"SUB{slot}"
             elif not rec_meta.get("label"):
@@ -922,7 +939,6 @@ class SubscriptionRegistry:
                 rec_meta["region_override"] = self._sanitize_region_override(region_override)
             if last_probe is not None:
                 rec_meta["last_probe"] = last_probe
-            rec_meta.setdefault("created_at", _utc_now_iso())
             rec_meta["updated_at"] = _utc_now_iso()
             sources_meta[str(slot)] = rec_meta
             self._write_meta(meta)
@@ -1108,7 +1124,6 @@ class SubscriptionRegistry:
 
                 rec_meta = dict(sources_meta.get(str(slot_id)) or {})
                 rec_meta.setdefault("label", slot_label)
-                rec_meta.setdefault("created_at", _utc_now_iso())
                 rec_meta["updated_at"] = _utc_now_iso()
                 rec_meta["last_probe"] = probe_summary
                 sources_meta[str(slot_id)] = rec_meta
@@ -1152,6 +1167,216 @@ class SubscriptionRegistry:
             "dead_slots": sorted(set(dead_slots)),
             "auto_disabled_slots": sorted(set(auto_disabled_slots)),
             "results": results,
+            "checked_at": _utc_now_iso(),
+        }
+
+    def validate_refresh_slots(self, slots: Optional[List[int]]) -> Optional[List[int]]:
+        """Validate, deduplicate, and verify requested slots exist and are enabled."""
+        if not slots:
+            return None
+        cleaned: List[int] = []
+        for raw in slots:
+            if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
+                raise SubscriptionError(422, f"invalid slot id {raw!r}; slots must be positive integers")
+            cleaned.append(int(raw))
+        deduped = sorted(set(cleaned))
+        with self._locked():
+            _, entries = self._parse_env_state()
+        missing = [s for s in deduped if s not in entries]
+        if missing:
+            raise SubscriptionError(422, f"unknown subscription slot(s): {missing}")
+        disabled = [s for s in deduped if not entries[s].get("enabled", True) or not entries[s].get("url")]
+        if disabled:
+            raise SubscriptionError(422, f"subscription slot(s) disabled or missing URL: {disabled}")
+        return deduped
+
+    def evaluate_and_clean_hygiene(
+        self,
+        storage: Any,
+        *,
+        dry_run: bool = True,
+        min_fail_streak: int = 5,
+        min_zero_healthy_streak: int = 3,
+        min_age_hours: int = 48,
+        min_remaining_enabled: int = 5,
+        include_expired: bool = True,
+        include_permanent_dead: bool = True,
+        now_ts: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Evaluate enabled sources against dead/zero-healthy rules with age & floor guardrails."""
+        nodes = storage.list_nodes() if storage is not None else []
+        check_now = float(now_ts if now_ts is not None else time.time())
+
+        def _parse_created_status(raw: Any) -> Tuple[str, Optional[float]]:
+            if raw is None:
+                return "missing", None
+            if not isinstance(raw, str):
+                return "malformed", None
+            text = raw.strip()
+            if not text:
+                return "missing", None
+            try:
+                dt = _dt.datetime.fromisoformat(text.replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=_dt.timezone.utc)
+                return "valid", dt.timestamp()
+            except ValueError:
+                return "malformed", None
+
+        with self._locked():
+            _, entries = self._parse_env_state()
+            meta_doc = self._read_meta()
+            sources_meta = meta_doc.setdefault("sources", {})
+            fails = self._fail_counts()
+            slot_counts = self._slot_counts()
+
+            items, _, _, _ = self._assemble_source_items(
+                nodes, entries, sources_meta, fails, slot_counts
+            )
+            enabled_sources = [src for src in items if src.get("enabled")]
+            enabled_before = len(enabled_sources)
+
+            qualifying: List[Tuple[Tuple[bool, int, int, bool, int], Dict[str, Any]]] = []
+            skipped_too_new: List[int] = []
+
+            for src in enabled_sources:
+                slot = int(src["slot"])
+                fail_streak = int(src.get("fail_streak") or 0)
+                zero_healthy_streak = int(src.get("zero_healthy_streak") or 0)
+                live_nodes = src.get("live_nodes") or {}
+                live_total = int(live_nodes.get("total") or 0)
+                healthy_nodes = int(live_nodes.get("healthy") or 0)
+                last_probe = src.get("last_probe") if isinstance(src.get("last_probe"), dict) else None
+
+                reasons: List[str] = []
+                is_permanent_dead = False
+                is_expired = False
+
+                if fail_streak >= int(min_fail_streak):
+                    reasons.append(f"fail_streak>={int(min_fail_streak)}")
+
+                if zero_healthy_streak >= int(min_zero_healthy_streak) or (
+                    live_total == 0 and last_probe is not None and last_probe.get("ok") is False
+                ):
+                    reasons.append("zero_healthy")
+
+                if include_permanent_dead and last_probe is not None:
+                    http_status = last_probe.get("http_status")
+                    if http_status in PERMANENT_HTTP:
+                        is_permanent_dead = True
+                        reasons.append(f"permanent_http_{http_status}")
+
+                if include_expired and last_probe is not None:
+                    uinfo = last_probe.get("userinfo") if isinstance(last_probe.get("userinfo"), dict) else None
+                    expire_ts = int((uinfo or {}).get("expire_ts") or 0)
+                    if expire_ts > 0 and expire_ts < check_now:
+                        is_expired = True
+                        reasons.append("plan_expired")
+
+                if not reasons:
+                    continue
+
+                if int(min_age_hours) > 0:
+                    c_status, created_ts = _parse_created_status(src.get("created_at"))
+                    if c_status == "malformed":
+                        skipped_too_new.append(slot)
+                        continue
+                    if c_status == "valid" and created_ts is not None and (check_now - created_ts) < (int(min_age_hours) * 3600.0):
+                        skipped_too_new.append(slot)
+                        continue
+
+                sev_key = (
+                    bool(is_permanent_dead or is_expired),
+                    fail_streak,
+                    zero_healthy_streak,
+                    healthy_nodes == 0,
+                    -slot,
+                )
+                qualifying.append((
+                    sev_key,
+                    {
+                        "slot": slot,
+                        "env_key": f"SUB{slot}_URL",
+                        "label": str(src.get("label") or f"SUB{slot}"),
+                        "url_masked": str(src.get("url_masked") or "—"),
+                        "reasons": reasons,
+                        "fail_streak": fail_streak,
+                        "zero_healthy_streak": zero_healthy_streak,
+                        "healthy_nodes": healthy_nodes,
+                        "created_at": src.get("created_at"),
+                    },
+                ))
+
+            qualifying.sort(key=lambda pair: pair[0], reverse=True)
+            ordered_items = [pair[1] for pair in qualifying]
+
+            max_disables = max(0, enabled_before - int(min_remaining_enabled))
+            to_disable = ordered_items[:max_disables]
+            guarded = ordered_items[max_disables:]
+            guarded_slots = {item["slot"] for item in guarded}
+            skipped_guardrail = [item["slot"] for item in guarded]
+            would_disable_slots = [item["slot"] for item in to_disable]
+
+            disabled_slots: List[int] = []
+            disabled_reason_by_slot: Dict[int, str] = {}
+
+            if not dry_run and to_disable:
+                now_iso = _utc_now_iso()
+                for item in to_disable:
+                    slot = item["slot"]
+                    latest = entries.get(slot)
+                    if not latest or not latest.get("enabled", True):
+                        continue
+                    reason_str = f"HYGIENE: {', '.join(item['reasons'])}"
+                    self._rewrite_env_slot(
+                        slot,
+                        url=latest.get("url") or "",
+                        relay=latest.get("relay") or "",
+                        enabled=False,
+                        remove=False,
+                        disable_prefix="HYGIENE",
+                    )
+                    rec_meta = dict(sources_meta.get(str(slot)) or {})
+                    rec_meta.setdefault("label", item["label"])
+                    rec_meta["disabled_reason"] = reason_str
+                    rec_meta["updated_at"] = now_iso
+                    sources_meta[str(slot)] = rec_meta
+                    disabled_slots.append(slot)
+                    disabled_reason_by_slot[slot] = reason_str
+                self._write_meta(meta_doc)
+
+            remaining_enabled = enabled_before - (len(disabled_slots) if not dry_run else len(would_disable_slots))
+
+        candidates: List[Dict[str, Any]] = []
+        for item in ordered_items:
+            row = dict(item)
+            slot = row["slot"]
+            if slot in guarded_slots:
+                row["action"] = "skipped_guardrail"
+                row["disabled_reason"] = None
+            elif dry_run:
+                row["action"] = "would_disable"
+                row["disabled_reason"] = None
+            elif slot in disabled_reason_by_slot:
+                row["action"] = "disabled"
+                row["disabled_reason"] = disabled_reason_by_slot[slot]
+            else:
+                row["action"] = "skipped"
+                row["disabled_reason"] = None
+            candidates.append(row)
+
+        return {
+            "contract_version": CONTRACT_VERSION,
+            "dry_run": bool(dry_run),
+            "evaluated": enabled_before,
+            "candidate_count": len(candidates),
+            "disabled_count": len(disabled_slots),
+            "disabled_slots": disabled_slots,
+            "would_disable_slots": would_disable_slots,
+            "skipped_too_new": skipped_too_new,
+            "skipped_guardrail": skipped_guardrail,
+            "candidates": candidates,
+            "remaining_enabled": remaining_enabled,
             "checked_at": _utc_now_iso(),
         }
 
@@ -1225,15 +1450,15 @@ class SubscriptionJobManager:
         except OSError:
             pass
 
-    def _build_command(self, target: str) -> Tuple[List[str], Dict[str, str]]:
+    def _build_command(self, target: str, slots: Optional[List[int]] = None) -> Tuple[List[str], Dict[str, str]]:
         env = dict(os.environ)
         env["PYTHONUNBUFFERED"] = "1"
+        env["IP_POOL_SECRETS_FILE"] = str(self.secrets_file)
         scripts_dir = self.pool_root / "scripts"
         if target == "overnight":
             env["IP_POOL_DIR"] = str(self.pool_root)
-            env["IP_POOL_SECRETS_FILE"] = str(self.secrets_file)
             return ["bash", str(scripts_dir / "run_overnight_refresh.sh")], env
-        return [
+        cmd = [
             sys.executable,
             str(scripts_dir / "secrets_env.py"),
             "--scope",
@@ -1244,7 +1469,10 @@ class SubscriptionJobManager:
             sys.executable,
             "-u",
             str(scripts_dir / "sub_pool_refresh.py"),
-        ], env
+        ]
+        if slots:
+            cmd.extend(["--slots", ",".join(str(s) for s in slots)])
+        return cmd, env
 
     def _run_job_thread(self, job_id: str, cmd: List[str], env: Dict[str, str]) -> None:
         rc = -1
@@ -1298,32 +1526,51 @@ class SubscriptionJobManager:
         *,
         target: str = "sub",
         trigger: str = "web_admin",
+        slots: Optional[List[int]] = None,
         cmd_override: Optional[Tuple[List[str], Dict[str, str]]] = None,
     ) -> Dict[str, Any]:
         """Start an asynchronous single-flight refresh job."""
         norm_target = str(target or "sub").strip().lower()
         if norm_target not in ("sub", "overnight"):
             raise SubscriptionError(422, "refresh target must be 'sub' or 'overnight'")
+        norm_slots: Optional[List[int]] = None
+        if slots is not None:
+            cleaned: List[int] = []
+            for raw in slots:
+                if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
+                    raise SubscriptionError(422, f"invalid slot id {raw!r}; slots must be positive integers")
+                cleaned.append(int(raw))
+            if cleaned:
+                norm_slots = sorted(set(cleaned))
+        if norm_target == "overnight" and norm_slots:
+            raise SubscriptionError(422, "targeted slots are not supported when target='overnight'")
+
         with self._lock:
             self._ensure_loaded_locked()
             if self._active_id is not None:
                 raise JobConflictError("a refresh job is already running")
             job_id = f"job-{int(time.time() * 1000)}"
+            slots_note = f", slots={norm_slots}" if norm_slots else ""
             job = {
                 "id": job_id,
                 "target": norm_target,
                 "trigger": str(trigger or "web_admin")[:64],
+                "slots": norm_slots,
                 "status": "running",
                 "return_code": None,
                 "started_at": _utc_now_iso(),
                 "finished_at": None,
-                "log_lines": [f"[{_utc_now_iso()}] started {norm_target} refresh (trigger={trigger})"],
+                "log_lines": [f"[{_utc_now_iso()}] started {norm_target} refresh (trigger={trigger}{slots_note})"],
             }
             self._active_id = job_id
             self._history.insert(0, job)
             del self._history[20:]
             self._persist_locked()
-            cmd, env = cmd_override if cmd_override is not None else self._build_command(norm_target)
+            cmd, env = (
+                cmd_override
+                if cmd_override is not None
+                else self._build_command(norm_target, slots=norm_slots)
+            )
 
         t = threading.Thread(
             target=self._run_job_thread,

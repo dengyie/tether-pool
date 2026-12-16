@@ -23,12 +23,14 @@ export default defineConfig({
     outDir: '../src/ui/static',
     emptyOutDir: true,
     cssCodeSplit: false,
+    manifest: 'manifest.json',
     rollupOptions: {
       input: 'src/main.tsx',
       output: {
         entryFileNames: 'app.js',
+        hashCharacters: 'hex',
         chunkFileNames: (info) =>
-          `chunk-${info.name.replace(/[^a-zA-Z0-9-]/g, '-').toLowerCase()}.js`,
+          `chunk-${info.name.replace(/[^a-zA-Z0-9-]/g, '-').toLowerCase()}-[hash:8].js`,
         assetFileNames: (info) =>
           info.name?.endsWith('.css') ? 'app.css' : 'asset-[name][extname]',
         manualChunks(rawId) {

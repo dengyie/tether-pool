@@ -12,7 +12,7 @@ import ssl
 import time
 import httpx
 import threading
-from typing import List, Optional, Any
+from typing import List, Optional, Any, Callable
 from core.models import ProxyNode, ProbeResult, EgressType, HealthStatus, fmt_exc
 from core.storage import Storage
 from core.circuit import CircuitBreaker
@@ -133,10 +133,17 @@ class Prober:
     # 同宿主多端口天然分开。上限 LRU 防节点集漂移后条目无限累积。
     _CLIENT_POOL_MAX = int(os.environ.get("IP_POOL_PROBER_CLIENT_POOL_MAX", "128"))
 
-    def __init__(self, storage: Storage, router: Optional[Any] = None, timeout: float = DEFAULT_TIMEOUT):
+    def __init__(
+        self,
+        storage: Storage,
+        router: Optional[Any] = None,
+        timeout: float = DEFAULT_TIMEOUT,
+        on_health_transition: Optional[Callable[[Any, Any], None]] = None,
+    ):
         self.storage = storage
         self.router = router
         self.timeout = timeout
+        self.on_health_transition = on_health_transition
         self._node_locks: dict[str, asyncio.Lock] = {}
         self._node_locks_guard = threading.Lock()
         self._clients: "collections.OrderedDict[tuple, httpx.AsyncClient]" = collections.OrderedDict()
@@ -376,6 +383,13 @@ class Prober:
                     # sqlite 写移出事件环 (二轮 review #2): sweep 并发下每次同步
                     # 写库都是一次全事件环停顿。
                     _, event = await asyncio.to_thread(self.storage.update_probe_result, res, force)
+                    if event is not None:
+                        cb = getattr(self, "on_health_transition", None)
+                        if cb is not None:
+                            try:
+                                cb(event, res)
+                            except Exception:
+                                pass
                     return res
                 else:
                     raise RuntimeError(f"HTTP status {resp.status_code}")
@@ -398,6 +412,13 @@ class Prober:
                     error=err_msg[:120]
                 )
                 _, event = await asyncio.to_thread(self.storage.update_probe_result, res, force)
+                if event is not None:
+                    cb = getattr(self, "on_health_transition", None)
+                    if cb is not None:
+                        try:
+                            cb(event, res)
+                        except Exception:
+                            pass
 
                 # Automatic Self-Healing: If circuit tripped OPEN (DEAD), rehome attached leases
                 if event and event.to_state == HealthStatus.DEAD.value and self.router:

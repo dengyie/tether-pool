@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional
 
-from fastapi import APIRouter, HTTPException, Query, Response
-from pydantic import BaseModel, ConfigDict, Field
+from fastapi import APIRouter, Body, HTTPException, Query, Response
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from core.subscription_registry import (
     CONTRACT_VERSION,
@@ -56,6 +56,30 @@ class RefreshTriggerRequest(BaseModel):
 
     target: Literal["sub", "overnight"] = "sub"
     trigger: str = Field(default="web_admin", max_length=64)
+    slots: Optional[List[int]] = Field(default=None, max_length=20)
+
+    @field_validator("slots", mode="before")
+    @classmethod
+    def _reject_bool_slots(cls, val: Any) -> Any:
+        if val is None:
+            return None
+        if isinstance(val, list):
+            for item in val:
+                if isinstance(item, bool):
+                    raise ValueError("slot id must be a positive integer, not boolean")
+        return val
+
+
+class HygieneRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    dry_run: bool = True
+    min_fail_streak: int = Field(default=5, ge=1, le=50)
+    min_zero_healthy_streak: int = Field(default=3, ge=1, le=30)
+    min_age_hours: int = Field(default=48, ge=0, le=720)
+    min_remaining_enabled: int = Field(default=5, ge=1, le=100)
+    include_expired: bool = True
+    include_permanent_dead: bool = True
 
 
 class ProbeAllRequest(BaseModel):
@@ -154,6 +178,7 @@ def build_subscriptions_router(state: Any) -> APIRouter:
                 job_info = jobs.trigger_refresh(
                     target="sub",
                     trigger="web_import",
+                    slots=[int(source["slot"])],
                     cmd_override=cmd_override,
                 )
             except JobConflictError:
@@ -165,6 +190,25 @@ def build_subscriptions_router(state: Any) -> APIRouter:
             "preflight": preflight_res,
             "job": job_info,
         }
+
+    @router.post("/v1/subscriptions/hygiene")
+    def run_subscription_hygiene(
+        response: Response,
+        req: Optional[HygieneRequest] = Body(default=None),
+    ):
+        response.headers["X-Contract-Version"] = CONTRACT_VERSION
+        effective = req or HygieneRequest()
+        registry = _get_registry(state)
+        return registry.evaluate_and_clean_hygiene(
+            state.storage,
+            dry_run=effective.dry_run,
+            min_fail_streak=effective.min_fail_streak,
+            min_zero_healthy_streak=effective.min_zero_healthy_streak,
+            min_age_hours=effective.min_age_hours,
+            min_remaining_enabled=effective.min_remaining_enabled,
+            include_expired=effective.include_expired,
+            include_permanent_dead=effective.include_permanent_dead,
+        )
 
     @router.post("/v1/subscriptions/probe-all")
     def probe_all_subscriptions(req: ProbeAllRequest, response: Response):
@@ -240,9 +284,13 @@ def build_subscriptions_router(state: Any) -> APIRouter:
         jobs = _get_jobs(state, registry)
         cmd_override = getattr(state, "_subscription_refresh_cmd_override", None)
         try:
+            norm_slots = registry.validate_refresh_slots(req.slots) if req.slots is not None else None
+            if req.target == "overnight" and norm_slots:
+                raise SubscriptionError(422, "targeted slots are not supported when target='overnight'")
             job = jobs.trigger_refresh(
                 target=req.target,
                 trigger=req.trigger,
+                slots=norm_slots,
                 cmd_override=cmd_override,
             )
             return {"contract_version": CONTRACT_VERSION, "job": job}

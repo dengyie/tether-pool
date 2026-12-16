@@ -104,6 +104,7 @@ def evaluate_cutover(
     max_pending: int = 0,
     max_quarantined: int = 0,
     drift_threshold: float = 0.05,
+    min_drift_bytes: int = 65536,
     timeout: float = 5.0,
     now_utc: Optional[datetime] = None,
 ) -> Tuple[int, Dict[str, Any]]:
@@ -141,6 +142,7 @@ def evaluate_cutover(
             f"uptime_hours={elapsed_hours} < required={min_uptime_hours} (remaining={remaining_hours}h)"
         )
 
+    effective_min_drift_bytes = max(0, int(min_drift_bytes))
     reconcile_days: List[Dict[str, Any]] = []
     for offset in range(max(1, int(days))):
         date_str = (now - timedelta(days=offset)).strftime("%Y-%m-%d")
@@ -149,6 +151,7 @@ def evaluate_cutover(
                 "scope": "backbone",
                 "date_utc": date_str,
                 "drift_threshold": f"{float(drift_threshold):.4f}",
+                "min_drift_bytes": str(effective_min_drift_bytes),
             }
         )
         url = f"{base}/v1/backbone/reconcile?{qs}"
@@ -189,6 +192,7 @@ def evaluate_cutover(
             "remaining_hours": remaining_hours,
         },
         "reconcile_days": reconcile_days,
+        "min_drift_bytes": effective_min_drift_bytes,
         "blocking_reasons": blocking_reasons,
         "next_step": (
             "Safe to comment/disable legacy ingress_usage_bridge.py cron (retain --dry-run for audits)."
@@ -217,6 +221,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--max-pending", type=int, default=0)
     ap.add_argument("--max-quarantined", type=int, default=0)
     ap.add_argument("--drift-threshold", type=float, default=0.05)
+    ap.add_argument("--min-drift-bytes", type=int, default=65536)
     ap.add_argument("--timeout", type=float, default=5.0)
     ap.add_argument("--json", action="store_true", help="Emit JSON output")
     args = ap.parse_args(argv)
@@ -231,6 +236,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         max_pending=args.max_pending,
         max_quarantined=args.max_quarantined,
         drift_threshold=args.drift_threshold,
+        min_drift_bytes=args.min_drift_bytes,
         timeout=args.timeout,
     )
     if args.json:

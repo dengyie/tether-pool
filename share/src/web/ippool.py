@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from urllib.parse import parse_qs, quote, urlsplit
 
 import pool_admin
@@ -33,7 +34,8 @@ class IpPoolRoutesMixin:
             self._redirect("/dashboard?err=" + quote("仅管理员可访问 IP-Pool 控制台"))
             return
         tok, setc = self._csrf_pair()
-        overview = pool_admin.fetch_overview(self._ctx.state)
+        uptime_s = max(0, int(time.time() - self._ctx.started_at))
+        overview = pool_admin.fetch_overview(self._ctx.state, uptime_s=uptime_s)
         html_body = self._ctx.pages.ippool_page(
             tok, overview, actor=str(user.get("username") or "")
         )
@@ -51,7 +53,11 @@ class IpPoolRoutesMixin:
         admin = self._require_admin_api()
         if admin is None:
             return
-        self._send_json_no_store(200, pool_admin.fetch_overview(self._ctx.state))
+        uptime_s = max(0, int(time.time() - self._ctx.started_at))
+        self._send_json_no_store(
+            200,
+            pool_admin.fetch_overview(self._ctx.state, uptime_s=uptime_s),
+        )
 
     def _serve_ippool_nodes(self) -> None:
         admin = self._require_admin_api()
@@ -69,6 +75,7 @@ class IpPoolRoutesMixin:
             status=(q.get("status") or [""])[0],
             policy=(q.get("policy") or [""])[0],
             source=(q.get("source") or [""])[0],
+            preset=(q.get("preset") or [""])[0],
             page=page,
             page_size=page_size,
         )
@@ -79,6 +86,15 @@ class IpPoolRoutesMixin:
         if admin is None:
             return
         code, payload = pool_admin.fetch_jobs()
+        self._send_json_no_store(code, payload)
+
+    def _serve_ippool_quarantines(self) -> None:
+        admin = self._require_admin_api()
+        if admin is None:
+            return
+        q = parse_qs(urlsplit(self.path).query)
+        service = (q.get("service") or [""])[0]
+        code, payload = pool_admin.fetch_quarantines(service=service)
         self._send_json_no_store(code, payload)
 
     def _post_ippool_api(self, path: str, raw: bytes) -> None:
@@ -137,11 +153,34 @@ class IpPoolRoutesMixin:
             code, payload = pool_admin.trigger_refresh(body)
             if code in (200, 202):
                 job = payload.get("job") or {}
+                slots = job.get("slots") if isinstance(job, dict) else None
+                if slots is None:
+                    slots = body.get("slots")
+                audit_kw = {
+                    "target": str(job.get("target") or body.get("target") or "sub"),
+                    "job_id": str(job.get("id") or ""),
+                }
+                if isinstance(slots, list) and slots:
+                    audit_kw["slots"] = slots
+                self._audit(actor, "ippool.sub.refresh", **audit_kw)
+            self._send_json_no_store(code, payload)
+            return
+
+        if path == "/ippool/api/subscriptions/hygiene":
+            code, payload = pool_admin.run_subscription_hygiene(body)
+            if code == 200 and not bool(body.get("dry_run", True)):
+                disabled_slots = payload.get("disabled_slots") or payload.get("disabled") or []
+                if not disabled_slots and isinstance(payload.get("candidates"), list):
+                    disabled_slots = [
+                        c.get("slot")
+                        for c in payload["candidates"]
+                        if isinstance(c, dict) and c.get("action") in ("disabled", "soft_disabled")
+                    ]
                 self._audit(
                     actor,
-                    "ippool.sub.refresh",
-                    target=str(job.get("target") or body.get("target") or "sub"),
-                    job_id=str(job.get("id") or ""),
+                    "ippool.sub.hygiene",
+                    disabled_slots=disabled_slots,
+                    disabled_count=int(payload.get("disabled_count") or len(disabled_slots)),
                 )
             self._send_json_no_store(code, payload)
             return
@@ -167,6 +206,80 @@ class IpPoolRoutesMixin:
                     sync_status = self._ctx.state.invalidate_pool_feed_cache(refresh=True)
                 payload["pool_feed"] = sync_status
                 self._audit(actor, "ippool.node.share_policy", target=name, policy=policy)
+            self._send_json_no_store(code, payload)
+            return
+
+        if path == "/ippool/api/nodes/share-policy/batch":
+            items = body.get("items")
+            if items is None and isinstance(body.get("names"), list):
+                pol = str(body.get("policy") or "").strip().lower()
+                items = [{"name": str(n or "").strip(), "policy": pol} for n in body["names"]]
+            if not isinstance(items, list) or not items:
+                self._send_json_no_store(422, {"error": "items or names+policy is required"})
+                return
+            code, payload = pool_admin.set_nodes_share_policy_batch(items)
+            if code == 200:
+                sync_status = {}
+                if hasattr(self._ctx.state, "invalidate_pool_feed_cache"):
+                    sync_status = self._ctx.state.invalidate_pool_feed_cache(refresh=True)
+                payload["pool_feed"] = sync_status
+                self._audit(
+                    actor,
+                    "ippool.node.share_policy_batch",
+                    requested=len(items),
+                    updated=int(payload.get("updated_count") or 0),
+                    policies=sorted({
+                        str(i.get("policy") or "").strip().lower()
+                        for i in items
+                        if isinstance(i, dict) and i.get("policy")
+                    }),
+                )
+            self._send_json_no_store(code, payload)
+            return
+
+        if path == "/ippool/api/nodes/probe":
+            name = str(body.get("name") or body.get("node_name") or "").strip()
+            if not name:
+                self._send_json_no_store(422, {"error": "node name is required"})
+                return
+            code, payload = pool_admin.probe_single_node(name)
+            if code == 200:
+                self._audit(
+                    actor,
+                    "ippool.node.probe",
+                    target=name,
+                    success=bool(payload.get("success")),
+                    latency_ms=payload.get("latency_ms"),
+                )
+            self._send_json_no_store(code, payload)
+            return
+
+        if path == "/ippool/api/nodes/reset-circuit":
+            name = str(body.get("name") or body.get("node_name") or "").strip()
+            if not name:
+                self._send_json_no_store(422, {"error": "node name is required"})
+                return
+            code, payload = pool_admin.reset_node_circuit(name)
+            if code == 200:
+                self._audit(actor, "ippool.node.reset_circuit", target=name)
+            self._send_json_no_store(code, payload)
+            return
+
+        if path == "/ippool/api/quarantines/release":
+            service = str(body.get("service") or "").strip()
+            node_id = str(body.get("node_id") or body.get("node_name") or "").strip()
+            if not service or not node_id:
+                self._send_json_no_store(422, {"error": "service and node_id are required"})
+                return
+            code, payload = pool_admin.release_quarantine(service, node_id)
+            if code == 200:
+                self._audit(
+                    actor,
+                    "ippool.quarantine.release",
+                    service=service,
+                    target=node_id,
+                    released=int(payload.get("released") or 0),
+                )
             self._send_json_no_store(code, payload)
             return
 

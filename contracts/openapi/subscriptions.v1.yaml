@@ -115,6 +115,28 @@ paths:
                   enabled: {type: boolean}
         '401': {description: Unauthorized}
         '404': {description: Slot not found}
+  /v1/subscriptions/hygiene:
+    post:
+      operationId: runSubscriptionHygiene
+      security: [{bearerAuth: []}]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/HygieneRequest'
+      responses:
+        '200':
+          description: Dead and zero-healthy subscription hygiene evaluation and soft-disable summary
+          headers:
+            X-Contract-Version:
+              schema: {type: string, enum: [subscriptions.v1]}
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HygieneResponse'
+        '401': {description: Unauthorized}
+        '422': {description: Invalid hygiene parameters}
   /v1/subscriptions/probe-all:
     post:
       operationId: probeAllSubscriptions
@@ -177,10 +199,7 @@ paths:
         content:
           application/json:
             schema:
-              type: object
-              properties:
-                target: {type: string, enum: [sub, overnight], default: sub}
-                trigger: {type: string, maxLength: 64}
+              $ref: '#/components/schemas/RefreshTriggerRequest'
       responses:
         '202':
           description: Single-flight refresh job accepted
@@ -194,6 +213,7 @@ paths:
                   job: {$ref: '#/components/schemas/RefreshJob'}
         '401': {description: Unauthorized}
         '409': {description: Refresh job already running}
+        '422': {description: Invalid target or disabled/unknown slots}
   /v1/subscriptions/jobs:
     get:
       operationId: getSubscriptionJobs
@@ -231,6 +251,7 @@ components:
         allow_duplicate: {type: boolean, default: false}
         run_preflight: {type: boolean, default: false}
         trigger_refresh: {type: boolean, default: false}
+        preflight: {type: [object, 'null']}
     SubscriptionUpdateRequest:
       type: object
       properties:
@@ -276,11 +297,23 @@ components:
         notes: {type: string}
         region_override: {type: string}
         fail_streak: {type: integer}
+        zero_healthy_streak: {type: integer}
+        last_healthy_at: {type: [string, 'null']}
         slot_count: {type: integer}
         live_nodes: {type: object}
         last_probe: {type: [object, 'null']}
         created_at: {type: [string, 'null']}
         updated_at: {type: [string, 'null']}
+    MaintenancePolicy:
+      type: object
+      required: [sub_death_after, probe_interval_s, sick_probe_interval_s, janitor_interval_s, janitor_freeze_hours, janitor_evict_days]
+      properties:
+        sub_death_after: {type: integer}
+        probe_interval_s: {type: integer}
+        sick_probe_interval_s: {type: integer}
+        janitor_interval_s: {type: integer}
+        janitor_freeze_hours: {type: integer}
+        janitor_evict_days: {type: integer}
     SubscriptionListResponse:
       type: object
       required: [contract_version, summary, sources, available_relays]
@@ -296,6 +329,7 @@ components:
             warning_sources: {type: integer}
             total_live_nodes: {type: integer}
             healthy_live_nodes: {type: integer}
+        maintenance_policy: {$ref: '#/components/schemas/MaintenancePolicy'}
         sources:
           type: array
           items: {$ref: '#/components/schemas/SubscriptionSource'}
@@ -310,6 +344,70 @@ components:
         source: {$ref: '#/components/schemas/SubscriptionSource'}
         preflight: {type: [object, 'null']}
         job: {type: [object, 'null']}
+    RefreshTriggerRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        target: {type: string, enum: [sub, overnight], default: sub}
+        trigger: {type: string, maxLength: 64}
+        slots:
+          type: [array, 'null']
+          maxItems: 20
+          items: {type: integer, minimum: 1}
+    HygieneRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        dry_run: {type: boolean, default: true}
+        min_fail_streak: {type: integer, minimum: 1, maximum: 50, default: 5}
+        min_zero_healthy_streak: {type: integer, minimum: 1, maximum: 30, default: 3}
+        min_age_hours: {type: integer, minimum: 0, maximum: 720, default: 48}
+        min_remaining_enabled: {type: integer, minimum: 1, maximum: 100, default: 5}
+        include_expired: {type: boolean, default: true}
+        include_permanent_dead: {type: boolean, default: true}
+    HygieneCandidate:
+      type: object
+      required: [slot, env_key, label, url_masked, reasons, fail_streak, zero_healthy_streak, healthy_nodes]
+      properties:
+        slot: {type: integer}
+        env_key: {type: string}
+        label: {type: string}
+        url_masked: {type: string}
+        reasons:
+          type: array
+          items: {type: string}
+        fail_streak: {type: integer}
+        zero_healthy_streak: {type: integer}
+        healthy_nodes: {type: integer}
+        created_at: {type: [string, 'null']}
+        action: {type: string}
+        disabled_reason: {type: [string, 'null']}
+    HygieneResponse:
+      type: object
+      required: [contract_version, dry_run, evaluated, candidate_count, disabled_count, disabled_slots, would_disable_slots, skipped_too_new, skipped_guardrail, candidates, remaining_enabled]
+      properties:
+        contract_version: {type: string}
+        dry_run: {type: boolean}
+        evaluated: {type: integer}
+        candidate_count: {type: integer}
+        disabled_count: {type: integer}
+        disabled_slots:
+          type: array
+          items: {type: integer}
+        would_disable_slots:
+          type: array
+          items: {type: integer}
+        skipped_too_new:
+          type: array
+          items: {type: integer}
+        skipped_guardrail:
+          type: array
+          items: {type: integer}
+        candidates:
+          type: array
+          items: {$ref: '#/components/schemas/HygieneCandidate'}
+        remaining_enabled: {type: integer}
+        checked_at: {type: string}
     RefreshJob:
       type: object
       required: [id, target, trigger, status, started_at, log_lines]
@@ -317,6 +415,9 @@ components:
         id: {type: string}
         target: {type: string}
         trigger: {type: string}
+        slots:
+          type: [array, 'null']
+          items: {type: integer}
         status: {type: string}
         return_code: {type: [integer, 'null']}
         started_at: {type: string}

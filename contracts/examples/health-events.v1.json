@@ -44,7 +44,22 @@
       "jp": 4
     },
     "share_allow_nodes": [],
-    "share_deny_nodes": []
+    "share_deny_nodes": [],
+    "selected_nodes": [
+      {
+        "name": "example-hk-exit-01",
+        "region": "hk",
+        "status": "healthy",
+        "share_status": "alive",
+        "quality_score": 88.5,
+        "export_score": 83,
+        "latency_ms": 45.2,
+        "egress_type": "clash_proxy",
+        "tier": "standard",
+        "source": "s12",
+        "share_policy": "auto"
+      }
+    ]
   },
   "bindings": {
     "total": 3,
@@ -72,14 +87,28 @@
     }
   },
   "health_events": {
-    "buffered": 1,
+    "buffered": 2,
     "capacity": 500,
     "counts_by_source": {
       "pool": {
         "alive": 1
+      },
+      "share": {
+        "suspect": 1
       }
     },
     "recent": [
+      {
+        "name": "example-jp-exit-02",
+        "source": "share",
+        "status": "suspect",
+        "pool_status": "degraded",
+        "share_status": "suspect",
+        "at": "2026-12-15T01:02:00Z",
+        "recorded_at": "2026-12-15T01:02:01Z",
+        "latency_ms": 420.0,
+        "reason": "probe_timeout"
+      },
       {
         "name": "example-hk-exit-01",
         "source": "pool",
@@ -89,7 +118,7 @@
         "at": "2026-12-15T01:00:00Z",
         "recorded_at": "2026-12-15T01:00:00Z",
         "latency_ms": 45.2,
-        "reason": "scheduled_probe"
+        "reason": "unprobed->healthy: probe_success"
       }
     ]
   }

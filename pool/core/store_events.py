@@ -99,7 +99,7 @@ class EventStore:
         ban_events 固定 30 天窗 (归因审计数据, 不随 keep_days 收窄), 但始终在
         返回值里出现, 便于监控核对。
         """
-        return {
+        counts = {
             "probe_history": self.prune_probe_history(keep_days),
             "circuit_events": self.prune_circuit_events(keep_days),
             "battery_events": self.prune_battery_events(keep_days),
@@ -107,3 +107,13 @@ class EventStore:
             "ban_events": self.prune_ban_events(keep_days=30),
             "ip_cooldowns": self.prune_expired_cooldowns(),
         }
+        if (counts["circuit_events"] + counts["probe_history"]) > 0:
+            try:
+                with self._get_telemetry_conn() as tconn:
+                    row = tconn.execute("PRAGMA auto_vacuum;").fetchone()
+                    if row is not None and int(row[0]) == 2:
+                        tconn.execute("PRAGMA incremental_vacuum(2000);").fetchall()
+                        tconn.execute("PRAGMA wal_checkpoint(PASSIVE);").fetchall()
+            except sqlite3.OperationalError:
+                pass
+        return counts

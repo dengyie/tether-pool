@@ -34,7 +34,11 @@ from api.routes_export import (
     build_export_router,
 )
 from api.routes_nodes import build_nodes_router
-from api.routes_observability import HealthEventStore, build_observability_router
+from api.routes_observability import (
+    HealthEventStore,
+    build_observability_router,
+    record_pool_health_transition,
+)
 from api.routes_subscriptions import build_subscriptions_router
 from core.allocator import AllocationEngine
 from core.metrics import MetricsCollector
@@ -110,6 +114,7 @@ prober = Prober(
     storage,
     router=router,
     timeout=float(os.environ.get("IP_POOL_PROBE_TIMEOUT", str(DEFAULT_PROBE_TIMEOUT))),
+    on_health_transition=lambda ev, res: record_pool_health_transition(_STATE, ev, res),
 )
 _health_event_store = HealthEventStore(maxlen=500)
 subscription_registry = SubscriptionRegistry()

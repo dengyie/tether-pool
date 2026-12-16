@@ -18,14 +18,22 @@ import { ConfirmDialog } from "../components/awesome-ui/ConfirmDialog";
 import { UiIcon } from "../components/awesome-ui/UiIcon";
 import {
   EditSubscriptionDrawer,
+  HygieneDrawer,
+  type HygieneOptions,
   ImportSubscriptionDrawer,
+  NodeInspectorDrawer,
 } from "../components/ippool/SubscriptionDrawers";
 import { useToast } from "../lib/toast";
 import { fmtBytes, fmtDate } from "../lib/format";
 import type {
+  ExportSelectedNode,
+  HygieneReport,
   IpPoolBootstrap,
   PoolAdminOverview,
   PoolManageNode,
+  QuarantineRecord,
+  QuarantinesPayload,
+  SingleProbeResult,
   SubscriptionPreflightResult,
   SubscriptionSource,
 } from "../types/ippool";
@@ -151,9 +159,66 @@ async function apiJson<T>(
   return parsed as T;
 }
 
+const VALID_SECTIONS: ReadonlySet<IpPoolSectionId> = new Set([
+  "overview",
+  "subscriptions",
+  "automation",
+  "share",
+  "diagnostics",
+]);
+
+function readSectionFromHash(): IpPoolSectionId {
+  if (typeof window === "undefined" || !window.location) return "overview";
+  const raw = (window.location.hash || "").replace(/^#/, "").trim() as IpPoolSectionId;
+  return VALID_SECTIONS.has(raw) ? raw : "overview";
+}
+
+function isResidentialOrStandalone(node: Pick<PoolManageNode, "egress_type" | "tier" | "source" | "tags">): boolean {
+  const egress = (node.egress_type || "").toLowerCase();
+  const tier = (node.tier || "").toLowerCase();
+  const src = (node.source || "").toLowerCase();
+  const tags = node.tags || [];
+  if (egress === "residential" || tier === "premium") return true;
+  if (tags.some((t) => ["residential", "home", "isp"].includes(String(t).toLowerCase()))) return true;
+  return Boolean(src) && !/^s\d+$/.test(src);
+}
+
 export const IpPoolPage: React.FC<IpPoolPageProps> = ({ data }) => {
-  const [section, setSection] = useState<IpPoolSectionId>("overview");
+  const [section, setSection] = useState<IpPoolSectionId>(() => readSectionFromHash());
   const [overview, setOverview] = useState<PoolAdminOverview>(data.overview);
+  const isFirstRenderRef = useRef(true);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.addEventListener !== "function") {
+      return;
+    }
+    const onHashChange = () => {
+      const next = readSectionFromHash();
+      setSection((prev) => (prev === next ? prev : next));
+    };
+    window.addEventListener("hashchange", onHashChange);
+    return () => window.removeEventListener("hashchange", onHashChange);
+  }, []);
+
+  useEffect(() => {
+    if (isFirstRenderRef.current) {
+      isFirstRenderRef.current = false;
+      return;
+    }
+    if (
+      typeof window !== "undefined" &&
+      window.history &&
+      typeof window.history.replaceState === "function"
+    ) {
+      try {
+        if (window.location?.hash !== `#${section}`) {
+          window.history.replaceState(null, "", `#${section}`);
+        }
+      } catch {
+        // ignore restricted history environments
+      }
+    }
+  }, [section]);
 
   const subWarningCount = overview.subscriptions?.summary.warning_sources || 0;
   const runningJobFlag = Boolean(overview.jobs?.running);
@@ -203,9 +268,11 @@ const IpPoolContent: React.FC<IpPoolContentProps> = ({
   const [subBucket, setSubBucket] = useState<SubFilterBucket>("all");
   const [subQuery, setSubQuery] = useState("");
   const [importOpen, setImportOpen] = useState(false);
+  const [hygieneOpen, setHygieneOpen] = useState(false);
   const [editingSource, setEditingSource] = useState<SubscriptionSource | null>(null);
   const [mutating, setMutating] = useState(false);
   const [probingSlot, setProbingSlot] = useState<number | null>(null);
+  const [refreshingSlot, setRefreshingSlot] = useState<number | null>(null);
   const [batchProbing, setBatchProbing] = useState(false);
   const [batchReport, setBatchReport] = useState<BatchProbeSummary | null>(null);
   const [logMode, setLogMode] = useState<"job" | "cron">("job");
@@ -216,14 +283,27 @@ const IpPoolContent: React.FC<IpPoolContentProps> = ({
   const [nodesPage, setNodesPage] = useState(1);
   const [nodesTotalPages, setNodesTotalPages] = useState(1);
   const [nodesLoading, setNodesLoading] = useState(false);
+  const [nodeSearchInput, setNodeSearchInput] = useState("");
   const [nodeSearch, setNodeSearch] = useState("");
+  const nodesAbortRef = useRef<AbortController | null>(null);
+  const nodesReqIdRef = useRef(0);
   const [nodeRegion, setNodeRegion] = useState("");
   const [nodeStatus, setNodeStatus] = useState("");
   const [nodePolicy, setNodePolicy] = useState("");
   const [nodeSource, setNodeSource] = useState("");
+  const [residentialOnly, setResidentialOnly] = useState(false);
   const [availableNodeRegions, setAvailableNodeRegions] = useState<string[]>([]);
   const [availableNodeSources, setAvailableNodeSources] = useState<string[]>([]);
   const [updatingNode, setUpdatingNode] = useState<string | null>(null);
+  const [selectedNodeNames, setSelectedNodeNames] = useState<Set<string>>(new Set());
+  const [batchUpdating, setBatchUpdating] = useState(false);
+  const [inspectedNode, setInspectedNode] = useState<PoolManageNode | null>(null);
+
+  // Diagnostics: Quarantines & Health Event source filter
+  const [quarantines, setQuarantines] = useState<QuarantinesPayload | null>(null);
+  const [quarantinesLoading, setQuarantinesLoading] = useState(false);
+  const [quarantinesError, setQuarantinesError] = useState("");
+  const [eventSourceFilter, setEventSourceFilter] = useState<"" | "pool" | "share" | "entry">("");
 
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirm | null>(null);
   const [confirmBusy, setConfirmBusy] = useState(false);
@@ -238,21 +318,30 @@ const IpPoolContent: React.FC<IpPoolContentProps> = ({
     } finally {
       setReloading(false);
     }
-  }, [data.csrf, pushToast]);
+  }, [data.csrf, pushToast, setOverview]);
 
   const loadNodes = useCallback(
-    async (targetPage = nodesPage) => {
+    async (targetPage = nodesPage, searchOverride?: string) => {
+      const reqId = ++nodesReqIdRef.current;
+      if (nodesAbortRef.current) {
+        nodesAbortRef.current.abort();
+      }
+      const controller = new AbortController();
+      nodesAbortRef.current = controller;
+
       setNodesLoading(true);
       try {
+        const effectiveSearch = (searchOverride ?? nodeSearch).trim();
         const params = new URLSearchParams({
           page: String(targetPage),
-          page_size: "20",
+          page_size: residentialOnly ? "100" : "20",
         });
-        if (nodeSearch.trim()) params.set("q", nodeSearch.trim());
+        if (effectiveSearch) params.set("q", effectiveSearch);
         if (nodeRegion) params.set("region", nodeRegion);
         if (nodeStatus) params.set("status", nodeStatus);
         if (nodePolicy) params.set("policy", nodePolicy);
         if (nodeSource) params.set("source", nodeSource);
+        if (residentialOnly) params.set("preset", "residential");
         const res = await apiJson<{
           total: number;
           page: number;
@@ -260,28 +349,99 @@ const IpPoolContent: React.FC<IpPoolContentProps> = ({
           regions: string[];
           sources: string[];
           items: PoolManageNode[];
-        }>(`/ippool/api/nodes?${params.toString()}`, data.csrf);
-        setNodes(res.items || []);
+        }>(`/ippool/api/nodes?${params.toString()}`, data.csrf, {
+          signal: controller.signal,
+        });
+        if (reqId !== nodesReqIdRef.current || controller.signal.aborted) {
+          return;
+        }
+        const items = res.items || [];
+        setNodes(items);
         setNodesTotal(Number(res.total || 0));
         setNodesPage(Number(res.page || 1));
         setNodesTotalPages(Number(res.total_pages || 1));
         setAvailableNodeRegions(res.regions || []);
         setAvailableNodeSources(res.sources || []);
+        setSelectedNodeNames(new Set());
+        setInspectedNode((prev) =>
+          prev ? items.find((item) => item.name === prev.name) || prev : null
+        );
       } catch (err) {
+        if (
+          controller.signal.aborted ||
+          reqId !== nodesReqIdRef.current ||
+          (err instanceof DOMException && err.name === "AbortError") ||
+          (err instanceof Error && err.name === "AbortError")
+        ) {
+          return;
+        }
         pushToast(err instanceof Error ? err.message : "加载节点列表失败", "error");
       } finally {
-        setNodesLoading(false);
+        if (reqId === nodesReqIdRef.current) {
+          if (nodesAbortRef.current === controller) {
+            nodesAbortRef.current = null;
+          }
+          setNodesLoading(false);
+        }
       }
     },
-    [data.csrf, nodePolicy, nodeRegion, nodeSearch, nodeSource, nodeStatus, nodesPage, pushToast]
+    [data.csrf, nodePolicy, nodeRegion, nodeSearch, nodeSource, nodeStatus, nodesPage, pushToast, residentialOnly]
   );
+
+  const commitNodeSearch = useCallback(() => {
+    const trimmed = nodeSearchInput.trim();
+    if (trimmed !== nodeSearch || nodesPage !== 1) {
+      setNodesPage(1);
+      setNodeSearch(trimmed);
+    } else {
+      void loadNodes(1, trimmed);
+    }
+  }, [loadNodes, nodeSearch, nodeSearchInput, nodesPage]);
+
+  const loadQuarantines = useCallback(async () => {
+    setQuarantinesLoading(true);
+    setQuarantinesError("");
+    try {
+      const res = await apiJson<QuarantinesPayload>("/ippool/api/quarantines", data.csrf);
+      setQuarantines(res);
+    } catch (err) {
+      setQuarantinesError(err instanceof Error ? err.message : "加载服务级隔离记录失败");
+    } finally {
+      setQuarantinesLoading(false);
+    }
+  }, [data.csrf]);
+
+  // Debounce search input -> committed nodeSearch (resets page to 1)
+  useEffect(() => {
+    if (section !== "share") return;
+    const trimmed = nodeSearchInput.trim();
+    if (trimmed === nodeSearch) return;
+    const timer = window.setTimeout(() => {
+      setNodesPage(1);
+      setNodeSearch(trimmed);
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [section, nodeSearchInput, nodeSearch]);
 
   // Lazy-load node table when entering share governance tab or changing filters
   useEffect(() => {
-    if (section === "share") {
-      void loadNodes(nodesPage);
+    if (section !== "share") {
+      nodesAbortRef.current?.abort();
+      nodesAbortRef.current = null;
+      return;
     }
-  }, [section, nodesPage, nodeRegion, nodeStatus, nodePolicy, nodeSource, loadNodes]);
+    void loadNodes(nodesPage);
+    return () => {
+      nodesAbortRef.current?.abort();
+    };
+  }, [section, nodesPage, nodeRegion, nodeStatus, nodePolicy, nodeSource, residentialOnly, nodeSearch, loadNodes]);
+
+  // Lazy-load quarantines when opening diagnostics section
+  useEffect(() => {
+    if (section === "diagnostics") {
+      void loadQuarantines();
+    }
+  }, [section, loadQuarantines]);
 
   // Poll job progress every 3s when a refresh job is active
   const wasRunningRef = useRef(runningJobFlag);
@@ -397,7 +557,11 @@ const IpPoolContent: React.FC<IpPoolContentProps> = ({
   const filteredSources = useMemo(() => {
     const q = subQuery.trim().toLowerCase();
     return sources.filter((src) => {
-      const hasWarning = src.enabled && (src.fail_streak > 0 || src.last_probe?.ok === false);
+      const hasWarning =
+        src.enabled &&
+        (src.fail_streak > 0 ||
+          (src.zero_healthy_streak ?? 0) >= 3 ||
+          src.last_probe?.ok === false);
       if (subBucket === "enabled" && !src.enabled) return false;
       if (subBucket === "disabled" && src.enabled) return false;
       if (subBucket === "warning" && !hasWarning) return false;
@@ -412,6 +576,22 @@ const IpPoolContent: React.FC<IpPoolContentProps> = ({
       );
     });
   }, [sources, subBucket, subQuery]);
+
+  const displayedNodes = useMemo(
+    () => (residentialOnly ? nodes.filter((n) => isResidentialOrStandalone(n)) : nodes),
+    [nodes, residentialOnly]
+  );
+
+  const selectedExportNodes = useMemo<ExportSelectedNode[]>(
+    () => summary?.share_export?.selected_nodes || [],
+    [summary]
+  );
+
+  const filteredHealthEvents = useMemo(() => {
+    const recent = summary?.health_events.recent || [];
+    if (!eventSourceFilter) return recent;
+    return recent.filter((ev) => ev.source === eventSourceFilter);
+  }, [summary, eventSourceFilter]);
 
   const logLines = useMemo<TailLogLine[]>(() => {
     const rawLines =
@@ -446,20 +626,71 @@ const IpPoolContent: React.FC<IpPoolContentProps> = ({
   }) => {
     setMutating(true);
     try {
+      const wantsTargetedRefresh = Boolean(payload.trigger_refresh && payload.enabled);
       const res = await apiJson<{ source: SubscriptionSource; job?: { id?: string; status?: string } }>(
         "/ippool/api/subscriptions",
         data.csrf,
-        { method: "POST", jsonBody: payload }
+        { method: "POST", jsonBody: { ...payload, trigger_refresh: false } }
       );
+      let startedJobId = res.job?.id || "";
+      let refreshError = "";
+      if (wantsTargetedRefresh && res.source?.slot) {
+        try {
+          const refRes = await apiJson<{ job?: { id?: string } }>(
+            "/ippool/api/subscriptions/refresh",
+            data.csrf,
+            {
+              method: "POST",
+              jsonBody: { target: "sub", slots: [res.source.slot], trigger: "ippool_import" },
+            }
+          );
+          if (refRes.job?.id) startedJobId = refRes.job.id;
+        } catch (err) {
+          refreshError = err instanceof Error ? err.message : "精准刷新触发失败";
+        }
+      }
       setImportOpen(false);
-      pushToast(
-        `已导入 ${res.source.env_key}` + (res.job?.id ? "，后台刷新任务已启动" : ""),
-        "success"
-      );
-      if (res.job?.id) setSection("automation");
+      if (refreshError) {
+        pushToast(`已导入 ${res.source.env_key}，但精准刷新触发失败：${refreshError}`, "warning");
+      } else {
+        pushToast(
+          `已导入 ${res.source.env_key}` +
+            (startedJobId ? `，已启动 SUB${res.source.slot} 精准刷新` : ""),
+          "success"
+        );
+      }
+      if (startedJobId) setSection("automation");
       await refreshOverview();
     } finally {
       setMutating(false);
+    }
+  };
+
+  const handleRunHygiene = useCallback(
+    async (opts: HygieneOptions, dryRun: boolean) => {
+      return await apiJson<HygieneReport>("/ippool/api/subscriptions/hygiene", data.csrf, {
+        method: "POST",
+        jsonBody: { ...opts, dry_run: dryRun },
+      });
+    },
+    [data.csrf]
+  );
+
+  const handleTriggerSlotRefresh = async (src: SubscriptionSource) => {
+    setRefreshingSlot(src.slot);
+    try {
+      await apiJson("/ippool/api/subscriptions/refresh", data.csrf, {
+        method: "POST",
+        jsonBody: { target: "sub", slots: [src.slot], trigger: "ippool_slot" },
+      });
+      setLogMode("job");
+      setSection("automation");
+      pushToast(`已启动 ${src.env_key} (SUB${src.slot}) 精准刷新`, "success");
+      await refreshOverview();
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : "单源精准刷新失败", "error");
+    } finally {
+      setRefreshingSlot(null);
     }
   };
 
@@ -598,12 +829,68 @@ const IpPoolContent: React.FC<IpPoolContentProps> = ({
         jsonBody: { name: nodeName, policy: policyVal },
       });
       pushToast(`节点 ${nodeName} 共享策略已切换为 ${policyVal} 并同步缓存`, "success");
+      setInspectedNode((prev) =>
+        prev && prev.name === nodeName ? { ...prev, share_policy: policyVal } : prev
+      );
       await Promise.all([loadNodes(nodesPage), refreshOverview()]);
     } catch (err) {
       pushToast(err instanceof Error ? err.message : "策略更新失败", "error");
     } finally {
       setUpdatingNode(null);
     }
+  };
+
+  const applyBatchSharePolicy = async (policyVal: "allow" | "deny" | "auto") => {
+    const names = Array.from(selectedNodeNames);
+    if (!names.length || batchUpdating) return;
+    setBatchUpdating(true);
+    try {
+      const res = await apiJson<{ updated_count?: number }>(
+        "/ippool/api/nodes/share-policy/batch",
+        data.csrf,
+        { method: "POST", jsonBody: { names, policy: policyVal } }
+      );
+      setSelectedNodeNames(new Set());
+      pushToast(
+        `已批量更新 ${res.updated_count ?? names.length} 个节点为 ${policyVal} 并同步缓存`,
+        "success"
+      );
+      await Promise.all([loadNodes(nodesPage), refreshOverview()]);
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : "批量策略更新失败", "error");
+    } finally {
+      setBatchUpdating(false);
+    }
+  };
+
+  const handleProbeSingleNode = async (nodeName: string) => {
+    return await apiJson<SingleProbeResult>("/ippool/api/nodes/probe", data.csrf, {
+      method: "POST",
+      jsonBody: { name: nodeName },
+    });
+  };
+
+  const handleResetNodeCircuit = async (nodeName: string) => {
+    await apiJson("/ippool/api/nodes/reset-circuit", data.csrf, {
+      method: "POST",
+      jsonBody: { name: nodeName },
+    });
+    pushToast(`节点 ${nodeName} 熔断已重置为 healthy`, "success");
+    setInspectedNode((prev) =>
+      prev && prev.name === nodeName
+        ? { ...prev, status: "healthy", share_status: "alive", consecutive_failures: 0 }
+        : prev
+    );
+    await Promise.all([loadNodes(nodesPage), refreshOverview()]);
+  };
+
+  const handleReleaseQuarantine = async (rec: QuarantineRecord) => {
+    await apiJson("/ippool/api/quarantines/release", data.csrf, {
+      method: "POST",
+      jsonBody: { service: rec.service, node_id: rec.node_name },
+    });
+    pushToast(`已解除 ${rec.service} 对 ${rec.node_name} 的隔离`, "success");
+    await Promise.all([loadQuarantines(), refreshOverview()]);
   };
 
   const headerActions = useMemo<PageHeaderAction[]>(() => {
@@ -711,7 +998,15 @@ const IpPoolContent: React.FC<IpPoolContentProps> = ({
                 { label: "强制放行 (allow)", value: summary?.share_export.share_allow_nodes.length || 0, icon: "thumbs-up" },
                 { label: "强制屏蔽 (deny)", value: summary?.share_export.share_deny_nodes.length || 0, icon: "thumbs-down" },
                 { label: "本地同步节点", value: Number(overview.local?.pool_feed?.count || 0), icon: "refresh" },
-                { label: "Outbox 待上报", value: Number(overview.local?.usage_outbox?.pending_events || 0), icon: "upload" },
+                {
+                  label: "Outbox 待上报",
+                  value: Number(
+                    overview.local?.usage_outbox?.pending ??
+                      overview.local?.usage_outbox?.pending_events ??
+                      0
+                  ),
+                  icon: "upload",
+                },
               ]}
             />
 
@@ -771,6 +1066,15 @@ const IpPoolContent: React.FC<IpPoolContentProps> = ({
                 >
                   <UiIcon name="shield" size={13} />
                   巡检并清理死链
+                </button>
+                <button
+                  type="button"
+                  disabled={!canManage}
+                  onClick={() => setHygieneOpen(true)}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--line-2)] bg-[var(--surface)] px-3 py-1.5 text-xs font-semibold text-[var(--ink)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+                >
+                  <UiIcon name="filter" size={13} className="text-[var(--warn)]" />
+                  死源体检 / 批量清理
                 </button>
                 <button
                   type="button"
@@ -858,6 +1162,12 @@ const IpPoolContent: React.FC<IpPoolContentProps> = ({
                               {src.fail_streak > 0 ? (
                                 <Tag tone="rose" label={`连续失败 ${src.fail_streak}`} />
                               ) : null}
+                              {(src.zero_healthy_streak ?? 0) >= 1 ? (
+                                <Tag
+                                  tone="amber"
+                                  label={`连续零健康 ${src.zero_healthy_streak} 轮`}
+                                />
+                              ) : null}
                               {src.region_override ? (
                                 <Tag tone="accent" label={`纠偏 ${src.region_override.toUpperCase()}`} />
                               ) : null}
@@ -914,6 +1224,24 @@ const IpPoolContent: React.FC<IpPoolContentProps> = ({
                             >
                               <UiIcon name={probingSlot === src.slot ? "loader" : "activity"} size={12} />
                               探测
+                            </button>
+                            <button
+                              type="button"
+                              disabled={
+                                !canManage ||
+                                !src.enabled ||
+                                runningJobFlag ||
+                                refreshingSlot === src.slot
+                              }
+                              onClick={() => void handleTriggerSlotRefresh(src)}
+                              className="inline-flex items-center gap-1 rounded-xl border border-[var(--line)] bg-[var(--surface)] px-2.5 py-1.5 text-xs font-medium text-[var(--ink)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+                            >
+                              <UiIcon
+                                name={refreshingSlot === src.slot ? "loader" : "zap"}
+                                size={12}
+                                className="text-[var(--accent)]"
+                              />
+                              仅刷新
                             </button>
                             <button
                               type="button"
@@ -1127,6 +1455,117 @@ const IpPoolContent: React.FC<IpPoolContentProps> = ({
         {/* SECTION 4: NODE & SHARE EXPORT GOVERNANCE */}
         {section === "share" ? (
           <div className="space-y-4">
+            {/* Current Top-30 Share Export Live Preview */}
+            <section
+              data-share-export-preview
+              className="rounded-2xl border border-[var(--line)] bg-[var(--surface)] mc-glass p-4 shadow-[var(--shadow)] space-y-3"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-semibold text-[var(--ink)]">
+                    当前共享导出预览 (Top {selectedExportNodes.length || 30})
+                  </h3>
+                  <p className="mt-0.5 text-[11px] text-[var(--ink-2)]">
+                    Generation #{summary?.share_export.generation || 0} · 指纹{" "}
+                    <span className="font-mono-code">
+                      {(summary?.share_export.membership_hash || "—").slice(0, 12)}
+                    </span>{" "}
+                    · 仅展示非密运维字段
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <Tag
+                    tone="emerald"
+                    label={`已导出 ${summary?.share_export.count ?? selectedExportNodes.length} 条`}
+                  />
+                  <Tag
+                    tone="accent"
+                    label={`合格候选 ${summary?.share_export.qualified ?? 0}`}
+                  />
+                </div>
+              </div>
+
+              {selectedExportNodes.length === 0 ? (
+                <p className="rounded-xl border border-[var(--line)] bg-[var(--paper)]/50 px-3 py-4 text-center text-xs text-[var(--ink-3)]">
+                  控制面暂未返回导出节点明细，可点击下方列表或右侧「即时同步共享缓存」。
+                </p>
+              ) : (
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                  {selectedExportNodes.map((exp, idx) => (
+                    <div
+                      key={exp.name}
+                      data-export-preview-item={exp.name}
+                      className="flex items-center justify-between gap-2 rounded-xl border border-[var(--line)] bg-[var(--paper)]/65 px-3 py-2 text-xs"
+                    >
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <div className="flex items-center gap-1.5">
+                          <span className="tabular text-[10px] font-bold text-[var(--ink-3)]">
+                            #{idx + 1}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const matched = nodes.find((n) => n.name === exp.name);
+                              setInspectedNode(
+                                matched || {
+                                  name: exp.name,
+                                  region: exp.region || "global",
+                                  status: exp.status || "healthy",
+                                  share_status: exp.share_status || "alive",
+                                  egress_type: exp.egress_type || "",
+                                  tier: exp.tier || "standard",
+                                  quality_score: exp.quality_score ?? 0,
+                                  latency_ms: exp.latency_ms ?? null,
+                                  consecutive_failures: 0,
+                                  share_policy: exp.share_policy || "auto",
+                                  source: exp.source || "other",
+                                  exit_ip: "",
+                                  vendor_name: "",
+                                  tags: [],
+                                }
+                              );
+                            }}
+                            className="font-mono-code truncate font-semibold text-[var(--ink)] hover:text-[var(--accent)] hover:underline"
+                          >
+                            {exp.name}
+                          </button>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-[var(--ink-3)]">
+                          <Tag tone="neutral" size="sm" label={(exp.region || "global").toUpperCase()} />
+                          <span className="tabular">{exp.quality_score}分</span>
+                          <span>
+                            {exp.latency_ms != null ? `${Math.round(exp.latency_ms)}ms` : "—"}
+                          </span>
+                          {exp.egress_type ? <span>{exp.egress_type}</span> : null}
+                          {exp.share_policy ? (
+                            <Tag
+                              tone={
+                                exp.share_policy === "allow"
+                                  ? "emerald"
+                                  : exp.share_policy === "deny"
+                                    ? "rose"
+                                    : "accent"
+                              }
+                              size="sm"
+                              label={exp.share_policy}
+                            />
+                          ) : null}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={!canManage || updatingNode === exp.name}
+                        onClick={() => void applySharePolicy(exp.name, "deny")}
+                        className="shrink-0 rounded-lg border border-[var(--line)] bg-[var(--surface)] px-2 py-1 text-[11px] font-medium text-[var(--bad)] hover:bg-[var(--bad-wash)] disabled:opacity-50"
+                      >
+                        移出导出
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+
             <div className="flex flex-wrap items-center gap-2 rounded-2xl border border-[var(--line)] bg-[var(--surface)] mc-glass p-3.5 shadow-[var(--shadow)]">
               <div className="relative min-w-[180px] flex-1">
                 <UiIcon
@@ -1136,12 +1575,12 @@ const IpPoolContent: React.FC<IpPoolContentProps> = ({
                 />
                 <input
                   type="text"
-                  value={nodeSearch}
-                  onChange={(e) => setNodeSearch(e.target.value)}
+                  value={nodeSearchInput}
+                  onChange={(e) => setNodeSearchInput(e.target.value)}
                   onKeyDown={(e) => {
                     if (e.key === "Enter") {
-                      setNodesPage(1);
-                      void loadNodes(1);
+                      e.preventDefault();
+                      commitNodeSearch();
                     }
                   }}
                   placeholder="搜索节点名 / vendor / 出口 IP…"
@@ -1217,10 +1656,24 @@ const IpPoolContent: React.FC<IpPoolContentProps> = ({
 
               <button
                 type="button"
+                aria-pressed={residentialOnly}
                 onClick={() => {
+                  setResidentialOnly((prev) => !prev);
                   setNodesPage(1);
-                  void loadNodes(1);
                 }}
+                className={`inline-flex items-center gap-1 rounded-xl border px-3 py-1.5 text-xs font-semibold transition-colors ${
+                  residentialOnly
+                    ? "border-[var(--accent)] bg-[var(--accent-wash)] text-[var(--accent-ink)]"
+                    : "border-[var(--line)] bg-[var(--paper)] text-[var(--ink-2)] hover:text-[var(--ink)]"
+                }`}
+              >
+                <UiIcon name="home" size={12} />
+                家宽 / 独立节点
+              </button>
+
+              <button
+                type="button"
+                onClick={() => commitNodeSearch()}
                 className="rounded-xl border border-[var(--line-2)] bg-[var(--surface)] px-3 py-1.5 text-xs font-semibold text-[var(--ink)] hover:bg-[var(--surface-2)]"
               >
                 筛选
@@ -1235,12 +1688,74 @@ const IpPoolContent: React.FC<IpPoolContentProps> = ({
               </button>
             </div>
 
+            {selectedNodeNames.size > 0 ? (
+              <div
+                data-batch-toolbar
+                className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[var(--accent)]/35 bg-[var(--accent-wash)] px-4 py-2.5 text-xs"
+              >
+                <span className="font-semibold text-[var(--accent-ink)]">
+                  已选 {selectedNodeNames.size} 个节点
+                </span>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={!canManage || batchUpdating}
+                    onClick={() => void applyBatchSharePolicy("allow")}
+                    className="rounded-xl bg-[var(--ok)] px-3 py-1 font-semibold text-[var(--ok-fg)] hover:opacity-90 disabled:opacity-50"
+                  >
+                    批量白名单
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!canManage || batchUpdating}
+                    onClick={() => void applyBatchSharePolicy("deny")}
+                    className="rounded-xl bg-[var(--bad)] px-3 py-1 font-semibold text-[var(--bad-fg)] hover:opacity-90 disabled:opacity-50"
+                  >
+                    批量黑名单
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!canManage || batchUpdating}
+                    onClick={() => void applyBatchSharePolicy("auto")}
+                    className="rounded-xl border border-[var(--line-2)] bg-[var(--surface)] px-3 py-1 font-semibold text-[var(--ink)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+                  >
+                    批量恢复自动
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedNodeNames(new Set())}
+                    className="rounded-xl px-2 py-1 text-[var(--ink-2)] hover:text-[var(--ink)]"
+                  >
+                    清空选择
+                  </button>
+                </div>
+              </div>
+            ) : null}
+
             <div className="overflow-hidden rounded-2xl border border-[var(--line)] bg-[var(--surface)] mc-glass shadow-[var(--shadow)]">
               <div className="overflow-x-auto">
-                <table className="w-full min-w-[720px] border-collapse text-left text-xs">
+                <table className="w-full min-w-[760px] border-collapse text-left text-xs">
                   <thead>
                     <tr className="border-b border-[var(--line)] bg-[var(--surface-2)]/60 text-[11px] font-semibold text-[var(--ink-2)]">
-                      <th className="px-4 py-2.5">节点标识</th>
+                      <th className="w-10 px-3 py-2.5">
+                        <input
+                          type="checkbox"
+                          aria-label="全选当前页节点"
+                          checked={
+                            displayedNodes.length > 0 &&
+                            displayedNodes.every((n) => selectedNodeNames.has(n.name))
+                          }
+                          onChange={(e) => {
+                            if (e.target.checked) {
+                              setSelectedNodeNames(new Set(displayedNodes.map((n) => n.name)));
+                            } else {
+                              setSelectedNodeNames(new Set());
+                            }
+                          }}
+                          className="h-3.5 w-3.5 rounded border-[var(--line-2)] accent-[var(--accent)]"
+                        />
+                      </th>
+                      <th className="px-3 py-2.5">节点标识</th>
                       <th className="px-3 py-2.5">地区 / 来源</th>
                       <th className="px-3 py-2.5">状态 / 评分</th>
                       <th className="px-3 py-2.5">延迟 / 出口 IP</th>
@@ -1250,21 +1765,43 @@ const IpPoolContent: React.FC<IpPoolContentProps> = ({
                   <tbody className="divide-y divide-[var(--line)]/60">
                     {nodesLoading ? (
                       <tr>
-                        <td colSpan={5} className="px-4 py-8 text-center text-xs text-[var(--ink-3)]">
+                        <td colSpan={6} className="px-4 py-8 text-center text-xs text-[var(--ink-3)]">
                           正在加载节点池列表…
                         </td>
                       </tr>
-                    ) : nodes.length === 0 ? (
+                    ) : displayedNodes.length === 0 ? (
                       <tr>
-                        <td colSpan={5} className="px-4 py-8 text-center text-xs text-[var(--ink-3)]">
+                        <td colSpan={6} className="px-4 py-8 text-center text-xs text-[var(--ink-3)]">
                           当前筛选条件下无匹配节点
                         </td>
                       </tr>
                     ) : (
-                      nodes.map((node) => (
+                      displayedNodes.map((node) => (
                         <tr key={node.name} className="hover:bg-[var(--surface-2)]/40">
-                          <td className="px-4 py-2.5">
-                            <div className="font-mono-code font-semibold text-[var(--ink)]">{node.name}</div>
+                          <td className="px-3 py-2.5">
+                            <input
+                              type="checkbox"
+                              aria-label={`选择节点 ${node.name}`}
+                              checked={selectedNodeNames.has(node.name)}
+                              onChange={(e) => {
+                                setSelectedNodeNames((prev) => {
+                                  const next = new Set(prev);
+                                  if (e.target.checked) next.add(node.name);
+                                  else next.delete(node.name);
+                                  return next;
+                                });
+                              }}
+                              className="h-3.5 w-3.5 rounded border-[var(--line-2)] accent-[var(--accent)]"
+                            />
+                          </td>
+                          <td className="px-3 py-2.5">
+                            <button
+                              type="button"
+                              onClick={() => setInspectedNode(node)}
+                              className="font-mono-code text-left font-semibold text-[var(--ink)] hover:text-[var(--accent)] hover:underline"
+                            >
+                              {node.name}
+                            </button>
                             {node.vendor_name ? (
                               <div className="max-w-[260px] truncate text-[11px] text-[var(--ink-3)]">
                                 {node.vendor_name}
@@ -1272,9 +1809,12 @@ const IpPoolContent: React.FC<IpPoolContentProps> = ({
                             ) : null}
                           </td>
                           <td className="px-3 py-2.5">
-                            <div className="flex items-center gap-1.5">
+                            <div className="flex flex-wrap items-center gap-1.5">
                               <Tag tone="neutral" label={node.region.toUpperCase()} />
                               <Tag tone="accent" label={node.source} />
+                              {node.egress_type === "residential" ? (
+                                <Tag tone="emerald" label="家宽" />
+                              ) : null}
                             </div>
                           </td>
                           <td className="px-3 py-2.5">
@@ -1290,29 +1830,38 @@ const IpPoolContent: React.FC<IpPoolContentProps> = ({
                             <div className="text-[var(--ink-3)]">{node.exit_ip || "—"}</div>
                           </td>
                           <td className="px-4 py-2.5 text-right">
-                            <div className="inline-flex items-center gap-1 rounded-xl border border-[var(--line)] bg-[var(--paper)] p-0.5">
-                              {(["allow", "auto", "deny"] as const).map((opt) => {
-                                const active = node.share_policy === opt;
-                                return (
-                                  <button
-                                    key={opt}
-                                    type="button"
-                                    disabled={!canManage || updatingNode === node.name}
-                                    onClick={() => void applySharePolicy(node.name, opt)}
-                                    className={`rounded-lg px-2 py-1 text-[11px] font-semibold transition-colors disabled:opacity-50 ${
-                                      active
-                                        ? opt === "allow"
-                                          ? "bg-[var(--ok)] text-white"
-                                          : opt === "deny"
-                                            ? "bg-[var(--bad)] text-white"
-                                            : "bg-[var(--accent)] text-[var(--accent-fg)]"
-                                        : "text-[var(--ink-2)] hover:text-[var(--ink)]"
-                                    }`}
-                                  >
-                                    {opt === "allow" ? "放行" : opt === "deny" ? "屏蔽" : "自动"}
-                                  </button>
-                                );
-                              })}
+                            <div className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => setInspectedNode(node)}
+                                className="rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2 py-1 text-[11px] font-medium text-[var(--ink-2)] hover:text-[var(--ink)]"
+                              >
+                                详情
+                              </button>
+                              <div className="inline-flex items-center gap-1 rounded-xl border border-[var(--line)] bg-[var(--paper)] p-0.5">
+                                {(["allow", "auto", "deny"] as const).map((opt) => {
+                                  const active = node.share_policy === opt;
+                                  return (
+                                    <button
+                                      key={opt}
+                                      type="button"
+                                      disabled={!canManage || updatingNode === node.name}
+                                      onClick={() => void applySharePolicy(node.name, opt)}
+                                      className={`rounded-lg px-2 py-1 text-[11px] font-semibold transition-colors disabled:opacity-50 ${
+                                        active
+                                          ? opt === "allow"
+                                            ? "bg-[var(--ok)] text-[var(--ok-fg)]"
+                                            : opt === "deny"
+                                              ? "bg-[var(--bad)] text-[var(--bad-fg)]"
+                                              : "bg-[var(--accent)] text-[var(--accent-fg)]"
+                                          : "text-[var(--ink-2)] hover:text-[var(--ink)]"
+                                      }`}
+                                    >
+                                      {opt === "allow" ? "放行" : opt === "deny" ? "屏蔽" : "自动"}
+                                    </button>
+                                  );
+                                })}
+                              </div>
                             </div>
                           </td>
                         </tr>
@@ -1322,7 +1871,9 @@ const IpPoolContent: React.FC<IpPoolContentProps> = ({
                 </table>
               </div>
               <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--line)] px-4 py-3">
-                <span className="text-xs text-[var(--ink-3)]">共 {nodesTotal} 条节点记录</span>
+                <span className="text-xs text-[var(--ink-3)]">
+                  共 {residentialOnly ? displayedNodes.length : nodesTotal} 条节点记录
+                </span>
                 <Pagination
                   page={nodesPage}
                   pageCount={nodesTotalPages}
@@ -1335,98 +1886,338 @@ const IpPoolContent: React.FC<IpPoolContentProps> = ({
 
         {/* SECTION 5: DIAGNOSTICS & HEALTH EVENTS */}
         {section === "diagnostics" ? (
-          <div className="space-y-4">
-            <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
-              <div className="rounded-2xl border border-[var(--line)] bg-[var(--surface)] mc-glass p-4">
-                <p className="text-xs font-semibold text-[var(--ink)]">Backbone 入口与对账</p>
-                <div className="mt-2 space-y-1 text-xs text-[var(--ink-2)]">
-                  <div>
-                    已发布入口：{summary?.backbone.entries_published || 0} /{" "}
-                    {summary?.backbone.entries_total || 0}
+          (() => {
+            const outbox = overview.local?.usage_outbox;
+            const outboxEnabled = Boolean(outbox?.enabled);
+            const outboxPending = Number(outbox?.pending ?? outbox?.pending_events ?? 0);
+            const outboxQuarantined = Number(
+              outbox?.quarantined ?? outbox?.failed_events ?? 0
+            );
+            const uptimeS = overview.local?.uptime_s;
+            const uptimeHours = uptimeS !== undefined ? uptimeS / 3600 : null;
+            const cutoverPct =
+              uptimeHours !== null ? Math.min(100, (uptimeHours / 48) * 100) : 0;
+            const reconcile = summary?.backbone.reconcile;
+            const minDriftBytes =
+              typeof reconcile?.min_drift_bytes === "number" &&
+              Number.isFinite(reconcile.min_drift_bytes)
+                ? Math.max(0, Math.floor(reconcile.min_drift_bytes))
+                : null;
+            const minDriftLabel =
+              minDriftBytes !== null
+                ? minDriftBytes >= 1024
+                  ? `${minDriftBytes % 1024 === 0 ? minDriftBytes / 1024 : (minDriftBytes / 1024).toFixed(1)} KiB`
+                  : `${minDriftBytes} B`
+                : null;
+            const belowNoiseFloor = Boolean(
+              reconcile && minDriftBytes !== null && Math.abs(reconcile.drift_bytes) < minDriftBytes
+            );
+            const reconcileAlert = Boolean(reconcile?.alert) && !belowNoiseFloor;
+            const cutoverReady =
+              outboxEnabled &&
+              outboxPending === 0 &&
+              outboxQuarantined === 0 &&
+              !reconcileAlert &&
+              (uptimeS ?? 0) >= 48 * 3600;
+
+            return (
+              <div className="space-y-4">
+                {/* Phase 2 Outbox Cutover Readiness Board */}
+                <section
+                  data-outbox-cutover-board
+                  className="rounded-2xl border border-[var(--line)] bg-[var(--surface)] mc-glass p-4 shadow-[var(--shadow)] space-y-3"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-sm font-semibold text-[var(--ink)]">
+                        Phase 2 Outbox 切桥就绪看板
+                      </h3>
+                      <p className="mt-0.5 text-[11px] text-[var(--ink-2)]">
+                        要求：Outbox 已开启、pending=0、quarantined=0、无对账异常且连续运行 ≥ 48.0h
+                      </p>
+                    </div>
+                    <Tag
+                      tone={cutoverReady ? "emerald" : "amber"}
+                      label={cutoverReady ? "满足切桥门禁" : "观察窗口中"}
+                    />
                   </div>
-                  <div>延迟矩阵对：{summary?.backbone.latency_pairs || 0}</div>
-                  {summary?.backbone.reconcile ? (
-                    <>
-                      <div>对账周期：{summary.backbone.reconcile.date_utc || "—"}</div>
-                      <div>
-                        Ingress / Exit：{fmtBytes(summary.backbone.reconcile.ingress_total_bytes)} /{" "}
-                        {fmtBytes(summary.backbone.reconcile.exit_total_bytes)}
+
+                  <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 text-xs">
+                    <div className="rounded-xl border border-[var(--line)] bg-[var(--paper)]/60 p-3">
+                      <span className="block text-[11px] text-[var(--ink-3)]">Outbox 双写开关</span>
+                      <span className="mt-1 inline-block font-semibold text-[var(--ink)]">
+                        {outboxEnabled ? "已开启 (enabled)" : "未开启"}
+                      </span>
+                    </div>
+                    <div className="rounded-xl border border-[var(--line)] bg-[var(--paper)]/60 p-3">
+                      <span className="block text-[11px] text-[var(--ink-3)]">待投递 / 隔离批次</span>
+                      <span className="tabular mt-1 inline-block font-semibold text-[var(--ink)]">
+                        pending={outboxPending} · quarantined={outboxQuarantined}
+                      </span>
+                    </div>
+                    <div className="rounded-xl border border-[var(--line)] bg-[var(--paper)]/60 p-3">
+                      <span className="block text-[11px] text-[var(--ink-3)]">48h 连续运行窗口</span>
+                      <span className="tabular mt-1 inline-block font-semibold text-[var(--ink)]">
+                        {uptimeHours !== null ? `${uptimeHours.toFixed(1)}h / 48.0h` : "— / 48.0h"}
+                      </span>
+                      <div className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-[var(--sunken)]">
+                        <div
+                          className={`h-full rounded-full ${
+                            cutoverPct >= 100 ? "bg-[var(--ok)]" : "bg-[var(--accent)]"
+                          }`}
+                          style={{ width: `${cutoverPct.toFixed(1)}%` }}
+                        />
                       </div>
-                    </>
-                  ) : (
-                    <div>暂未产生日度对账样本</div>
-                  )}
-                </div>
-              </div>
+                    </div>
+                    <div className="rounded-xl border border-[var(--line)] bg-[var(--paper)]/60 p-3">
+                      <span className="block text-[11px] text-[var(--ink-3)]">Backbone 日度对账</span>
+                      <span className="mt-1 inline-block font-semibold text-[var(--ink)]">
+                        {reconcile
+                          ? `${reconcileAlert ? "告警" : "正常"} · ${(reconcile.drift_ratio * 100).toFixed(2)}%`
+                          : "暂无对账样本"}
+                      </span>
+                      {minDriftLabel ? (
+                        <span className="mt-0.5 block text-[10px] text-[var(--ink-3)]">
+                          噪底门槛 &gt;= {minDriftLabel}
+                        </span>
+                      ) : null}
+                    </div>
+                  </div>
+                </section>
 
-              <div className="rounded-2xl border border-[var(--line)] bg-[var(--surface)] mc-glass p-4">
-                <p className="text-xs font-semibold text-[var(--ink)]">本地 Clash pool_feed 状态</p>
-                <div className="mt-2 space-y-1 text-xs text-[var(--ink-2)]">
-                  <div>缓存状态：{String(overview.local?.pool_feed?.status || "unknown")}</div>
-                  <div>已载入节点：{Number(overview.local?.pool_feed?.count || 0)}</div>
-                  <div>契约版本：{String(overview.local?.pool_feed?.contract || "—")}</div>
-                </div>
-              </div>
+                <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+                  <div className="rounded-2xl border border-[var(--line)] bg-[var(--surface)] mc-glass p-4">
+                    <p className="text-xs font-semibold text-[var(--ink)]">Backbone 入口与对账</p>
+                    <div className="mt-2 space-y-1 text-xs text-[var(--ink-2)]">
+                      <div>
+                        已发布入口：{summary?.backbone.entries_published || 0} /{" "}
+                        {summary?.backbone.entries_total || 0}
+                      </div>
+                      <div>延迟矩阵对：{summary?.backbone.latency_pairs || 0}</div>
+                      {reconcile ? (
+                        <>
+                          <div>对账周期：{reconcile.date_utc || "—"}</div>
+                          <div>
+                            Ingress / Exit：{fmtBytes(reconcile.ingress_total_bytes)} /{" "}
+                            {fmtBytes(reconcile.exit_total_bytes)} (漂移 {reconcile.drift_bytes} B)
+                          </div>
+                          {minDriftLabel ? (
+                            <div>噪底门槛：&gt;= {minDriftLabel} ({minDriftBytes} B)</div>
+                          ) : null}
+                        </>
+                      ) : (
+                        <div>暂未产生日度对账样本</div>
+                      )}
+                    </div>
+                  </div>
 
-              <div className="rounded-2xl border border-[var(--line)] bg-[var(--surface)] mc-glass p-4">
-                <p className="text-xs font-semibold text-[var(--ink)]">Usage Outbox 双写桥状态</p>
-                <div className="mt-2 space-y-1 text-xs text-[var(--ink-2)]">
-                  <div>待发送事件：{Number(overview.local?.usage_outbox?.pending_events || 0)}</div>
-                  <div>累计已冲刷：{Number(overview.local?.usage_outbox?.sent_events || 0)}</div>
-                  <div>累计失败：{Number(overview.local?.usage_outbox?.failed_events || 0)}</div>
-                </div>
-              </div>
-            </div>
+                  <div className="rounded-2xl border border-[var(--line)] bg-[var(--surface)] mc-glass p-4">
+                    <p className="text-xs font-semibold text-[var(--ink)]">本地 Clash pool_feed 状态</p>
+                    <div className="mt-2 space-y-1 text-xs text-[var(--ink-2)]">
+                      <div>缓存状态：{String(overview.local?.pool_feed?.status || "unknown")}</div>
+                      <div>已载入节点：{Number(overview.local?.pool_feed?.count || 0)}</div>
+                      <div>契约版本：{String(overview.local?.pool_feed?.contract || "—")}</div>
+                    </div>
+                  </div>
 
-            <div className="overflow-hidden rounded-2xl border border-[var(--line)] bg-[var(--surface)] mc-glass shadow-[var(--shadow)]">
-              <header className="flex items-center justify-between border-b border-[var(--line)] px-4 py-3">
-                <h3 className="text-xs font-semibold text-[var(--ink)]">最近健康事件流 (health-events.v1)</h3>
-                <span className="text-[11px] text-[var(--ink-3)]">
-                  缓冲 {summary?.health_events.buffered || 0} / {summary?.health_events.capacity || 500}
-                </span>
-              </header>
-              <div className="overflow-x-auto">
-                <table className="w-full min-w-[600px] border-collapse text-left text-xs">
-                  <thead>
-                    <tr className="border-b border-[var(--line)] bg-[var(--surface-2)]/60 text-[11px] font-semibold text-[var(--ink-2)]">
-                      <th className="px-4 py-2">时间</th>
-                      <th className="px-3 py-2">来源</th>
-                      <th className="px-3 py-2">节点</th>
-                      <th className="px-3 py-2">状态 → Share 映射</th>
-                      <th className="px-3 py-2">延迟</th>
-                      <th className="px-4 py-2">原因</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-[var(--line)]/60">
-                    {(summary?.health_events.recent || []).length === 0 ? (
-                      <tr>
-                        <td colSpan={6} className="px-4 py-6 text-center text-xs text-[var(--ink-3)]">
-                          暂无健康事件记录
-                        </td>
-                      </tr>
-                    ) : (
-                      (summary?.health_events.recent || []).map((ev, idx) => (
-                        <tr key={`${ev.name}-${ev.at}-${idx}`}>
-                          <td className="px-4 py-2 font-mono-code text-[11px] text-[var(--ink-3)]">{ev.at}</td>
-                          <td className="px-3 py-2">
-                            <Tag tone="neutral" label={ev.source} />
-                          </td>
-                          <td className="px-3 py-2 font-mono-code font-medium text-[var(--ink)]">{ev.name}</td>
-                          <td className="px-3 py-2">
-                            <Tag tone={statusTone(ev.share_status)} label={`${ev.status} → ${ev.share_status}`} />
-                          </td>
-                          <td className="px-3 py-2 tabular text-[var(--ink-2)]">
-                            {ev.latency_ms != null ? `${Math.round(ev.latency_ms)} ms` : "—"}
-                          </td>
-                          <td className="px-4 py-2 text-[var(--ink-2)]">{ev.reason || "—"}</td>
+                  <div className="rounded-2xl border border-[var(--line)] bg-[var(--surface)] mc-glass p-4">
+                    <p className="text-xs font-semibold text-[var(--ink)]">Usage Outbox 双写明细</p>
+                    <div className="mt-2 space-y-1 text-xs text-[var(--ink-2)]">
+                      <div>待发送批次：{outboxPending}</div>
+                      <div>隔离坏批次：{outboxQuarantined}</div>
+                      <div>累计已冲刷：{Number(outbox?.sent_events || 0)}</div>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Active Quarantines Panel */}
+                <section
+                  data-quarantines-panel
+                  className="overflow-hidden rounded-2xl border border-[var(--line)] bg-[var(--surface)] mc-glass shadow-[var(--shadow)]"
+                >
+                  <header className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line)] px-4 py-3">
+                    <div className="flex items-center gap-2">
+                      <h3 className="text-xs font-semibold text-[var(--ink)]">
+                        服务级封禁隔离 (Active Quarantines)
+                      </h3>
+                      <Tag
+                        tone={(quarantines?.total_active || 0) > 0 ? "amber" : "emerald"}
+                        label={`活跃 ${quarantines?.total_active ?? summary?.quarantines.active_nodes ?? 0}`}
+                      />
+                      {quarantines ? (
+                        <span className="text-[11px] text-[var(--ink-3)]">
+                          历史已解除/过期 {quarantines.history.length} 条
+                        </span>
+                      ) : null}
+                    </div>
+                    <button
+                      type="button"
+                      disabled={quarantinesLoading}
+                      onClick={() => void loadQuarantines()}
+                      className="inline-flex items-center gap-1 rounded-xl border border-[var(--line)] bg-[var(--paper)] px-2.5 py-1 text-[11px] font-semibold text-[var(--ink)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+                    >
+                      <UiIcon name={quarantinesLoading ? "loader" : "refresh"} size={11} />
+                      刷新隔离列表
+                    </button>
+                  </header>
+
+                  {quarantinesError ? (
+                    <div className="p-3">
+                      <AlertBanner tone="warning" title="获取隔离记录失败" description={quarantinesError} />
+                    </div>
+                  ) : null}
+
+                  <div className="overflow-x-auto">
+                    <table className="w-full min-w-[640px] border-collapse text-left text-xs">
+                      <thead>
+                        <tr className="border-b border-[var(--line)] bg-[var(--surface-2)]/60 text-[11px] font-semibold text-[var(--ink-2)]">
+                          <th className="px-4 py-2">业务线 (service)</th>
+                          <th className="px-3 py-2">隔离节点</th>
+                          <th className="px-3 py-2">出口 IP / ISP</th>
+                          <th className="px-3 py-2">封禁原因</th>
+                          <th className="px-3 py-2">隔离截止</th>
+                          <th className="px-4 py-2 text-right">操作</th>
                         </tr>
-                      ))
-                    )}
-                  </tbody>
-                </table>
+                      </thead>
+                      <tbody className="divide-y divide-[var(--line)]/60">
+                        {quarantinesLoading && !quarantines ? (
+                          <tr>
+                            <td colSpan={6} className="px-4 py-6 text-center text-xs text-[var(--ink-3)]">
+                              正在加载隔离记录…
+                            </td>
+                          </tr>
+                        ) : (quarantines?.active || []).length === 0 ? (
+                          <tr>
+                            <td colSpan={6} className="px-4 py-6 text-center text-xs text-[var(--ink-3)]">
+                              当前无活跃服务级封禁隔离节点
+                            </td>
+                          </tr>
+                        ) : (
+                          (quarantines?.active || []).map((rec) => (
+                            <tr key={rec.ban_id || `${rec.service}-${rec.node_name}`}>
+                              <td className="px-4 py-2">
+                                <Tag tone="accent" label={rec.service} />
+                              </td>
+                              <td className="px-3 py-2 font-mono-code font-medium text-[var(--ink)]">
+                                {rec.node_name}
+                              </td>
+                              <td className="px-3 py-2 font-mono-code text-[11px] text-[var(--ink-2)]">
+                                {rec.exit_ip || "—"} {rec.isp ? `(${rec.isp})` : ""}
+                              </td>
+                              <td className="px-3 py-2 text-[var(--ink-2)]">{rec.reason}</td>
+                              <td className="px-3 py-2 font-mono-code text-[11px] text-[var(--ink-3)]">
+                                {rec.quarantined_until || "—"}
+                              </td>
+                              <td className="px-4 py-2 text-right">
+                                <button
+                                  type="button"
+                                  disabled={!canManage}
+                                  onClick={() =>
+                                    setPendingConfirm({
+                                      title: `解除隔离 · ${rec.node_name}`,
+                                      description: `确定提前解除业务线「${rec.service}」对节点「${rec.node_name}」的封禁隔离吗？`,
+                                      confirmText: "确认解除",
+                                      tone: "warning",
+                                      run: async () => {
+                                        await handleReleaseQuarantine(rec);
+                                      },
+                                    })
+                                  }
+                                  className="rounded-lg border border-[var(--line-2)] bg-[var(--surface)] px-2.5 py-1 text-[11px] font-semibold text-[var(--warn)] hover:bg-[var(--warn-wash)] disabled:opacity-50"
+                                >
+                                  解除隔离
+                                </button>
+                              </td>
+                            </tr>
+                          ))
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </section>
+
+                <div className="overflow-hidden rounded-2xl border border-[var(--line)] bg-[var(--surface)] mc-glass shadow-[var(--shadow)]">
+                  <header className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line)] px-4 py-3">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h3 className="text-xs font-semibold text-[var(--ink)]">
+                        最近健康事件流 (health-events.v1)
+                      </h3>
+                      <div className="flex items-center gap-1" role="group" aria-label="按来源筛选健康事件">
+                        {(
+                          [
+                            { id: "", label: "全部" },
+                            { id: "pool", label: "pool" },
+                            { id: "share", label: "share" },
+                            { id: "entry", label: "entry" },
+                          ] as const
+                        ).map((pill) => {
+                          const active = eventSourceFilter === pill.id;
+                          return (
+                            <button
+                              key={pill.id || "all"}
+                              type="button"
+                              aria-pressed={active}
+                              onClick={() => setEventSourceFilter(pill.id)}
+                              className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold transition-colors ${
+                                active
+                                  ? "bg-[var(--accent)] text-[var(--accent-fg)]"
+                                  : "border border-[var(--line)] bg-[var(--paper)] text-[var(--ink-2)] hover:text-[var(--ink)]"
+                              }`}
+                            >
+                              {pill.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                    <span className="text-[11px] text-[var(--ink-3)]">
+                      缓冲 {summary?.health_events.buffered || 0} / {summary?.health_events.capacity || 500}
+                    </span>
+                  </header>
+                  <div className="overflow-x-auto">
+                    <table className="w-full min-w-[600px] border-collapse text-left text-xs">
+                      <thead>
+                        <tr className="border-b border-[var(--line)] bg-[var(--surface-2)]/60 text-[11px] font-semibold text-[var(--ink-2)]">
+                          <th className="px-4 py-2">时间</th>
+                          <th className="px-3 py-2">来源</th>
+                          <th className="px-3 py-2">节点</th>
+                          <th className="px-3 py-2">状态 → Share 映射</th>
+                          <th className="px-3 py-2">延迟</th>
+                          <th className="px-4 py-2">原因</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[var(--line)]/60">
+                        {filteredHealthEvents.length === 0 ? (
+                          <tr>
+                            <td colSpan={6} className="px-4 py-6 text-center text-xs text-[var(--ink-3)]">
+                              暂无健康事件记录
+                            </td>
+                          </tr>
+                        ) : (
+                          filteredHealthEvents.map((ev, idx) => (
+                            <tr key={`${ev.name}-${ev.at}-${idx}`}>
+                              <td className="px-4 py-2 font-mono-code text-[11px] text-[var(--ink-3)]">{ev.at}</td>
+                              <td className="px-3 py-2">
+                                <Tag tone="neutral" label={ev.source} />
+                              </td>
+                              <td className="px-3 py-2 font-mono-code font-medium text-[var(--ink)]">{ev.name}</td>
+                              <td className="px-3 py-2">
+                                <Tag tone={statusTone(ev.share_status)} label={`${ev.status} → ${ev.share_status}`} />
+                              </td>
+                              <td className="px-3 py-2 tabular text-[var(--ink-2)]">
+                                {ev.latency_ms != null ? `${Math.round(ev.latency_ms)} ms` : "—"}
+                              </td>
+                              <td className="px-4 py-2 text-[var(--ink-2)]">{ev.reason || "—"}</td>
+                            </tr>
+                          ))
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
               </div>
-            </div>
-          </div>
+            );
+          })()
         ) : null}
       </div>
 
@@ -1445,6 +2236,30 @@ const IpPoolContent: React.FC<IpPoolContentProps> = ({
         busy={mutating}
         onClose={() => setEditingSource(null)}
         onSave={handleEditSave}
+      />
+
+      <HygieneDrawer
+        isOpen={hygieneOpen}
+        canManage={canManage}
+        onClose={() => setHygieneOpen(false)}
+        onRunHygiene={handleRunHygiene}
+        onExecuted={async (rep) => {
+          pushToast(
+            `已安全软停用 ${rep.disabled_count ?? rep.disabled_slots?.length ?? 0} 个死源`,
+            "success"
+          );
+          await refreshOverview();
+        }}
+      />
+
+      <NodeInspectorDrawer
+        node={inspectedNode}
+        canManage={canManage}
+        updatingPolicy={Boolean(inspectedNode && updatingNode === inspectedNode.name)}
+        onClose={() => setInspectedNode(null)}
+        onSharePolicy={applySharePolicy}
+        onProbeNode={handleProbeSingleNode}
+        onResetCircuit={handleResetNodeCircuit}
       />
 
       <ConfirmDialog

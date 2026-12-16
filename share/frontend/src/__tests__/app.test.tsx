@@ -1244,9 +1244,17 @@ describe("1. All 10 Pages Render Cleanly & Interactive Flows", () => {
       ],
     };
 
-    it("renders banners, flush StatusCountTabs & search, clean .table-wrap rows, Manage SideDrawer with password masking + ConfirmDialog, and Create User drawer", async () => {
+    it("renders banners, flush StatusCountTabs & search, clean .table-wrap rows, Manage SideDrawer with password masking + ConfirmDialog, IP-Pool shortcut, and Create User drawer", async () => {
       const user = userEvent.setup();
+      const assignSpy = vi.fn();
+      vi.stubGlobal("location", { ...window.location, assign: assignSpy });
       render(<App bootstrap={adminData} />);
+
+      const pageHeader = document.querySelector("[data-page-header]") as HTMLElement;
+      const ipPoolShortcut = within(pageHeader).getByRole("button", { name: "IP-Pool 运维台" });
+      expect(ipPoolShortcut).toBeInTheDocument();
+      await user.click(ipPoolShortcut);
+      expect(assignSpy).toHaveBeenCalledWith("/ippool");
 
       // Warning banners
       expect(screen.getAllByText("7 天内到期").length).toBeGreaterThanOrEqual(1);
@@ -1300,8 +1308,10 @@ describe("1. All 10 Pages Render Cleanly & Interactive Flows", () => {
       await user.click(within(manageDrawer).getByRole("button", { name: "关闭抽屉" }));
       expect(screen.queryByRole("dialog", { name: "管理账号 · alice" })).not.toBeInTheDocument();
 
-      // Clicking + 新建用户 opens Create User SideDrawer
-      await user.click(screen.getByRole("button", { name: "+ 新建用户" }));
+      // Clicking 新建用户 opens Create User SideDrawer (PageHeader already renders plus icon, no duplicate "+ ")
+      const createBtn = within(pageHeader).getByRole("button", { name: "新建用户" });
+      expect(createBtn).toHaveTextContent(/^新建用户$/);
+      await user.click(createBtn);
       const createDrawer = screen.getByRole("dialog", { name: "新建用户" });
       expect(createDrawer).toBeInTheDocument();
       expect(createDrawer.querySelector('form[method="post"][action="/admin/users"]')).toBeInTheDocument();

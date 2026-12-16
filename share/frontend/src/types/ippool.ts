@@ -10,6 +10,19 @@ export interface PoolHealthEventRecord {
   reason?: string;
 }
 
+export interface ExportSelectedNode {
+  name: string;
+  region: string;
+  status: string;
+  share_status?: string;
+  quality_score: number;
+  latency_ms?: number | null;
+  egress_type?: string;
+  tier?: string;
+  source?: string;
+  share_policy?: "allow" | "deny" | "auto" | string;
+}
+
 export interface PoolObservabilitySummary {
   generated_at: string;
   contract_version: string;
@@ -30,6 +43,7 @@ export interface PoolObservabilitySummary {
     regions: Record<string, number>;
     share_allow_nodes: string[];
     share_deny_nodes: string[];
+    selected_nodes?: ExportSelectedNode[];
   };
   bindings: {
     total: number;
@@ -50,6 +64,7 @@ export interface PoolObservabilitySummary {
       exit_total_bytes: number;
       drift_bytes: number;
       drift_ratio: number;
+      min_drift_bytes?: number;
       alert: boolean;
     } | null;
   };
@@ -102,6 +117,8 @@ export interface SubscriptionSource {
   notes: string;
   region_override: string;
   fail_streak: number;
+  zero_healthy_streak?: number;
+  last_healthy_at?: string | null;
   slot_count: number;
   live_nodes: {
     total: number;
@@ -144,11 +161,69 @@ export interface SubscriptionRefreshJob {
   id: string;
   target: string;
   trigger: string;
+  slots?: number[] | null;
   status: string;
   return_code: number | null;
   started_at: string;
   finished_at: string | null;
   log_lines: string[];
+}
+
+export interface HygieneCandidate {
+  slot: number;
+  env_key: string;
+  label?: string;
+  url_masked?: string;
+  fail_streak?: number;
+  zero_healthy_streak?: number;
+  healthy_nodes?: number;
+  reasons: string[];
+  action?: string;
+  disabled_reason?: string | null;
+  created_at?: string | null;
+}
+
+export interface HygieneReport {
+  contract_version?: string;
+  dry_run: boolean;
+  evaluated?: number;
+  candidate_count?: number;
+  disabled_count?: number;
+  disabled_slots?: number[];
+  would_disable_slots?: number[];
+  skipped_too_new?: Array<HygieneCandidate | number>;
+  skipped_guardrail?: Array<HygieneCandidate | number>;
+  candidates: HygieneCandidate[];
+  remaining_enabled?: number;
+  checked_at?: string;
+}
+
+export interface QuarantineRecord {
+  ban_id: string;
+  service: string;
+  node_name: string;
+  exit_ip?: string;
+  isp?: string;
+  reason: string;
+  quarantined_until?: string | null;
+  released_at?: string | null;
+  created_at?: string;
+}
+
+export interface QuarantinesPayload {
+  ok: boolean;
+  active: QuarantineRecord[];
+  history: QuarantineRecord[];
+  total_active: number;
+}
+
+export interface SingleProbeResult {
+  node_name: string;
+  success: boolean;
+  exit_ip?: string | null;
+  latency_ms: number;
+  error?: string | null;
+  country_code?: string | null;
 }
 
 export interface SubscriptionJobsPayload {
@@ -168,9 +243,17 @@ export interface PoolAdminOverview {
   subscriptions: SubscriptionRegistryData | null;
   jobs: SubscriptionJobsPayload | null;
   local: {
+    uptime_s?: number;
     pool_feed?: Record<string, unknown>;
     node_pool?: Record<string, unknown>;
-    usage_outbox?: Record<string, unknown>;
+    usage_outbox?: {
+      enabled?: boolean;
+      pending?: number;
+      quarantined?: number;
+      pending_events?: number;
+      sent_events?: number;
+      failed_events?: number;
+    } & Record<string, unknown>;
   };
 }
 

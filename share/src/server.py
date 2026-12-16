@@ -175,6 +175,7 @@ class Handler(SubRoutesMixin, MemberRoutesMixin, AdminRoutesMixin, IpPoolRoutesM
         '/ippool/api/overview': lambda h: h._serve_ippool_overview(),
         '/ippool/api/nodes': lambda h: h._serve_ippool_nodes(),
         '/ippool/api/jobs': lambda h: h._serve_ippool_jobs(),
+        '/ippool/api/quarantines': lambda h: h._serve_ippool_quarantines(),
         '/nodes': lambda h: h._serve_nodes(),
         '/docs': lambda h: h._serve_docs(),
         '/clients': lambda h: h._serve_clients(),
@@ -222,7 +223,7 @@ class Handler(SubRoutesMixin, MemberRoutesMixin, AdminRoutesMixin, IpPoolRoutesM
             limit = (
                 256 * 1024
                 if path == '/ingest/traffic'
-                else (16 * 1024 if path.startswith('/ippool/api/') else 4096)
+                else (64 * 1024 if path.startswith('/ippool/api/') else 4096)
             )
             cl_headers = self.headers.get_all('Content-Length') or []
             if len(cl_headers) > 1:

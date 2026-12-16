@@ -15,6 +15,7 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlencode
 
@@ -123,12 +124,18 @@ def _pool_request(
         return 502, {"error": _redact_error(f"upstream unavailable: {exc}")}
 
 
-def fetch_overview(state: Any, cfg: Optional[PoolAdminConfig] = None) -> Dict[str, Any]:
+def fetch_overview(
+    state: Any,
+    cfg: Optional[PoolAdminConfig] = None,
+    *,
+    uptime_s: Optional[int] = None,
+) -> Dict[str, Any]:
     """Assemble overview telemetry, subscription registry, jobs, and local share sync status."""
     conf = cfg or load_config()
     now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
-    local = {
+    resolved_uptime = uptime_s if uptime_s is not None else getattr(state, "uptime_s", None)
+    local: Dict[str, Any] = {
         "pool_feed": state.pool_feed_status() if hasattr(state, "pool_feed_status") else {},
         "node_pool": state.pool.counts() if hasattr(state, "pool") else {},
         "usage_outbox": (
@@ -137,6 +144,8 @@ def fetch_overview(state: Any, cfg: Optional[PoolAdminConfig] = None) -> Dict[st
             else {}
         ),
     }
+    if resolved_uptime is not None:
+        local["uptime_s"] = max(0, int(resolved_uptime))
 
     summary_code, summary_data = _pool_request(
         conf,
@@ -218,6 +227,7 @@ def fetch_nodes(
     status: str = "",
     policy: str = "",
     source: str = "",
+    preset: str = "",
     page: int = 1,
     page_size: int = 25,
 ) -> Tuple[int, Dict[str, Any]]:
@@ -234,6 +244,7 @@ def fetch_nodes(
     st_norm = (status or "").strip().lower()
     pol_norm = (policy or "").strip().lower()
     src_norm = (source or "").strip().lower()
+    preset_norm = (preset or "").strip().lower()
 
     all_regions: set[str] = set()
     all_sources: set[str] = set()
@@ -247,6 +258,8 @@ def fetch_nodes(
         n_status = str(node.get("status") or "unprobed").lower()
         n_policy = _node_share_policy(tags)
         n_source = _node_source_tag(tags)
+        n_egress = str(node.get("egress_type") or "")
+        n_tier = str(node.get("tier") or "standard")
         all_regions.add(n_reg)
         all_sources.add(n_source)
 
@@ -258,6 +271,11 @@ def fetch_nodes(
             continue
         if src_norm and n_source != src_norm:
             continue
+        if preset_norm == "residential":
+            is_res_tag = any(t.lower() in ("residential", "home", "isp") for t in tags)
+            is_standalone = not bool(re.fullmatch(r"s\d+", n_source))
+            if not (n_egress == "residential" or n_tier == "premium" or is_res_tag or is_standalone):
+                continue
 
         name = str(node.get("name") or "")
         vendor = str(node.get("vendor_name") or "")
@@ -429,15 +447,68 @@ def trigger_refresh(payload: Dict[str, Any], cfg: Optional[PoolAdminConfig] = No
     conf, err = _require_admin_cfg(cfg)
     if err or conf is None:
         return err  # type: ignore[return-value]
+    req_body: Dict[str, Any] = {
+        "target": str(payload.get("target") or "sub"),
+        "trigger": str(payload.get("trigger") or "web_admin"),
+    }
+    raw_slots = payload.get("slots")
+    if raw_slots is not None:
+        if not isinstance(raw_slots, list):
+            return 422, {"error": "slots must be an array of positive integers"}
+        clean_slots: List[int] = []
+        for item in raw_slots:
+            if isinstance(item, bool):
+                return 422, {"error": "slots must contain positive integers"}
+            try:
+                slot_id = int(item)
+            except (TypeError, ValueError):
+                return 422, {"error": "slots must contain positive integers"}
+            if slot_id <= 0:
+                return 422, {"error": "slots must contain positive integers"}
+            if slot_id not in clean_slots:
+                clean_slots.append(slot_id)
+        if clean_slots:
+            req_body["slots"] = sorted(clean_slots)
     return _pool_request(
         conf,
         "POST",
         "/v1/subscriptions/refresh",
         token=conf.admin_token,
-        body={
-            "target": str(payload.get("target") or "sub"),
-            "trigger": str(payload.get("trigger") or "web_admin"),
-        },
+        body=req_body,
+    )
+
+
+def run_subscription_hygiene(
+    payload: Dict[str, Any],
+    cfg: Optional[PoolAdminConfig] = None,
+) -> Tuple[int, Dict[str, Any]]:
+    conf, err = _require_admin_cfg(cfg)
+    if err or conf is None:
+        return err  # type: ignore[return-value]
+    req_body: Dict[str, Any] = {
+        "dry_run": bool(payload.get("dry_run", True)),
+    }
+    for int_key in (
+        "min_fail_streak",
+        "min_zero_healthy_streak",
+        "min_age_hours",
+        "min_remaining_enabled",
+    ):
+        if int_key in payload and payload[int_key] is not None and not isinstance(payload[int_key], bool):
+            try:
+                req_body[int_key] = int(payload[int_key])
+            except (TypeError, ValueError):
+                return 422, {"error": f"{int_key} must be an integer"}
+    for bool_key in ("include_expired", "include_permanent_dead"):
+        if bool_key in payload and payload[bool_key] is not None:
+            req_body[bool_key] = bool(payload[bool_key])
+    return _pool_request(
+        conf,
+        "POST",
+        "/v1/subscriptions/hygiene",
+        token=conf.admin_token,
+        body=req_body,
+        timeout=max(conf.preflight_timeout, 45.0),
     )
 
 
@@ -466,4 +537,147 @@ def set_node_share_policy(name: str, policy: str, cfg: Optional[PoolAdminConfig]
         f"/v1/nodes/{urllib.request.quote(str(name or ''), safe='')}/share-policy",
         token=conf.admin_token,
         body={"policy": str(policy or "").strip().lower()},
+    )
+
+
+def set_nodes_share_policy_batch(
+    items: List[Dict[str, Any]],
+    cfg: Optional[PoolAdminConfig] = None,
+) -> Tuple[int, Dict[str, Any]]:
+    if not isinstance(items, list) or not items:
+        return 422, {"error": "items must be a non-empty list"}
+    if len(items) > 100:
+        return 422, {"error": "batch limit is 100 items"}
+    clean_items: List[Dict[str, str]] = []
+    for raw in items:
+        if not isinstance(raw, dict):
+            return 422, {"error": "each item must be an object"}
+        name = str(raw.get("name") or "").strip()
+        policy = str(raw.get("policy") or "").strip().lower()
+        if not name or policy not in ("allow", "deny", "auto"):
+            return 422, {"error": "each item requires valid name and policy"}
+        clean_items.append({"name": name, "policy": policy})
+    conf, err = _require_admin_cfg(cfg)
+    if err or conf is None:
+        return err  # type: ignore[return-value]
+    return _pool_request(
+        conf,
+        "POST",
+        "/v1/nodes/share-policy/batch",
+        token=conf.admin_token,
+        body={"items": clean_items},
+    )
+
+
+def probe_single_node(name: str, cfg: Optional[PoolAdminConfig] = None) -> Tuple[int, Dict[str, Any]]:
+    clean_name = str(name or "").strip()
+    if not clean_name:
+        return 422, {"error": "node name is required"}
+    conf = cfg or load_config()
+    tok = conf.admin_token or conf.read_token
+    return _pool_request(
+        conf,
+        "POST",
+        f"/v1/probe/test_node?node_name={urllib.request.quote(clean_name, safe='')}",
+        token=tok,
+        body={},
+        timeout=max(float(conf.timeout), 25.0),
+    )
+
+
+def reset_node_circuit(name: str, cfg: Optional[PoolAdminConfig] = None) -> Tuple[int, Dict[str, Any]]:
+    clean_name = str(name or "").strip()
+    if not clean_name:
+        return 422, {"error": "node name is required"}
+    conf, err = _require_admin_cfg(cfg)
+    if err or conf is None:
+        return err  # type: ignore[return-value]
+    return _pool_request(
+        conf,
+        "POST",
+        f"/v1/circuit/reset?node_name={urllib.request.quote(clean_name, safe='')}",
+        token=conf.admin_token,
+        body={},
+    )
+
+
+def _is_future_iso(raw: Any) -> bool:
+    text = str(raw or "").strip()
+    if not text:
+        return False
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if dt.tzinfo is not None:
+        return dt > datetime.now(timezone.utc)
+    return dt > datetime.now()
+
+
+def _sanitize_ban_row(row: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "ban_id": str(row.get("ban_id") or ""),
+        "service": str(row.get("service") or ""),
+        "node_name": str(row.get("node_name") or ""),
+        "exit_ip": str(row.get("exit_ip") or ""),
+        "isp": str(row.get("isp") or ""),
+        "reason": str(row.get("reason") or ""),
+        "quarantined_until": row.get("quarantined_until"),
+        "released_at": row.get("released_at"),
+        "created_at": str(row.get("created_at") or ""),
+    }
+
+
+def fetch_quarantines(service: str = "", cfg: Optional[PoolAdminConfig] = None) -> Tuple[int, Dict[str, Any]]:
+    conf = cfg or load_config()
+    tok = conf.admin_token or conf.read_token
+    params: Dict[str, Any] = {"limit": 100}
+    clean_svc = str(service or "").strip()
+    if clean_svc:
+        params["service"] = clean_svc
+    qs = urlencode(params)
+    code, payload = _pool_request(conf, "GET", f"/v1/feedback/bans?{qs}", token=tok)
+    if code != 200:
+        err_msg = str(payload.get("error") or f"HTTP {code}")
+        if code in (401, 403) and not conf.admin_token and not clean_svc:
+            err_msg = "需配置 SHARE_POOL_ADMIN_TOKEN 或指定 service"
+        return code, {"ok": False, "error": err_msg}
+    raw_rows = payload.get("items") if isinstance(payload.get("items"), list) else []
+    active: List[Dict[str, Any]] = []
+    history: List[Dict[str, Any]] = []
+    for row in raw_rows:
+        if not isinstance(row, dict):
+            continue
+        sanitized = _sanitize_ban_row(row)
+        if not row.get("released_at") and _is_future_iso(row.get("quarantined_until")):
+            active.append(sanitized)
+        else:
+            history.append(sanitized)
+    return 200, {
+        "ok": True,
+        "active": active,
+        "history": history,
+        "total_active": len(active),
+    }
+
+
+def release_quarantine(
+    service: str,
+    node_id: str,
+    cfg: Optional[PoolAdminConfig] = None,
+) -> Tuple[int, Dict[str, Any]]:
+    clean_svc = str(service or "").strip()
+    clean_node = str(node_id or "").strip()
+    if not clean_svc or not clean_node:
+        return 422, {"error": "service and node_id are required"}
+    conf, err = _require_admin_cfg(cfg)
+    if err or conf is None:
+        return err  # type: ignore[return-value]
+    qs = urlencode({"service": clean_svc, "node_id": clean_node})
+    return _pool_request(
+        conf,
+        "POST",
+        f"/v1/feedback/ban/release?{qs}",
+        token=conf.admin_token,
+        body={},
     )

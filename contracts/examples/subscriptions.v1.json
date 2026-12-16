@@ -22,6 +22,8 @@
       "notes": "Primary APAC subscription",
       "region_override": "",
       "fail_streak": 0,
+      "zero_healthy_streak": 0,
+      "last_healthy_at": "2026-12-15T00:00:00Z",
       "slot_count": 48,
       "live_nodes": {
         "total": 48,

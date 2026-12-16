@@ -3127,6 +3127,138 @@ class NodePoolStateTests(unittest.TestCase):
         self.assertEqual(pool.snapshot()['x']['status'], np_.SUSPECT)
 
 
+class NodePoolHealthEventsTests(unittest.TestCase):
+    """Opt-in Share NodePool health event emitter (SHARE_HEALTH_EVENTS_PUSH=1)."""
+
+    def setUp(self):
+        import node_pool as np_
+        self.np = np_
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self._old_env = {
+            k: os.environ.get(k)
+            for k in (
+                'SHARE_HEALTH_EVENTS_PUSH',
+                'SHARE_BACKBONE_API_BASE',
+                'SHARE_POOL_TOKEN',
+                'SHARE_BACKBONE_TOKEN',
+            )
+        }
+        self._old_queue = np_._HEALTH_QUEUE
+        self._old_started = np_._HEALTH_WORKER_STARTED
+
+    def tearDown(self):
+        self.np._HEALTH_QUEUE = self._old_queue
+        self.np._HEALTH_WORKER_STARTED = self._old_started
+        for k, v in self._old_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        self.tmp.cleanup()
+
+    def test_opt_in_default_off_never_enqueues_or_starts_worker(self):
+        os.environ.pop('SHARE_HEALTH_EVENTS_PUSH', None)
+        os.environ.pop('SHARE_BACKBONE_API_BASE', None)
+        self.np._HEALTH_QUEUE = None
+        self.np._HEALTH_WORKER_STARTED = False
+
+        pool = self.np.NodePool(self.root / 'pool.json', self.root / 'dead.json')
+        pool.sync(['n1'], {'n1'}, now=100.0)
+        with __import__('unittest.mock').mock.patch.object(
+            self.np, 'enqueue_health_events', wraps=self.np.enqueue_health_events
+        ) as m_enq:
+            changes = pool.run_round(lambda n: (self.np.OK, 30), now=100.0)
+        self.assertEqual(changes, [('n1', self.np.SUSPECT, self.np.ALIVE)])
+        self.assertEqual(m_enq.call_count, 1)
+        self.assertFalse(self.np._HEALTH_WORKER_STARTED)
+        self.assertIsNone(self.np._HEALTH_QUEUE)
+
+    def test_push_health_events_payload_timeout_chunking_and_error_safety(self):
+        calls = []
+
+        class _FakeResp:
+            def __init__(self, body=b'{"accepted":1}'):
+                self._body = body
+            def read(self, n=-1):
+                return self._body
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        def fake_urlopen(req, timeout=None):
+            calls.append((
+                req.full_url,
+                req.get_method(),
+                dict(req.header_items()),
+                json.loads(req.data.decode('utf-8')),
+                timeout,
+            ))
+            return _FakeResp()
+
+        events = [
+            {'name': f'node-{i}', 'status': 'alive', 'latency_ms': 25.4, 'reason': 'suspect->alive'}
+            for i in range(105)
+        ]
+        ok = self.np._push_health_events(
+            events,
+            api_base='http://127.0.0.1:9100/',
+            token='tok-123',
+            urlopen=fake_urlopen,
+        )
+        self.assertTrue(ok)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0][0], 'http://127.0.0.1:9100/v1/health-events')
+        self.assertEqual(calls[0][1], 'POST')
+        self.assertEqual(calls[0][2].get('Authorization'), 'Bearer tok-123')
+        self.assertEqual(calls[0][4], 2.0)
+        self.assertEqual(len(calls[0][3]['events']), 100)
+        self.assertEqual(len(calls[1][3]['events']), 5)
+        self.assertEqual(calls[0][3]['events'][0]['source'], 'share')
+
+        # Network errors are swallowed safely
+        def broken_urlopen(req, timeout=None):
+            raise urllib.error.URLError('connection refused')
+
+        self.assertFalse(
+            self.np._push_health_events(
+                [{'name': 'n1', 'status': 'dead'}],
+                api_base='http://127.0.0.1:9100',
+                token='tok-123',
+                urlopen=broken_urlopen,
+            )
+        )
+
+    def test_enqueue_respects_bounded_queue_without_blocking(self):
+        import queue as _q
+        os.environ['SHARE_HEALTH_EVENTS_PUSH'] = '1'
+        os.environ['SHARE_BACKBONE_API_BASE'] = 'http://127.0.0.1:9100'
+        os.environ['SHARE_POOL_TOKEN'] = 'pool-tok'
+        # Prevent background thread from draining during bounded-capacity check
+        self.np._HEALTH_QUEUE = _q.Queue(maxsize=200)
+        self.np._HEALTH_WORKER_STARTED = True
+
+        batch = [{'name': f'n-{i}', 'status': 'suspect'} for i in range(250)]
+        added = self.np.enqueue_health_events(batch)
+        self.assertEqual(added, 200)
+        self.assertEqual(self.np._HEALTH_QUEUE.qsize(), 200)
+
+        # run_round triggers enqueue_health_events when transitions occur
+        pool = self.np.NodePool(self.root / 'pool2.json', self.root / 'dead2.json')
+        pool.sync(['n-live'], {'n-live'}, now=200.0)
+        with __import__('unittest.mock').mock.patch.object(
+            self.np, 'enqueue_health_events', return_value=1
+        ) as m_enq:
+            pool.run_round(lambda n: (self.np.OK, 44), now=200.0)
+        m_enq.assert_called_once()
+        sent = m_enq.call_args[0][0]
+        self.assertEqual(sent[0]['name'], 'n-live')
+        self.assertEqual(sent[0]['source'], 'share')
+        self.assertEqual(sent[0]['status'], 'alive')
+        self.assertEqual(sent[0]['latency_ms'], 44.0)
+
+
 class PoolRenderTests(unittest.TestCase):
     """Full-scope render drops pool-dead nodes, prunes group members, keeps
     relay targets, and refuses to gut the subscription."""
@@ -3682,34 +3814,105 @@ class ClientsHttpTests(AccountHarness):
             landing_html,
             r'<link rel="modulepreload" href="/static/ui/app\.js\?v=[0-9a-f]+"',
         )
-        self.assertIn('/static/ui/chunk-page-landing.js', landing_html)
-        self.assertNotIn('/static/ui/chunk-page-admin.js', landing_html)
+        m_landing_chunk = re.search(
+            r'href="/static/ui/(chunk-page-landing-[0-9a-f]{8}\.js)"',
+            landing_html,
+        )
+        self.assertIsNotNone(m_landing_chunk, landing_html)
+        self.assertRegex(
+            landing_html,
+            r'/static/ui/chunk-clash-globe-[0-9a-f]{8}\.js',
+        )
+        self.assertNotIn('/static/ui/chunk-page-admin', landing_html)
+        self.assertNotIn('/static/ui/chunk-page-ippool', landing_html)
 
+        _, _, login_raw = self._req('/login')
+        login_html = login_raw.decode('utf-8')
+        self.assertRegex(login_html, r'/static/ui/chunk-page-login-[0-9a-f]{8}\.js')
+        self.assertNotIn('chunk-clash-globe', login_html)
+        self.assertNotIn('chunk-page-landing', login_html)
+        self.assertNotIn('chunk-page-admin', login_html)
+        self.assertNotIn('chunk-page-ippool', login_html)
+
+        ck, _ = self._login()
+        _, _, dash_raw = self._req('/dashboard', headers=self._auth(ck))
+        dash_html = dash_raw.decode('utf-8')
+        self.assertRegex(dash_html, r'/static/ui/chunk-page-dashboard-[0-9a-f]{8}\.js')
+        self.assertNotIn('chunk-clash-globe', dash_html)
+        self.assertNotIn('chunk-page-ippool', dash_html)
+        self.assertNotIn('chunk-page-admin', dash_html)
+
+        landing_chunk_file = m_landing_chunk.group(1)
         ch_status, ch_headers, ch_body = self._req(
-            '/static/ui/chunk-page-landing.js',
+            f'/static/ui/{landing_chunk_file}',
             headers={'Accept-Encoding': 'gzip, deflate'},
         )
         self.assertEqual(ch_status, 200)
-        self.assertEqual(ch_headers.get('Cache-Control'), 'private, no-cache')
+        self.assertEqual(ch_headers.get('Cache-Control'), 'public, max-age=31536000, immutable')
         self.assertEqual(ch_headers.get('Content-Encoding'), 'gzip')
         self.assertEqual(ch_headers.get('Vary'), 'Accept-Encoding')
         ch_etag = ch_headers.get('ETag') or ''
         self.assertTrue(ch_etag)
         ch304_status, _, ch304_body = self._req(
-            '/static/ui/chunk-page-landing.js',
+            f'/static/ui/{landing_chunk_file}',
             headers={'If-None-Match': ch_etag},
         )
         self.assertEqual(ch304_status, 304)
         self.assertEqual(ch304_body, b'')
 
+        # Unversioned app.js must stay private, no-cache
+        raw_js_status, raw_js_headers, _ = self._req('/static/ui/app.js')
+        self.assertEqual(raw_js_status, 200)
+        self.assertEqual(raw_js_headers.get('Cache-Control'), 'private, no-cache')
+
         for bad_path in (
             '/static/ui/../server.py',
+            '/static/ui/manifest.json',
             '/static/ui/unknown.js',
             '/static/ui/bad_chunk.js',
             '/static/ui/../../etc/passwd',
         ):
             b_status, _, _ = self._req(bad_path)
             self.assertEqual(b_status, 404, bad_path)
+
+    def test_preload_links_manifest_and_synthetic_fallbacks(self):
+        from ui import shell as ui_shell
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            old_dir = ui_shell._STATIC_UI_DIR
+            old_cache = ui_shell._MANIFEST_CACHE
+            try:
+                ui_shell._STATIC_UI_DIR = d
+                ui_shell._MANIFEST_CACHE = None
+
+                # 1) Synthetic unhashed fallback (no manifest.json)
+                for fn in (
+                    'chunk-vendor-react.js',
+                    'chunk-app-shared.js',
+                    'chunk-ambient-backdrop.js',
+                    'chunk-clash-globe.js',
+                    'chunk-page-landing.js',
+                    'chunk-page-ippool.js',
+                ):
+                    (d / fn).write_text('// stub\n', encoding='utf-8')
+                links_land = ui_shell._page_preload_links({'page': 'landing'})
+                self.assertIn('/static/ui/chunk-clash-globe.js', links_land)
+                self.assertIn('/static/ui/chunk-page-landing.js', links_land)
+                self.assertNotIn('chunk-page-ippool', links_land)
+
+                links_dash = ui_shell._page_preload_links({'page': 'dashboard'})
+                self.assertNotIn('chunk-clash-globe', links_dash)
+                self.assertNotIn('chunk-page-ippool', links_dash)
+
+                # 2) Glob hashed fallback (hashed files present without manifest.json)
+                (d / 'chunk-page-login-1122aabb.js').write_text('// hashed\n', encoding='utf-8')
+                links_login = ui_shell._page_preload_links({'page': 'login'})
+                self.assertIn('/static/ui/chunk-page-login-1122aabb.js', links_login)
+                self.assertNotIn('chunk-clash-globe', links_login)
+            finally:
+                ui_shell._STATIC_UI_DIR = old_dir
+                ui_shell._MANIFEST_CACHE = old_cache
 
     def test_health_reports_clients_mirror(self):
         status, _, body = self._req('/health')

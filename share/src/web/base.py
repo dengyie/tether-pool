@@ -37,6 +37,7 @@ _TOKEN_IN_PATH = re.compile(r'(/(?:sub|info)/)([^?\s]+)')
 
 _STATIC_UI_DIR = Path(__file__).resolve().parent.parent / 'ui' / 'static'
 _STATIC_UI_FILE_RE = re.compile(r'^[a-z0-9][a-z0-9-]*\.(js|css)$')
+_STATIC_UI_HASHED_CHUNK_RE = re.compile(r'^chunk-[a-z0-9-]+-[0-9a-f]{8}\.js$')
 _STATIC_EXT_TYPES = {
     'js': 'application/javascript; charset=utf-8',
     'css': 'text/css; charset=utf-8',
@@ -283,8 +284,12 @@ class BaseShareHandler(BaseHTTPRequestHandler):
             self._send(404, b'{"error":"not found"}')
             return
         raw, gz, etag = loaded
+        is_immutable = (
+            'v=' in urlsplit(self.path).query
+            or bool(_STATIC_UI_HASHED_CHUNK_RE.match(filename or ''))
+        )
         cache = ('public, max-age=31536000, immutable'
-                 if 'v=' in urlsplit(self.path).query
+                 if is_immutable
                  else 'private, no-cache')
         inm = self.headers.get('If-None-Match') or ''
         if inm and _static_etag_matches(inm, etag):

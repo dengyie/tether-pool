@@ -24,6 +24,10 @@ ADMIN_PATH_PREFIXES = (
     "/v1/nodes", "/v1/config/", "/v1/probe", "/v1/circuit/", "/v1/entries", "/v1/subscriptions",
 )
 
+# Operator paths where ADMIN_TOKEN is also accepted alongside per-service tokens
+# (without blocking per-service callers or opening POST /v1/feedback/ban to ADMIN_TOKEN).
+ADMIN_OPERATOR_PATHS = ("/v1/feedback/bans", "/v1/feedback/ban/release")
+
 # Exact /v1/backbone/* paths that enforce fail-closed route-level auth via
 # Depends(require_manifest) / Depends(require_agent). Bypassing the global
 # middleware prevents POST/GET agent requests without ?service= from being
@@ -145,6 +149,7 @@ def make_bearer_auth_middleware(state: Any):
         admin_token = state.ADMIN_TOKEN
         cookie_name = getattr(state, "AUTH_COOKIE_NAME", AUTH_COOKIE_NAME)
         admin_prefixes = getattr(state, "ADMIN_PATH_PREFIXES", ADMIN_PATH_PREFIXES)
+        admin_operator_paths = getattr(state, "ADMIN_OPERATOR_PATHS", ADMIN_OPERATOR_PATHS)
 
         # 2026-12-06: guard 纳入 ADMIN_TOKEN —— 旧条件 `API_TOKEN or SERVICE_TOKENS`
         # 漏掉「仅 ADMIN_TOKEN」部署, 中间件整体旁路使管理令牌沦为死配置。
@@ -152,13 +157,16 @@ def make_bearer_auth_middleware(state: Any):
             if request.url.path != "/health" and request.url.path not in _BACKBONE_SELF_AUTH_PATHS:
                 token = _provided_token(request, cookie_name=cookie_name)
                 service_token_admin_path = is_admin_path(request.url.path, prefixes=admin_prefixes)
+                norm_path = request.url.path.rstrip("/") or "/"
+                is_admin_operator_path = norm_path in admin_operator_paths
 
                 def _tok_eq(a: Optional[str], b: Optional[str]) -> bool:
                     return secret_eq(a, b)
 
                 if api_token and _tok_eq(token, api_token):
                     authorized = True
-                elif (admin_token and service_token_admin_path
+                elif (admin_token
+                      and (service_token_admin_path or is_admin_operator_path)
                       and _tok_eq(token, admin_token)):
                     authorized = True
                 elif request.method.upper() in _MUTATING_METHODS and not token:
@@ -182,6 +190,8 @@ def make_bearer_auth_middleware(state: Any):
                         authorized = False
                     elif service_tokens and svc is not None and token and _tok_eq(token, service_tokens.get(svc)):
                         authorized = True
+                    elif is_admin_operator_path:
+                        authorized = False
                     elif api_token:
                         authorized = False
                     elif svc is None:

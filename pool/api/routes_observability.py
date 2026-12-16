@@ -12,6 +12,7 @@ Provides:
 from __future__ import annotations
 
 import os
+import re
 import sys
 import threading
 from collections import deque
@@ -23,8 +24,13 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from api import clash_export_cache
-from core.export_selector import SHARE_ALLOW_TAG, SHARE_DENY_TAG
+from core.export_selector import (
+    SHARE_ALLOW_TAG,
+    SHARE_DENY_TAG,
+    export_score as _selector_export_score,
+)
 from core.storage_base import canonical_region
+from core.subscription_parser import redact_secrets
 
 _REPO_SHARED = Path(__file__).resolve().parents[2] / "shared"
 _DEPLOY_ROOT = Path(__file__).resolve().parents[1]
@@ -203,6 +209,76 @@ def _safe_share_status(status: str) -> str:
     return map_pool_health(status or "unprobed", default="unmanaged")
 
 
+def _source_tag_for(tags: Any) -> str:
+    tag_list = [str(t) for t in (tags or []) if t]
+    for tag in tag_list:
+        if re.fullmatch(r"s\d+", tag):
+            return tag
+    for cand in ("skyward", "teleapisub", "pigeonw", "manual", "home"):
+        if cand in tag_list:
+            return cand
+    return "other"
+
+
+def _share_policy_for(tags: Any) -> str:
+    tag_set = {str(t) for t in (tags or []) if t}
+    if SHARE_ALLOW_TAG in tag_set:
+        return "allow"
+    if SHARE_DENY_TAG in tag_set:
+        return "deny"
+    return "auto"
+
+
+def record_pool_health_transition(
+    state: Any,
+    event: Any,
+    probe_res: Any = None,
+) -> bool:
+    """Append an in-process pool health transition event to the HealthEventStore."""
+    if event is None or state is None:
+        return False
+    from_state = str(getattr(event, "from_state", "") or "").strip().lower()
+    to_state = str(getattr(event, "to_state", "") or "").strip().lower()
+    if not to_state or from_state == to_state:
+        return False
+    name = str(getattr(event, "node_name", "") or "").strip()
+    if not name:
+        return False
+    if to_state not in _POOL_STATES:
+        return False
+
+    raw_lat = getattr(probe_res, "latency_ms", None) if probe_res is not None else None
+    latency_ms: Optional[float] = None
+    if raw_lat is not None:
+        try:
+            lat_f = float(raw_lat)
+            if 0.0 <= lat_f <= 300000.0:
+                latency_ms = lat_f
+        except (TypeError, ValueError):
+            latency_ms = None
+
+    raw_reason = str(getattr(event, "reason", "") or "").strip()
+    if from_state and raw_reason:
+        reason_text = f"{from_state}->{to_state}: {raw_reason}"
+    else:
+        reason_text = raw_reason or f"{from_state}->{to_state}"
+    safe_reason = redact_secrets(reason_text)[:256]
+
+    at_raw = str(getattr(event, "created_at", "") or "").strip()
+    at_val = (at_raw or _utc_now_iso())[:64]
+
+    ev = HealthEventIn(
+        name=name[:128],
+        source="pool",
+        status=to_state,
+        at=at_val,
+        latency_ms=latency_ms,
+        reason=safe_reason,
+    )
+    _get_store(state).append_many([ev])
+    return True
+
+
 def build_observability_router(
     state: Any,
     auth_dependency: AuthDependencyFactory,
@@ -259,9 +335,18 @@ def build_observability_router(
         events_limit: int = Query(default=20, ge=1, le=100),
         share_limit: int = Query(default=30, ge=1, le=100),
         share_min_score: int = Query(default=65, ge=0, le=100),
+        min_drift_bytes: Optional[int] = Query(default=None, ge=0, le=1073741824),
     ):
         """Return strictly non-secret aggregated telemetry across pool, share export, and backbone."""
         response.headers["X-Contract-Version"] = CONTRACT_VERSION
+        if min_drift_bytes is not None:
+            effective_min_drift = int(min_drift_bytes)
+        else:
+            raw_min_drift = os.environ.get("IP_POOL_RECONCILE_MIN_DRIFT_BYTES", "65536").strip()
+            try:
+                effective_min_drift = max(0, min(1073741824, int(raw_min_drift or "65536")))
+            except ValueError:
+                effective_min_drift = 65536
         storage = state.storage
         nodes = storage.list_nodes()
 
@@ -310,9 +395,23 @@ def build_observability_router(
             state, limit=share_limit, min_score=share_min_score, region=None, mode="share",
         )
         export_regions: Dict[str, int] = {}
+        selected_nodes: List[Dict[str, Any]] = []
         for n in snap.nodes:
             canon = canonical_region(n.region) or "global"
             export_regions[canon] = export_regions.get(canon, 0) + 1
+            selected_nodes.append({
+                "name": n.name,
+                "region": canon,
+                "status": n.status,
+                "share_status": _safe_share_status(n.status),
+                "quality_score": round(float(n.quality_score or 0.0), 1),
+                "export_score": _selector_export_score(n),
+                "latency_ms": round(float(n.latency_ms), 1) if n.latency_ms is not None else None,
+                "egress_type": n.egress_type,
+                "tier": n.tier,
+                "source": _source_tag_for(n.tags),
+                "share_policy": _share_policy_for(n.tags),
+            })
 
         bindings_dist = storage.get_metrics_bindings_distribution()
         bindings_by_region: Dict[str, int] = {}
@@ -339,7 +438,10 @@ def build_observability_router(
         reconcile_summary: Optional[Dict[str, Any]] = None
         if hasattr(storage, "get_backbone_reconcile"):
             try:
-                rec = storage.get_backbone_reconcile(scope="backbone")
+                rec = storage.get_backbone_reconcile(
+                    scope="backbone",
+                    min_drift_bytes=effective_min_drift,
+                )
                 rec_dict = rec.model_dump() if hasattr(rec, "model_dump") else dict(rec)
                 reconcile_summary = {
                     "date_utc": rec_dict.get("date_utc"),
@@ -348,6 +450,7 @@ def build_observability_router(
                     "exit_total_bytes": int(rec_dict.get("exit_total_bytes", 0)),
                     "drift_bytes": int(rec_dict.get("drift_bytes", 0)),
                     "drift_ratio": float(rec_dict.get("drift_ratio", 0.0)),
+                    "min_drift_bytes": effective_min_drift,
                     "alert": bool(rec_dict.get("alert", False)),
                 }
             except Exception:
@@ -373,6 +476,7 @@ def build_observability_router(
                 "regions": dict(sorted(export_regions.items())),
                 "share_allow_nodes": sorted(share_allow_nodes),
                 "share_deny_nodes": sorted(share_deny_nodes),
+                "selected_nodes": selected_nodes,
             },
             "bindings": {
                 "total": bindings_total,

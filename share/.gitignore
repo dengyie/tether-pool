@@ -6,6 +6,7 @@ __pycache__/
 *.json
 !tests/**/*.json
 !frontend/**/*.json
+!src/ui/static/manifest.json
 frontend/node_modules/
 secret.key
 *.log

@@ -26,6 +26,8 @@ SPLIT_MODULES = (
     "api/routes_nodes.py",
     "api/routes_export.py",
     "api/routes_allocation.py",
+    "api/routes_observability.py",
+    "api/routes_subscriptions.py",
     "api/backbone.py",
     "api/backbone_p2.py",
 )
@@ -85,6 +87,8 @@ def test_app_registers_all_expected_paths_and_methods():
         "/v1/nodes/{name}/enable": {"POST"},
         "/v1/nodes/{name}/revive": {"POST"},
         "/v1/nodes/{name}/evict": {"POST"},
+        "/v1/nodes/{name}/share-policy": {"POST"},
+        "/v1/nodes/share-policy/batch": {"POST"},
         "/v1/config/reload": {"POST"},
         "/v1/probe": {"POST"},
         "/v1/probe/host": {"POST"},
@@ -122,6 +126,16 @@ def test_app_registers_all_expected_paths_and_methods():
         "/v1/backbone/usage/ingest": {"POST"},
         "/v1/backbone/usage/summary": {"GET"},
         "/v1/backbone/reconcile": {"GET"},
+        "/v1/health-events": {"GET", "POST"},
+        "/v1/observability/summary": {"GET"},
+        "/v1/subscriptions": {"GET", "POST"},
+        "/v1/subscriptions/preflight": {"POST"},
+        "/v1/subscriptions/hygiene": {"POST"},
+        "/v1/subscriptions/probe-all": {"POST"},
+        "/v1/subscriptions/{slot}/probe": {"POST"},
+        "/v1/subscriptions/{slot}": {"PATCH", "DELETE"},
+        "/v1/subscriptions/refresh": {"POST"},
+        "/v1/subscriptions/jobs": {"GET"},
     }
     for path, methods in expected.items():
         assert path in route_methods, f"Missing route: {path}"

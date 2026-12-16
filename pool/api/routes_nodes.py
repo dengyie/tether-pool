@@ -7,11 +7,11 @@ and constants from `state` dynamically per request.
 
 import asyncio
 import time
-from typing import Any, List, Optional
+from typing import Any, List, Literal, Optional
 
 import yaml
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Query
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from api import clash_export_cache
 from api.lifecycle import evict_node_core as _lifecycle_evict_node_core
@@ -37,6 +37,43 @@ from core.yaml_util import yaml_safe_load
 
 class _SharePolicyRequest(BaseModel):
     policy: str
+
+
+class SharePolicyBatchItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(..., min_length=1, max_length=128)
+    policy: Literal["auto", "allow", "deny"]
+
+    @field_validator("name")
+    @classmethod
+    def _strip_name(cls, val: str) -> str:
+        cleaned = val.strip()
+        if not cleaned:
+            raise ValueError("node name must not be empty")
+        return cleaned
+
+
+class SharePolicyBatchRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    items: List[SharePolicyBatchItem] = Field(..., min_length=1, max_length=100)
+
+
+def _apply_share_policy(storage: Any, name: str, policy: str) -> Optional[ProxyNode]:
+    """Mutate explicit share_allow/share_deny tags on a node and persist via storage."""
+    existing = storage.get_node(name)
+    if not existing:
+        return None
+    new_tags = [
+        t for t in (existing.tags or [])
+        if t not in (SHARE_ALLOW_TAG, SHARE_DENY_TAG)
+    ]
+    if policy == "allow":
+        new_tags.append(SHARE_ALLOW_TAG)
+    elif policy == "deny":
+        new_tags.append(SHARE_DENY_TAG)
+    return storage.update_node(name, {"tags": new_tags})
 
 
 def build_nodes_router(state: Any) -> APIRouter:
@@ -205,19 +242,7 @@ def build_nodes_router(state: Any) -> APIRouter:
                 status_code=422,
                 detail="policy must be one of 'allow', 'deny', or 'auto'",
             )
-        storage = state.storage
-        existing = storage.get_node(name)
-        if not existing:
-            raise HTTPException(status_code=404, detail=f"Node '{name}' not found")
-        new_tags = [
-            t for t in (existing.tags or [])
-            if t not in (SHARE_ALLOW_TAG, SHARE_DENY_TAG)
-        ]
-        if policy == "allow":
-            new_tags.append(SHARE_ALLOW_TAG)
-        elif policy == "deny":
-            new_tags.append(SHARE_DENY_TAG)
-        updated = storage.update_node(name, {"tags": new_tags})
+        updated = _apply_share_policy(state.storage, name, policy)
         if not updated:
             raise HTTPException(status_code=404, detail=f"Node '{name}' not found")
         clash_export_cache.invalidate(state)
@@ -238,6 +263,31 @@ def build_nodes_router(state: Any) -> APIRouter:
                 exclude_residential=True,
                 exclude_native=True,
             ),
+        }
+
+    @router.post("/v1/nodes/share-policy/batch")
+    def set_nodes_share_policy_batch(req: SharePolicyBatchRequest):
+        """Batch-update explicit share export policies and invalidate clash export cache once."""
+        storage = state.storage
+        deduped_items = list({item.name: item for item in req.items}.values())
+        not_found: List[str] = []
+        results: List[dict] = []
+        for item in deduped_items:
+            updated = _apply_share_policy(storage, item.name, item.policy)
+            if not updated:
+                not_found.append(item.name)
+                continue
+            results.append({
+                "name": updated.name,
+                "share_policy": item.policy,
+                "tags": list(updated.tags or []),
+            })
+        if results:
+            clash_export_cache.invalidate(state)
+        return {
+            "updated_count": len(results),
+            "not_found": not_found,
+            "results": results,
         }
 
     @router.post("/v1/nodes/{name}/enable", response_model=ProxyNode)

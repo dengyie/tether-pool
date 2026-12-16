@@ -12,8 +12,15 @@ s<n>- 前缀 (is_sub 识别依赖); 某源拉取失败时沿用该源上一轮�
 - 失败非零退出 + 明确 stderr 标记 [SUB_REFRESH_FAIL], 日志可 grep 告警
 - 备份带时间戳并保留最近 7 份, 不再覆盖固定名
 """
-import base64, fcntl, json, re, socket, subprocess, sys, time, urllib.request, urllib.error, urllib.parse, os, glob
+import argparse, base64, json, re, socket, subprocess, sys, time, urllib.request, urllib.error, urllib.parse, os, glob
+from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows test fallback
+    fcntl = None
 
 try:
     from refresh_common import (
@@ -98,7 +105,199 @@ MAX_PORT = 26999          # 25947-27000 为 huawei-bridge 空闲连续段 (2026-
                           # 25501-25946 被本桥 skyward(35)/teleapisub(246) listener 占用, sub 段必须跳过
 PROBE_POOL = 61001
 KEEP_BACKUPS = 7
-SUB_META_STATE = Path("/opt/ip-pool/data/sub_sources_meta.json")
+_DEFAULT_SUB_META_STATE = Path("/opt/ip-pool/data/sub_sources_meta.json")
+SUB_META_STATE = _DEFAULT_SUB_META_STATE
+_DEFAULT_FAILS_STATE = Path("/opt/ip-pool/data/sub_source_fails.json")
+FAILS_STATE = _DEFAULT_FAILS_STATE
+_DEFAULT_SECRETS_FILE = Path("/etc/ip-pool-secrets.env")
+SECRETS_FILE = _DEFAULT_SECRETS_FILE
+_ACTIVE_SUB_URL_RE = re.compile(r"^(?:export\s+)?SUB(\d+)_URL=(.*)$")
+
+
+def _proxy_slot_id(name):
+    """Extract integer slot ID from `s<N>-...` proxy/vendor name, or None."""
+    m = re.match(r"^s(\d+)-", str(name or ""))
+    return int(m.group(1)) if m else None
+
+
+def _node_slot_id(node):
+    """Extract integer slot ID from a nodes.yaml sub entry, or None."""
+    if not isinstance(node, dict) or not SUB_NODE_RE.match(str(node.get("name") or "")):
+        return None
+    sid = _proxy_slot_id(node.get("vendor_name"))
+    if sid is not None:
+        return sid
+    for tag in (node.get("tags") or []):
+        m = re.fullmatch(r"s(\d+)", str(tag or ""))
+        if m:
+            return int(m.group(1))
+    return None
+
+
+def parse_slots_arg(raw):
+    """Parse comma-separated positive integer slot IDs into a sorted unique list."""
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        raise ValueError("empty --slots value")
+    parsed = []
+    for part in text.split(","):
+        tok = part.strip()
+        if not tok or not tok.isdigit():
+            raise ValueError(f"invalid slot id {part!r}; expected positive integer")
+        val = int(tok)
+        if val < 1:
+            raise ValueError(f"slot id must be >= 1, got {val}")
+        parsed.append(val)
+    return sorted(set(parsed))
+
+
+def _resolve_meta_path(meta_path=None):
+    if meta_path is not None:
+        return Path(meta_path)
+    if SUB_META_STATE != _DEFAULT_SUB_META_STATE:
+        return Path(SUB_META_STATE)
+    env_meta = os.environ.get("IP_POOL_SUB_META_FILE", "").strip()
+    if env_meta:
+        return Path(env_meta)
+    env_data = os.environ.get("IP_POOL_DATA_DIR", "").strip()
+    if env_data:
+        return Path(env_data) / "sub_sources_meta.json"
+    return Path(SUB_META_STATE)
+
+
+def _resolve_secrets_path(secrets_path=None):
+    if secrets_path is not None:
+        return Path(secrets_path)
+    if SECRETS_FILE != _DEFAULT_SECRETS_FILE:
+        return Path(SECRETS_FILE)
+    env_sec = os.environ.get("IP_POOL_SECRETS_FILE", "").strip()
+    if env_sec:
+        return Path(env_sec)
+    if FAILS_STATE != _DEFAULT_FAILS_STATE:
+        return None
+    return Path(SECRETS_FILE)
+
+
+def _unquote_env_value(val):
+    s = str(val or "").strip()
+    if len(s) >= 2 and ((s[0] == '"' and s[-1] == '"') or (s[0] == "'" and s[-1] == "'")):
+        return s[1:-1]
+    return s
+
+
+def _read_live_sub_urls(secrets_path=None):
+    """Read active SUB<N>_URL values from secrets.env if configured and readable."""
+    target = _resolve_secrets_path(secrets_path)
+    if target is None or not target.is_file():
+        return None
+    try:
+        lines = target.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+    urls = {}
+    for raw in lines:
+        s = raw.strip()
+        if not s or s.startswith("#"):
+            continue
+        m = _ACTIVE_SUB_URL_RE.match(s)
+        if m:
+            urls[int(m.group(1))] = _unquote_env_value(m.group(2)).strip()
+    return urls
+
+
+@contextmanager
+def _sub_registry_lock(meta_path=None):
+    target = _resolve_meta_path(meta_path)
+    if meta_path is None and target == _DEFAULT_SUB_META_STATE and FAILS_STATE != _DEFAULT_FAILS_STATE:
+        lock_path = Path(FAILS_STATE).with_name(".sub_registry.lock")
+    else:
+        lock_path = target.with_name(".sub_registry.lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fh = open(lock_path, "a+", encoding="utf-8")
+    try:
+        if fcntl is not None:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        yield
+    finally:
+        if fcntl is not None:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+        fh.close()
+
+
+def _atomic_write_json_0600(target, payload):
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f".{target.name}.tmp.{os.getpid()}")
+    text = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    fd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+            handle.flush()
+            try:
+                os.fsync(handle.fileno())
+            except OSError:
+                pass
+        os.replace(tmp, target)
+        try:
+            os.chmod(target, 0o600)
+        except OSError:
+            pass
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def update_meta_after_refresh(alive_counts, *, meta_path=None, now_iso=None):
+    """Persist per-slot alive counts and zero_healthy_streak under .sub_registry.lock."""
+    target = _resolve_meta_path(meta_path)
+    ts = now_iso or datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    with _sub_registry_lock(meta_path):
+        try:
+            raw = json.loads(target.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            raw = {}
+        if isinstance(raw, dict) and isinstance(raw.get("sources"), dict):
+            meta = {"version": int(raw.get("version") or 1), "sources": dict(raw["sources"])}
+        elif isinstance(raw, dict):
+            meta = {
+                "version": 1,
+                "sources": {str(k): v for k, v in raw.items() if str(k).isdigit() and isinstance(v, dict)},
+            }
+        else:
+            meta = {"version": 1, "sources": {}}
+
+        sources_meta = meta["sources"]
+        for slot, count in sorted(alive_counts.items()):
+            key = str(int(slot))
+            rec = dict(sources_meta.get(key) or {})
+            rec.setdefault("label", f"SUB{int(slot)}")
+            alive_n = max(0, int(count))
+            rec["last_alive_count"] = alive_n
+            if alive_n == 0:
+                rec["zero_healthy_streak"] = int(rec.get("zero_healthy_streak") or 0) + 1
+            else:
+                rec["zero_healthy_streak"] = 0
+                rec["last_healthy_at"] = ts
+            rec["updated_at"] = ts
+            sources_meta[key] = rec
+
+        _atomic_write_json_0600(target, meta)
+        return meta
+
+
+def _best_effort_update_meta(alive_counts):
+    try:
+        update_meta_after_refresh(alive_counts)
+    except Exception as meta_err:
+        print(f"[SUB_META_WARN] failed updating sub_sources_meta: {redact_secrets(meta_err)}", file=sys.stderr)
 
 # --- 粘性槽位台账 (2026-12-10 F9 根修) -------------------------------------
 # 旧实现在 alive 顺序上编号 (port=BASE+i, name=clash-<port>-sub-<i>): 某个上游
@@ -264,7 +463,7 @@ def seed_slots_from_nodes(nodes):
     return out
 
 
-def assign_slots(names, prev_slots, next_seq, base_port=None, max_port=None):
+def assign_slots(names, prev_slots, next_seq, base_port=None, max_port=None, occupied_ports=None):
     """按 vendor_name 粘性分配端口/序号, 返回 (assign, next_seq, stats)。
 
     - 活着的上游沿用上一轮端口 (顺序/存活数变化不再影响别人的端口);
@@ -275,6 +474,7 @@ def assign_slots(names, prev_slots, next_seq, base_port=None, max_port=None):
     base = BASE_PORT if base_port is None else int(base_port)
     top = MAX_PORT if max_port is None else int(max_port)
     prev = prev_slots if isinstance(prev_slots, dict) else {}
+    reserved = {int(p) for p in (occupied_ports or ())}
     assign, used = {}, {}
     for key in names:
         entry = prev.get(key)
@@ -284,8 +484,8 @@ def assign_slots(names, prev_slots, next_seq, base_port=None, max_port=None):
             port, seq = int(entry.get("port")), int(entry.get("seq"))
         except (TypeError, ValueError):
             continue
-        # 端口越界 / 台账内自撞: 视为无记录, 交给新分配
-        if not base <= port <= top or seq < 0 or port in used:
+        # 端口越界 / 台账内自撞 / 外部占用 (targeted refresh 保留槽位): 视为无记录, 交给新分配
+        if not base <= port <= top or seq < 0 or port in used or port in reserved:
             continue
         assign[key] = {"port": port, "seq": seq}
         used[port] = key
@@ -304,7 +504,7 @@ def assign_slots(names, prev_slots, next_seq, base_port=None, max_port=None):
                 nxt = max(nxt, int(entry.get("seq", -1)) + 1)
             except (TypeError, ValueError):
                 continue
-    free = [p for p in range(base, top + 1) if p not in used]
+    free = [p for p in range(base, top + 1) if p not in used and p not in reserved]
     for key in names:
         if key in assign:
             continue
@@ -467,7 +667,7 @@ OVERRIDE_CC_MIN_AGREE = 0.6
 
 def merge_meta_region_overrides(meta_path=None):
     """Overlay non-empty region_override entries from sub_sources_meta.json onto SOURCE_REGION_OVERRIDE."""
-    path = Path(meta_path or SUB_META_STATE)
+    path = _resolve_meta_path(meta_path)
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError, TypeError):
@@ -550,13 +750,30 @@ def apply_source_failure(src_fails: dict, src_idx: int, error: Exception,
     return carried, (f"[SUB_SOURCE_THROTTLED] SUB{src_idx}: {err_s}; carrying {len(carried)} previous nodes")
 
 
-def main():
+def main(argv=None):
     import yaml
+    parser = argparse.ArgumentParser(description="Refresh dynamic Clash subscription proxies.")
+    parser.add_argument(
+        "--slots",
+        default=None,
+        help="Comma-separated positive subscription slot IDs to refresh selectively (e.g. 43,44).",
+    )
+    args = parser.parse_args(argv)
+    target_slots = None
+    if args.slots is not None:
+        try:
+            target_slots = parse_slots_arg(args.slots)
+        except ValueError as exc:
+            print(f"[SUB_REFRESH_FAIL] invalid --slots {args.slots!r}: {exc}", file=sys.stderr)
+            return 1
+
     lock_fd = open(LOCK, "w")
     try:
-        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if fcntl is not None:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         print("[SUB_REFRESH_SKIP] another refresh is running", file=sys.stderr)
+        lock_fd.close()
         return 0
     # 跨脚本写锁 (2026-11-23): sub/skyward/teleapi 都 read-modify-write 同一份
     # huawei-bridge.yaml, 独立 flock 防不了互相丢更新。finally 释放。
@@ -572,6 +789,26 @@ def main():
     try:
         merge_meta_region_overrides()
         sources = _sub_sources()
+        if target_slots is not None:
+            target_set = set(target_slots)
+            env_slot_ids = {idx for idx, _ in sources}
+            missing_slots = sorted(target_set - env_slot_ids)
+            if missing_slots:
+                print(
+                    "[SUB_REFRESH_NOTICE] requested slot(s) not present in SUB*_URL env: %s"
+                    % ",".join(str(s) for s in missing_slots),
+                    file=sys.stderr,
+                )
+            sources = [(idx, url) for idx, url in sources if idx in target_set]
+            if not sources:
+                print(
+                    "[SUB_REFRESH_FAIL] none of requested --slots (%s) exist in env"
+                    % ",".join(str(s) for s in target_slots),
+                    file=sys.stderr,
+                )
+                return 1
+            print("[SUB_REFRESH_TARGETED] refreshing slot(s): %s" % ",".join(str(s) for s, _ in sources))
+
         main = yaml_safe_load(CFG.read_text())
         old_sub = [p for p in main.get("proxies", []) if is_sub_proxy_name(p.get("name"))]
 
@@ -594,18 +831,24 @@ def main():
         # = 链接冻结/失效) 连续 SUB_SOURCE_DEATH_AFTER 轮后, 该源视为死亡:
         # 不再 carry-over, 其节点随本轮重建链路整体消失 (listeners/nodes.yaml/
         # 悬空绑定清理/PRUNE_MISSING_NODES 逐级回收)。瞬时失败 (超时/限速) 不计数。
-        FAILS_STATE = Path("/opt/ip-pool/data/sub_source_fails.json")
         DEATH_AFTER = int(os.environ.get("SUB_SOURCE_DEATH_AFTER", "3"))
-        try:
-            src_fails = json.loads(FAILS_STATE.read_text()) if FAILS_STATE.exists() else {}
-        except Exception:
-            src_fails = {}
+        with _sub_registry_lock():
+            try:
+                raw_fails = json.loads(FAILS_STATE.read_text(encoding="utf-8")) if FAILS_STATE.exists() else {}
+                src_fails = {
+                    str(k): int(v) for k, v in raw_fails.items() if str(k).isdigit()
+                } if isinstance(raw_fails, dict) else {}
+            except Exception:
+                src_fails = {}
 
         proxies, seen_names, seen_up, ok_any, dropped = [], set(), set(), False, 0
+        fail_ops = {}
+        candidate_disabled_slots = set()
         for src_idx, url in sources:
             try:
                 got = fetch_and_parse(url)
                 ok_any = True
+                fail_ops[str(src_idx)] = ("clear", url)
                 if src_fails.pop(str(src_idx), None) is not None:
                     print(f"[SUB_SOURCE_REVIVED] SUB{src_idx}: 重新可用, 失效计数清零",
                           file=sys.stderr)
@@ -614,6 +857,10 @@ def main():
                 carried = [dict(p) for p in old_sub if str(p.get("name", "")).startswith(f"s{src_idx}-")]
                 got, msg = apply_source_failure(src_fails, src_idx, e, carried, DEATH_AFTER)
                 print(msg, file=sys.stderr)
+                if isinstance(e, PermanentSubError):
+                    fail_ops[str(src_idx)] = ("inc", url)
+                    if int(src_fails.get(str(src_idx), 0)) >= DEATH_AFTER:
+                        candidate_disabled_slots.add(src_idx)
             except Exception as e:
                 # 单源失败不中止: 沿用该源上一轮条目, 其余源照常刷新
                 got = [dict(p) for p in old_sub if str(p.get("name", "")).startswith(f"s{src_idx}-")]
@@ -634,58 +881,101 @@ def main():
                 p["name"] = n
                 proxies.append(p)
 
-        # 失效计数持久化 (原子写; 成功/复活已在循环内清零) —— 跨轮累计是
-        # 死亡判定的基础, 状态丢失会让死链接永不淘汰
+        # 失效计数持久化 (在 .sub_registry.lock 下重读并校验 URL 未被轮转后原子落盘)
+        disabled_slots_now = set()
         try:
-            from atomic_yaml import atomic_write_text
-            atomic_write_text(FAILS_STATE, json.dumps(src_fails, ensure_ascii=False, indent=1))
+            with _sub_registry_lock():
+                try:
+                    raw_live = json.loads(FAILS_STATE.read_text(encoding="utf-8")) if FAILS_STATE.exists() else {}
+                    live_fails = {
+                        str(k): int(v) for k, v in raw_live.items() if str(k).isdigit()
+                    } if isinstance(raw_live, dict) else {}
+                except Exception:
+                    live_fails = {}
+                live_urls = _read_live_sub_urls()
+                for slot_key, (action, fetched_url) in fail_ops.items():
+                    slot_int = int(slot_key)
+                    if live_urls is not None and live_urls.get(slot_int) != fetched_url:
+                        print(
+                            f"[SUB_SOURCE_STATE] SUB{slot_int}: URL rotated or cleared mid-run; skipping fail_count update",
+                            file=sys.stderr,
+                        )
+                        continue
+                    if action == "clear":
+                        live_fails.pop(slot_key, None)
+                    elif action == "inc":
+                        new_count = int(live_fails.get(slot_key, 0)) + 1
+                        live_fails[slot_key] = new_count
+                        if slot_int in candidate_disabled_slots and new_count >= DEATH_AFTER:
+                            disabled_slots_now.add(slot_int)
+                _atomic_write_json_0600(FAILS_STATE, live_fails)
         except Exception as e:
             print(f"[SUB_SOURCE_STATE] 失效计数落盘失败: {redact_secrets(e)}", file=sys.stderr)
 
-        if not ok_any:
-            print("[SUB_REFRESH_FAIL] all sources failed, keep current state", file=sys.stderr)
-            return 1
-        if not proxies:
-            print("[SUB_REFRESH_FAIL] no usable proxies from any source, keep current state",
-                  file=sys.stderr)
-            return 1
-        print(f"merged {len(proxies)} proxies from {len(sources)} source(s), "
-              f"upstream dups dropped={dropped}")
-        alive = probe_via_listeners(proxies, extra_proxies=list(extra_relays.values()))
-        # 主探活崩溃防御 (2026-11-22 SUB10 接入实证): probe config invalid 时
-        # 返回 [] —— 若无此守卫, relay retry 会把"配置非法全灭"续命成"只活
-        # 中继节点"的部分存活集 (285/881 实测), 部署残缺池踢掉 366 个健康节点。
-        # 主探活 0 活 = 探活机制本身故障, 本轮立即放弃, 保持现状。
-        if not alive:
-            print("[SUB_REFRESH_FAIL] probe_via_listeners returned empty "
-                  "(probe config invalid or all dead), keep current state", file=sys.stderr)
-            return 1
-        # 失败补探: 主探活 1300+ listener 一次全起, mihomo 资源竞争下尾部源
-        # 单轮波动大 (2026-11-22 SUB10 实证: 主探活 0/17, 单独复测 5/17)。
-        # 失败的全部节点 (不限 relay) 补探一次, 显著降低单轮误杀。
-        # 补探分批 (≤200/批): 单轮 800 listener 的 retry 与主探活同样拥挤,
-        # 尾部重握手型节点 (reality) 依旧被挤 — s10 混 802 条 retry 仍 0/17,
-        # 200 批实测 6/17。批间天然错开 mihomo 资源高峰。
-        alive_names = {p["name"] for _, p, _, _ in alive}
-        retry = [p for p in proxies if p["name"] not in alive_names]
-        RETRY_BATCH = 200
-        for bi in range(0, len(retry), RETRY_BATCH):
-            batch = retry[bi:bi + RETRY_BATCH]
-            more = probe_via_listeners(batch, extra_proxies=list(extra_relays.values()))
-            print(f"retry[{bi // RETRY_BATCH + 1}]: {len(more)}/{len(batch)} recovered")
-            alive.extend(more)
-        print(f"alive {len(alive)}/{len(proxies)}")
-        # 部署前按名字去重 (2026-11-23 SUB13 接入实证): 主探活 + 分批 retry
-        # 可能把同一节点各收一次 (21 组 s11- 同名同 server:port:cred 实证),
-        # mihomo -t 会因 duplicate name 拒载整份配置 →  refreshing 全池失败。
-        # 合并阶段 seen_names 只防不同源撞名, 防不住探活重复回报, 故此处兜底。
-        _alive_by_name = {}
-        for item in alive:
-            _alive_by_name.setdefault(item[1]["name"], item)
-        alive = list(_alive_by_name.values())
-        if len(alive) < 5:
-            print("[SUB_REFRESH_FAIL] alive too few, keep current state", file=sys.stderr)
-            return 1
+        targeted_slot_ids = {s for s, _ in sources} if target_slots is not None else set()
+        retire_disabled_only = bool(
+            target_slots is not None
+            and disabled_slots_now
+            and disabled_slots_now == targeted_slot_ids
+            and (not ok_any or not proxies)
+        )
+
+        if retire_disabled_only:
+            alive = []
+        else:
+            if not ok_any:
+                if target_slots is not None:
+                    _best_effort_update_meta({s: 0 for s, _ in sources})
+                print("[SUB_REFRESH_FAIL] all sources failed, keep current state", file=sys.stderr)
+                return 1
+            if not proxies:
+                if target_slots is not None:
+                    _best_effort_update_meta({s: 0 for s, _ in sources})
+                print("[SUB_REFRESH_FAIL] no usable proxies from any source, keep current state",
+                      file=sys.stderr)
+                return 1
+            print(f"merged {len(proxies)} proxies from {len(sources)} source(s), "
+                  f"upstream dups dropped={dropped}")
+            alive = probe_via_listeners(proxies, extra_proxies=list(extra_relays.values()))
+            # 主探活崩溃防御 (2026-11-22 SUB10 接入实证): probe config invalid 时
+            # 返回 [] —— 若无此守卫, relay retry 会把"配置非法全灭"续命成"只活
+            # 中继节点"的部分存活集 (285/881 实测), 部署残缺池踢掉 366 个健康节点。
+            # 主探活 0 活 = 探活机制本身故障, 本轮立即放弃, 保持现状。
+            if not alive:
+                if target_slots is not None:
+                    _best_effort_update_meta({s: 0 for s, _ in sources})
+                print("[SUB_REFRESH_FAIL] probe_via_listeners returned empty "
+                      "(probe config invalid or all dead), keep current state", file=sys.stderr)
+                return 1
+            # 失败补探: 主探活 1300+ listener 一次全起, mihomo 资源竞争下尾部源
+            # 单轮波动大 (2026-11-22 SUB10 实证: 主探活 0/17, 单独复测 5/17)。
+            # 失败的全部节点 (不限 relay) 补探一次, 显著降低单轮误杀。
+            # 补探分批 (≤200/批): 单轮 800 listener 的 retry 与主探活同样拥挤,
+            # 尾部重握手型节点 (reality) 依旧被挤 — s10 混 802 条 retry 仍 0/17,
+            # 200 批实测 6/17。批间天然错开 mihomo 资源高峰。
+            alive_names = {p["name"] for _, p, _, _ in alive}
+            retry = [p for p in proxies if p["name"] not in alive_names]
+            RETRY_BATCH = 200
+            for bi in range(0, len(retry), RETRY_BATCH):
+                batch = retry[bi:bi + RETRY_BATCH]
+                more = probe_via_listeners(batch, extra_proxies=list(extra_relays.values()))
+                print(f"retry[{bi // RETRY_BATCH + 1}]: {len(more)}/{len(batch)} recovered")
+                alive.extend(more)
+            print(f"alive {len(alive)}/{len(proxies)}")
+            # 部署前按名字去重 (2026-11-23 SUB13 接入实证): 主探活 + 分批 retry
+            # 可能把同一节点各收一次 (21 组 s11- 同名同 server:port:cred 实证),
+            # mihomo -t 会因 duplicate name 拒载整份配置 →  refreshing 全池失败。
+            # 合并阶段 seen_names 只防不同源撞名, 防不住探活重复回报, 故此处兜底。
+            _alive_by_name = {}
+            for item in alive:
+                _alive_by_name.setdefault(item[1]["name"], item)
+            alive = list(_alive_by_name.values())
+            min_alive = 1 if target_slots is not None else 5
+            if len(alive) < min_alive:
+                if target_slots is not None:
+                    _best_effort_update_meta({s: 0 for s, _ in sources})
+                print("[SUB_REFRESH_FAIL] alive too few, keep current state", file=sys.stderr)
+                return 1
         import time as _t_lock        # 2026-12-05 临界区收缩: 抓取 + 探活(1300+ listener, 单轮 10~20min)已在
         # 锁外完成; 这里才取 bridge-writer 写锁, 只覆盖「读 CFG -> 改 -> 写 ->
         # mihomo -t -> 重启校验」(~20s)。原实现抓取前取锁, 同窗口其它池刷新
@@ -715,12 +1005,9 @@ def main():
         # 中文标签只出现在 s1 命名空间 —— "【机房】/【商宽】" 裸匹配会误删其它
         # 池将来引入同名标签的代理 (另两池是本桥核共写者)。
         is_sub = is_sub_proxy_name
-        main["proxies"] = [p for p in main["proxies"] if not is_sub(p["name"])]
-        main["listeners"] = [l for l in main["listeners"] if not str(l.get("name", "")).startswith("sub-bridge-")]
         # nodes.yaml 先读: 槽位台账 bootstrap / 旧名集合 / 替换都要它
         nodes_d = yaml_safe_load(NODES.read_text())
         nl = nodes_d if isinstance(nodes_d, list) else nodes_d.get("nodes")
-        old_node_names = {n["name"] for n in nl if SUB_NODE_RE.match(str(n.get("name", "")))}
 
         # 粘性槽位分配 (F9): 端口跟着 vendor_name 走, 不再跟着 alive 顺序走
         slot_state = load_slot_state()
@@ -733,17 +1020,96 @@ def main():
             )
             if seeded:
                 print("[SUB_SLOT] bootstrapped %d sticky slot(s) from nodes.yaml" % len(seeded))
-        assign, next_seq, slot_stats = assign_slots(
-            [item[1]["name"] for item in alive], slot_state["slots"], slot_state["next_seq"])
-        if slot_stats["dropped"]:
-            print("[SUB_REFRESH_WARN] %d alive node(s) dropped (all %d slots occupied)"
-                  % (slot_stats["dropped"], MAX_PORT - BASE_PORT + 1), file=sys.stderr)
-            print("[SUB_SLOT] no free port for %d node(s), dropping them" % slot_stats["dropped"],
-                  file=sys.stderr)
-        deploy = sorted(((assign[item[1]["name"]], item) for item in alive
-                         if item[1]["name"] in assign), key=lambda x: x[0]["port"])
-        print("[SUB_SLOT] reused=%d new=%d released=%d deploying=%d"
-              % (slot_stats["reused"], slot_stats["new"], slot_stats["released"], len(deploy)))
+
+        other_listeners = [l for l in main.get("listeners", []) if not str(l.get("name", "")).startswith("sub-bridge-")]
+        orig_proxy_len = len(main.get("proxies", []))
+        orig_sub_listeners_len = sum(1 for l in main.get("listeners", []) if str(l.get("name", "")).startswith("sub-bridge-"))
+        if target_slots is None:
+            main["proxies"] = [p for p in main["proxies"] if not is_sub(p["name"])]
+            preserved_sub_listeners = []
+            old_node_names = {n["name"] for n in nl if SUB_NODE_RE.match(str(n.get("name", "")))}
+            preserved_slot_entries = {}
+            target_prev_slots = slot_state["slots"]
+            occupied_ports = set()
+            base_next_seq = slot_state["next_seq"]
+        else:
+            target_set = set(target_slots)
+            main["proxies"] = [p for p in main.get("proxies", []) if _proxy_slot_id(p.get("name")) not in target_set]
+            preserved_sub_listeners = [
+                dict(l)
+                for l in main.get("listeners", [])
+                if str(l.get("name", "")).startswith("sub-bridge-")
+                and _proxy_slot_id(l.get("proxy")) not in target_set
+            ]
+            old_node_names = {n["name"] for n in nl if _node_slot_id(n) in target_set}
+            preserved_slot_entries = {
+                k: dict(v) for k, v in slot_state["slots"].items() if _proxy_slot_id(k) not in target_set
+            }
+            target_prev_slots = {
+                k: dict(v) for k, v in slot_state["slots"].items() if _proxy_slot_id(k) in target_set
+            }
+            occupied_ports = {int(v["port"]) for v in preserved_slot_entries.values()}
+            for l in preserved_sub_listeners:
+                if str(l.get("port", "")).isdigit():
+                    occupied_ports.add(int(l["port"]))
+            for n in nl:
+                if SUB_NODE_RE.match(str(n.get("name", ""))) and n.get("name") not in old_node_names:
+                    try:
+                        occupied_ports.add(int(n["port"]))
+                    except (TypeError, ValueError):
+                        pass
+            max_existing_seq = max(
+                (int(v.get("seq", -1)) for v in slot_state["slots"].values() if isinstance(v, dict)),
+                default=-1,
+            )
+            for n in nl:
+                nm = str(n.get("name") or "")
+                if SUB_NODE_RE.match(nm):
+                    m_seq = re.search(r"-sub-(\d+)$", nm)
+                    if m_seq:
+                        max_existing_seq = max(max_existing_seq, int(m_seq.group(1)))
+            base_next_seq = max(int(slot_state.get("next_seq") or 0), max_existing_seq + 1)
+
+        if retire_disabled_only:
+            had_stale = (
+                len(main["proxies"]) != orig_proxy_len
+                or len(preserved_sub_listeners) != orig_sub_listeners_len
+                or bool(old_node_names)
+                or len(preserved_slot_entries) != len(slot_state["slots"])
+            )
+            if not had_stale:
+                _best_effort_update_meta({s: 0 for s, _ in sources})
+                print(
+                    "[SUB_REFRESH_FAIL] targeted slot(s) permanently disabled and no stale nodes remain",
+                    file=sys.stderr,
+                )
+                return 1
+            assign, next_seq = {}, int(slot_state.get("next_seq") or 0)
+            deploy = []
+            print(
+                "[SUB_SOURCE_RETIRE] retiring stale nodes for permanently disabled slot(s): %s"
+                % ",".join(str(s) for s in sorted(disabled_slots_now)),
+                file=sys.stderr,
+            )
+        else:
+            assign, next_seq, slot_stats = assign_slots(
+                [item[1]["name"] for item in alive],
+                target_prev_slots,
+                base_next_seq,
+                occupied_ports=occupied_ports,
+            )
+            if slot_stats["dropped"]:
+                print("[SUB_REFRESH_WARN] %d alive node(s) dropped (all %d slots occupied)"
+                      % (slot_stats["dropped"], MAX_PORT - BASE_PORT + 1), file=sys.stderr)
+                print("[SUB_SLOT] no free port for %d node(s), dropping them" % slot_stats["dropped"],
+                      file=sys.stderr)
+            deploy = sorted(((assign[item[1]["name"]], item) for item in alive
+                             if item[1]["name"] in assign), key=lambda x: x[0]["port"])
+            print("[SUB_SLOT] reused=%d new=%d released=%d deploying=%d"
+                  % (slot_stats["reused"], slot_stats["new"], slot_stats["released"], len(deploy)))
+            if not deploy:
+                print("[SUB_REFRESH_FAIL] zero slots assigned after assign_slots; keep current state", file=sys.stderr)
+                return 1
 
         new_proxies, new_listeners, new_nodes = [], [], []
         geo_fixed = []          # (name, region) 实测出口 vs 名字标签不一致的节点 (审计用)
@@ -766,8 +1132,13 @@ def main():
                               "egress_type": "clash_proxy", "tags": tags, "tier": "standard",
                               "relay_mode": "direct_only", "fault_domain": "huawei-sub-bridge",
                               "exit_ip": ip, "vendor_name": p["name"]})
+        all_sub_listeners = preserved_sub_listeners + new_listeners
+        if target_slots is not None:
+            all_sub_listeners.sort(key=lambda l: int(l.get("port") or 0))
+        for i, listener in enumerate(all_sub_listeners):
+            listener["name"] = f"sub-bridge-{i:03d}"
         main["proxies"] += new_proxies
-        main["listeners"] += new_listeners
+        main["listeners"] = other_listeners + all_sub_listeners
         if geo_fixed:
             sample = ", ".join(f"{n}->{r}" for n, r in geo_fixed[:5])
             print("[SUB_GEO_FIX] %d node(s) region corrected by measured exit (%s%s)"
@@ -817,30 +1188,58 @@ def main():
         atomic_write_text(CFG, cfg_text)
         refresh_written = True
 
-        _ports = [l["port"] for l in new_listeners]
-        _min_up = max(0, len(new_listeners) - 2)
+        _ports = [l["port"] for l in all_sub_listeners]
+        _min_up = max(1 if (target_slots is not None and all_sub_listeners) else 0, len(all_sub_listeners) - 2)
+        _target_ports = [l["port"] for l in new_listeners] if (target_slots is not None and new_listeners) else []
+        _target_min_up = (
+            len(_target_ports) if len(_target_ports) <= 2 else max(1, len(_target_ports) - 1)
+        ) if _target_ports else 0
         if _restart_services is not _DEFAULT_RESTART_SERVICES:
             _restart_services()
             atomic_write_text(NODES, nodes_text)
             listening = wait_for_listeners(_ports, _min_up, timeout_s=30.0)
             if listening < _min_up:
                 print("[SUB_REFRESH_FAIL] listeners missing: %d/%d up -> rolling back" % (
-                    listening, len(new_listeners)), file=sys.stderr)
+                    listening, len(all_sub_listeners)), file=sys.stderr)
                 rollback_attempted = True
                 _restore_refresh_state(cfg_before, nodes_before, slots_before, old_ports)
                 refresh_written = False
                 return 1
+            if _target_ports:
+                target_listening = wait_for_listeners(_target_ports, _target_min_up, timeout_s=15.0)
+                if target_listening < _target_min_up:
+                    print("[SUB_REFRESH_FAIL] target slot listeners missing: %d/%d up -> rolling back" % (
+                        target_listening, len(_target_ports)), file=sys.stderr)
+                    rollback_attempted = True
+                    _restore_refresh_state(cfg_before, nodes_before, slots_before, old_ports)
+                    refresh_written = False
+                    return 1
         else:
+            _target_verified = False
+
+            def _commit_nodes():
+                nonlocal _target_verified
+                if _target_ports:
+                    target_listening = wait_for_listeners(_target_ports, _target_min_up, timeout_s=15.0)
+                    _target_verified = True
+                    if target_listening < _target_min_up:
+                        raise ListenerVerificationError(target_listening, _target_min_up)
+                atomic_write_text(NODES, nodes_text)
+
             try:
                 listening, _ = deploy_bridge_then_core(
                     _ports,
                     _min_up,
-                    lambda: atomic_write_text(NODES, nodes_text),
+                    _commit_nodes,
                     timeout_s=30.0,
                 )
+                if _target_ports and not _target_verified:
+                    target_listening = wait_for_listeners(_target_ports, _target_min_up, timeout_s=15.0)
+                    if target_listening < _target_min_up:
+                        raise ListenerVerificationError(target_listening, _target_min_up)
             except ListenerVerificationError as err:
                 print("[SUB_REFRESH_FAIL] listeners missing: %d/%d up -> rolling back" % (
-                    err.listening, len(new_listeners)), file=sys.stderr)
+                    err.listening, err.expected), file=sys.stderr)
                 rollback_attempted = True
                 _restore_refresh_state(cfg_before, nodes_before, slots_before, old_ports)
                 refresh_written = False
@@ -848,14 +1247,24 @@ def main():
 
         # 槽位台账只在部署验证通过后落盘: 回滚轮保留旧映射, 下一轮自然延续
         # (台账若在失败轮先写, 端口/序号会与现场 nodes.yaml 对不上)。
+        merged_slots = {k: dict(v) for k, v in preserved_slot_entries.items()}
+        for k, v in assign.items():
+            merged_slots[k] = dict(v)
         save_slot_state({"version": 1, "next_seq": next_seq,
-                         "slots": {k: dict(v) for k, v in assign.items()}})
+                         "slots": merged_slots})
 
         # 悬空绑定清理 (移到部署验证通过后: 旧桥核活着时先清理, 请求可能重新绑到已退役节点)
         dangling = old_node_names - new_names
         n_alloc = cleanup_dangling_bindings(dangling, DB)
         if dangling:
             print(f"dangling bindings cleaned: {n_alloc} allocations over {len(dangling)} retired nodes")
+
+        alive_counts = {src_idx: 0 for src_idx, _ in sources}
+        for _, p, _, _ in alive:
+            sid = _proxy_slot_id(p.get("name"))
+            if sid is not None and sid in alive_counts:
+                alive_counts[sid] += 1
+        _best_effort_update_meta(alive_counts)
 
         # 到这里 CFG/NODES/runtime/slots 与 dangling DB 清理均已提交；后续只做
         # best-effort 日志/临时文件清理，不能因清理失败把已提交部署误判成可回滚事务。
@@ -891,7 +1300,9 @@ def main():
             os.unlink("/tmp/sub-refresh-failed-cfg.yaml")
         except OSError:
             pass
-        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        if fcntl is not None:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        lock_fd.close()
         if bridge_wlock is not None:
             release_bridge_writer_lock(bridge_wlock)
             import time as _t_rel

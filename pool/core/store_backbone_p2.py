@@ -256,6 +256,7 @@ class BackboneP2Store:
         date_utc: Optional[str] = None,
         drift_threshold: float = 0.05,
         scope: str = "backbone",
+        min_drift_bytes: int = 0,
     ) -> ReconcileResponse:
         if scope not in ("backbone", "all"):
             raise ValueError("scope must be 'backbone' or 'all'")
@@ -364,7 +365,7 @@ class BackboneP2Store:
         drift_bytes = ingress_total - exit_total
         max_total = max(ingress_total, exit_total)
         drift_ratio = 0.0 if max_total == 0 else round(abs(drift_bytes) / max(max_total, 1), 6)
-        alert = max_total > 0 and drift_ratio > threshold
+        alert = max_total > 0 and abs(drift_bytes) >= max(0, int(min_drift_bytes)) and drift_ratio > threshold
 
         by_entry = [
             ReconcileEntrySummary(

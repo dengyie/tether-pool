@@ -3,6 +3,7 @@ import React from "react";
 import { UiIcon, type UiIconName } from "./UiIcon";
 
 export interface PageHeaderAction {
+  id?: string;
   label: string;
   variant?: "primary" | "secondary" | "ghost";
   icon?: UiIconName;
@@ -65,8 +66,9 @@ export const PageHeader: React.FC<PageHeaderProps> = ({
         <div className="flex shrink-0 flex-wrap items-center gap-2">
           {actions.map((action) => (
             <button
-              key={action.label}
+              key={action.id || action.label}
               type="button"
+              data-action-id={action.id}
               data-action-label={action.label}
               onClick={() => onAction?.(action)}
               className={`flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 ${ACTION_VARIANT[action.variant || "secondary"]}`}

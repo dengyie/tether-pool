@@ -10,7 +10,7 @@ import re
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote
 
 from share_constants import public_host as _public_host_default
@@ -20,6 +20,9 @@ _BRAND_MARK = '/brand/mango-connect-mark.png'
 _STATIC_UI_DIR = Path(__file__).resolve().parent / 'static'
 _ASSET_CACHE_LOCK = threading.Lock()
 _ASSET_CACHE: Dict[str, Tuple[Tuple[int, int], str]] = {}
+_MANIFEST_LOCK = threading.Lock()
+_MANIFEST_CACHE: Optional[Tuple[Path, Tuple[int, int], Dict[str, Any]]] = None
+_SAFE_UI_CHUNK_RE = re.compile(r'^[a-z0-9][a-z0-9-]*\.js$')
 
 _THEME_STORAGE_KEY = 'mango-connect-theme'
 _THEME_HEAD = (
@@ -171,18 +174,127 @@ def _qr_targets(url: str) -> List[Tuple[str, str, str, str]]:
     ]
 
 
+def _load_ui_manifest() -> Dict[str, Any]:
+    """Load Vite manifest.json cached by (path, mtime_ns, size)."""
+    global _MANIFEST_CACHE
+    manifest_path = _STATIC_UI_DIR / 'manifest.json'
+    try:
+        st = manifest_path.stat()
+        sig = (int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        return {}
+    with _MANIFEST_LOCK:
+        if (
+            _MANIFEST_CACHE is not None
+            and _MANIFEST_CACHE[0] == manifest_path
+            and _MANIFEST_CACHE[1] == sig
+        ):
+            return _MANIFEST_CACHE[2]
+    try:
+        parsed = json.loads(manifest_path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    with _MANIFEST_LOCK:
+        _MANIFEST_CACHE = (manifest_path, sig, parsed)
+    return parsed
+
+
+def _is_chunk_allowed_for_page(chunk_name: str, page: str) -> bool:
+    if chunk_name == 'clash-globe':
+        return page == 'landing'
+    if chunk_name.startswith('page-'):
+        return bool(page) and chunk_name == f'page-{page}'
+    return True
+
+
+def _resolve_chunk_filename(chunk_name: str, manifest: Dict[str, Any], *, page: str = '') -> str | None:
+    """Resolve hashed (or legacy unhashed) filename for a logical chunk name."""
+    # 1) Manifest lookup by chunk `name` or `src/pages/<Pascal>Page.tsx`
+    for entry in manifest.values():
+        if isinstance(entry, dict) and entry.get('name') == chunk_name:
+            fname = str(entry.get('file') or '')
+            if _SAFE_UI_CHUNK_RE.match(fname) and (_STATIC_UI_DIR / fname).is_file():
+                return fname
+    if page and chunk_name == f'page-{page}':
+        pascal = ''.join(part.capitalize() for part in page.split('-') if part)
+        page_entry = manifest.get(f'src/pages/{pascal}Page.tsx')
+        if isinstance(page_entry, dict):
+            fname = str(page_entry.get('file') or '')
+            if _SAFE_UI_CHUNK_RE.match(fname) and (_STATIC_UI_DIR / fname).is_file():
+                return fname
+
+    # 2) Glob fallback for hashed chunk on disk when manifest is absent
+    hashed_re = re.compile(rf'^chunk-{re.escape(chunk_name)}-[0-9a-f]+\.js$')
+    try:
+        candidates = sorted(
+            p.name for p in _STATIC_UI_DIR.iterdir()
+            if p.is_file() and hashed_re.match(p.name)
+        )
+    except OSError:
+        candidates = []
+    if candidates:
+        return candidates[0]
+
+    # 3) Legacy unhashed fallback for synthetic test directories
+    unhashed = f'chunk-{chunk_name}.js'
+    if (_STATIC_UI_DIR / unhashed).is_file():
+        return unhashed
+    return None
+
+
 def _page_preload_links(bootstrap_payload: Dict[str, Any]) -> str:
-    """Emit modulepreload links matching the exact URLs fetched by app.js."""
-    candidates = ['chunk-vendor-react.js', 'chunk-app-shared.js', 'chunk-ambient-backdrop.js']
+    """Emit modulepreload links matching the exact hashed URLs fetched by app.js."""
+    manifest = _load_ui_manifest()
+    logical_chunks = ['vendor-react', 'app-shared', 'ambient-backdrop']
     page = str((bootstrap_payload or {}).get('page') or '')
-    if re.match(r'^[a-z0-9-]+$', page):
+    valid_page = bool(re.match(r'^[a-z0-9-]+$', page))
+    if valid_page:
         if page == 'landing':
-            candidates.append('chunk-clash-globe.js')
-        candidates.append(f'chunk-page-{page}.js')
-    tags: List[str] = []
-    for name in candidates:
-        if (_STATIC_UI_DIR / name).is_file():
-            tags.append(f'<link rel="modulepreload" href="/static/ui/{_esc(name)}">')
+            logical_chunks.append('clash-globe')
+        logical_chunks.append(f'page-{page}')
+
+    resolved_files: List[str] = []
+    seen: set[str] = set()
+
+    def _add_file(fname: str | None) -> None:
+        if fname and fname not in seen and _SAFE_UI_CHUNK_RE.match(fname) and (_STATIC_UI_DIR / fname).is_file():
+            seen.add(fname)
+            resolved_files.append(fname)
+
+    for chunk_name in logical_chunks:
+        _add_file(_resolve_chunk_filename(chunk_name, manifest, page=page if valid_page else ''))
+
+    # Also resolve safe non-isolated manifest imports of the active page entry
+    if valid_page and manifest:
+        pascal = ''.join(part.capitalize() for part in page.split('-') if part)
+        page_entry = manifest.get(f'src/pages/{pascal}Page.tsx')
+        if not isinstance(page_entry, dict):
+            page_entry = next(
+                (v for v in manifest.values() if isinstance(v, dict) and v.get('name') == f'page-{page}'),
+                None,
+            )
+        if isinstance(page_entry, dict):
+            for imp_key in page_entry.get('imports') or []:
+                imp_entry = manifest.get(imp_key)
+                if not isinstance(imp_entry, dict):
+                    continue
+                imp_name = str(imp_entry.get('name') or '')
+                if imp_name and not _is_chunk_allowed_for_page(imp_name, page):
+                    continue
+                imp_file = str(imp_entry.get('file') or '')
+                if not imp_name and (
+                    (page != 'landing' and 'clash-globe' in imp_file)
+                    or (imp_file.startswith('chunk-page-') and not imp_file.startswith(f'chunk-page-{page}'))
+                ):
+                    continue
+                _add_file(imp_file)
+
+    tags = [
+        f'<link rel="modulepreload" href="/static/ui/{_esc(name)}">'
+        for name in resolved_files
+    ]
     return '\n'.join(tags) + ('\n' if tags else '')
 
 

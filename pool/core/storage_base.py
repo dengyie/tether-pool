@@ -315,6 +315,12 @@ class StorageBase:
             conn = sqlite3.connect(self.telemetry_db_path, timeout=10.0)
             conn.row_factory = sqlite3.Row
             try:
+                # Enable INCREMENTAL auto_vacuum on fresh telemetry DBs before WAL initializes page 1.
+                has_tables = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' LIMIT 1"
+                ).fetchone() is not None
+                if not has_tables:
+                    conn.execute("PRAGMA auto_vacuum = INCREMENTAL;")
                 conn.execute("PRAGMA journal_mode = WAL;")
                 conn.execute("PRAGMA synchronous = NORMAL;")
                 conn.execute("PRAGMA wal_autocheckpoint = 1000;")
@@ -338,6 +344,14 @@ class StorageBase:
 
     def _init_telemetry_db(self):
         with self._get_telemetry_conn() as tconn:
+            try:
+                has_tables = tconn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' LIMIT 1"
+                ).fetchone() is not None
+                if not has_tables:
+                    tconn.execute("PRAGMA auto_vacuum = INCREMENTAL;")
+            except sqlite3.OperationalError:
+                pass
             tconn.executescript("""
                 CREATE TABLE IF NOT EXISTS probe_history (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,

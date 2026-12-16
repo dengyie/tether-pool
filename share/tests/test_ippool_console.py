@@ -321,6 +321,265 @@ class IpPoolConsoleTests(unittest.TestCase):
         self.assertIn("ippool.pool.probe", audit_text)
         self.assertNotIn("NEVER_LOG_ME_SECRET_999", audit_text)
 
+    def test_wave4_slots_hygiene_batch_probe_circuit_and_quarantines(self):
+        import pool_admin
+
+        calls = []
+
+        def _fake(cfg, method, path, **kw):
+            calls.append((method, path, kw.get("body")))
+            if path.startswith("/v1/observability/summary"):
+                return 200, {
+                    "pool_health": {"total_nodes": 10, "by_status": {"healthy": 8}, "share_mapped": {"alive": 8}},
+                    "regions": {},
+                    "egress_types": {},
+                    "tiers": {},
+                    "share_export": {
+                        "count": 1,
+                        "eligible": 8,
+                        "qualified": 4,
+                        "generation": 6,
+                        "membership_hash": "h2",
+                        "regions": {"hk": 1},
+                        "share_allow_nodes": [],
+                        "share_deny_nodes": [],
+                        "selected_nodes": [
+                            {"name": "clash-1", "region": "hk", "status": "healthy", "quality_score": 90.0}
+                        ],
+                    },
+                    "bindings": {"total": 0, "by_region": {}},
+                    "quarantines": {"active_nodes": 1, "by_service": {"grok": 1}},
+                    "backbone": {"entries_total": 0, "entries_published": 0, "latency_pairs": 0, "reconcile": None},
+                    "health_events": {"buffered": 0, "capacity": 500, "counts_by_source": {}, "recent": []},
+                }
+            if path == "/v1/subscriptions/refresh":
+                return 202, {"contract_version": "subscriptions.v1", "job": {"id": "job-43", "target": "sub", "slots": [43, 44]}}
+            if path == "/v1/subscriptions/hygiene":
+                dry = bool((kw.get("body") or {}).get("dry_run", True))
+                return 200, {
+                    "dry_run": dry,
+                    "candidates": [{"slot": 17, "env_key": "SUB17_URL", "reasons": ["zero_healthy_streak"]}],
+                    "disabled_slots": [] if dry else [17],
+                    "disabled_count": 0 if dry else 1,
+                    "skipped_too_new": [],
+                    "skipped_guardrail": [],
+                    "remaining_enabled": 24,
+                }
+            if path == "/v1/nodes/share-policy/batch":
+                return 200, {"updated_count": 2, "not_found": [], "results": []}
+            if path.startswith("/v1/probe/test_node"):
+                return 200, {"node_name": "clash-1", "success": True, "exit_ip": "203.0.113.5", "latency_ms": 42.1}
+            if path.startswith("/v1/circuit/reset"):
+                return 200, {"message": "Node clash-1 circuit reset to healthy"}
+            if path.startswith("/v1/feedback/bans"):
+                return 200, {
+                    "items": [
+                        {
+                            "ban_id": "ban-active-1",
+                            "service": "grok",
+                            "account": "SECRET_ACC_DO_NOT_ECHO",
+                            "node_name": "clash-1",
+                            "exit_ip": "203.0.113.5",
+                            "isp": "Cloudflare",
+                            "reason": "http_405",
+                            "evidence": {"raw_secret": "SECRET_EVIDENCE_DO_NOT_ECHO"},
+                            "quarantined_until": "2099-01-01T00:00:00Z",
+                            "released_at": None,
+                            "created_at": "2026-12-16T00:00:00",
+                        },
+                        {
+                            "ban_id": "ban-released-2",
+                            "service": "grok",
+                            "account": "acc2",
+                            "node_name": "clash-2",
+                            "reason": "http_405",
+                            "quarantined_until": "2099-01-01T00:00:00Z",
+                            "released_at": "2026-12-16T01:00:00",
+                            "created_at": "2026-12-16T00:00:00",
+                        },
+                        {
+                            "ban_id": "ban-expired-3",
+                            "service": "zcode",
+                            "account": "acc3",
+                            "node_name": "clash-3",
+                            "reason": "http_405",
+                            "quarantined_until": "2020-01-01T00:00:00",
+                            "released_at": None,
+                            "created_at": "2020-01-01T00:00:00",
+                        },
+                    ]
+                }
+            if path.startswith("/v1/feedback/ban/release"):
+                return 200, {"success": True, "service": "grok", "node_id": "clash-1", "released": 1}
+            return 200, {}
+
+        # Non-admin isolation checks for new routes
+        self.assertEqual(self._req("/ippool/api/quarantines")[0], 401)
+        self.assertEqual(self._req("/ippool/api/quarantines", cookie=self._member_cookie())[0], 403)
+        for p, body in (
+            ("/ippool/api/subscriptions/hygiene", {"dry_run": True}),
+            ("/ippool/api/nodes/share-policy/batch", {"names": ["n1"], "policy": "allow"}),
+            ("/ippool/api/nodes/probe", {"name": "n1"}),
+            ("/ippool/api/nodes/reset-circuit", {"name": "n1"}),
+            ("/ippool/api/quarantines/release", {"service": "grok", "node_id": "n1"}),
+        ):
+            self.assertEqual(
+                self._req(p, cookie=self._member_cookie(), csrf=self.csrf_tok, json_body=body)[0],
+                403,
+                p,
+            )
+            self.assertEqual(
+                self._req(p, cookie=self._admin_cookie(), json_body=body)[0],
+                403,
+                f"csrf required for {p}",
+            )
+
+        with (
+            mock.patch.object(pool_admin, "_pool_request", side_effect=_fake),
+            mock.patch.object(
+                self.srv_mod.STATE,
+                "invalidate_pool_feed_cache",
+                return_value={"status": "fresh", "count": 30},
+            ) as m_inv,
+        ):
+            # Overview exposes local.uptime_s
+            st_ov, _, raw_ov = self._req("/ippool/api/overview", cookie=self._admin_cookie())
+            self.assertEqual(st_ov, 200)
+            ov = json.loads(raw_ov)
+            self.assertIn("uptime_s", ov["local"])
+            self.assertIsInstance(ov["local"]["uptime_s"], int)
+
+            # Targeted slots refresh
+            st_ref, _, raw_ref = self._req(
+                "/ippool/api/subscriptions/refresh",
+                cookie=self._admin_cookie(),
+                csrf=self.csrf_tok,
+                json_body={"target": "sub", "slots": [44, 43, 43]},
+            )
+            self.assertEqual(st_ref, 202)
+            self.assertEqual(json.loads(raw_ref)["job"]["id"], "job-43")
+            ref_call = next(c for c in calls if c[1] == "/v1/subscriptions/refresh")
+            self.assertEqual(ref_call[2]["slots"], [43, 44])
+
+            # Invalid slots -> 422
+            st_bad_slots, _, _ = self._req(
+                "/ippool/api/subscriptions/refresh",
+                cookie=self._admin_cookie(),
+                csrf=self.csrf_tok,
+                json_body={"target": "sub", "slots": [-1]},
+            )
+            self.assertEqual(st_bad_slots, 422)
+
+            # Hygiene dry_run=true (strips csrf, no audit)
+            st_hd, _, _ = self._req(
+                "/ippool/api/subscriptions/hygiene",
+                cookie=self._admin_cookie(),
+                csrf=self.csrf_tok,
+                json_body={"dry_run": True, "min_fail_streak": 5, "csrf": self.csrf_tok},
+            )
+            self.assertEqual(st_hd, 200)
+            hyg_call = next(c for c in calls if c[1] == "/v1/subscriptions/hygiene")
+            self.assertNotIn("csrf", hyg_call[2])
+
+            # Hygiene dry_run=false -> audits ippool.sub.hygiene
+            st_hx, _, raw_hx = self._req(
+                "/ippool/api/subscriptions/hygiene",
+                cookie=self._admin_cookie(),
+                csrf=self.csrf_tok,
+                json_body={"dry_run": False, "min_zero_healthy_streak": 3},
+            )
+            self.assertEqual(st_hx, 200)
+            self.assertEqual(json.loads(raw_hx)["disabled_slots"], [17])
+
+            # Batch share policy ({names, policy}) -> refreshes pool_feed ONCE
+            st_bp, _, raw_bp = self._req(
+                "/ippool/api/nodes/share-policy/batch",
+                cookie=self._admin_cookie(),
+                csrf=self.csrf_tok,
+                json_body={"names": ["clash-1", "clash-2"], "policy": "allow"},
+            )
+            self.assertEqual(st_bp, 200)
+            m_inv.assert_called_once_with(refresh=True)
+            self.assertEqual(json.loads(raw_bp)["pool_feed"]["count"], 30)
+
+            # Single node probe + circuit reset
+            st_np, _, raw_np = self._req(
+                "/ippool/api/nodes/probe",
+                cookie=self._admin_cookie(),
+                csrf=self.csrf_tok,
+                json_body={"name": "clash-1"},
+            )
+            self.assertEqual(st_np, 200)
+            self.assertEqual(json.loads(raw_np)["exit_ip"], "203.0.113.5")
+
+            st_rc, _, _ = self._req(
+                "/ippool/api/nodes/reset-circuit",
+                cookie=self._admin_cookie(),
+                csrf=self.csrf_tok,
+                json_body={"name": "clash-1"},
+            )
+            self.assertEqual(st_rc, 200)
+
+            # Quarantines list & release (must strip secret account/evidence)
+            st_q, _, raw_q = self._req("/ippool/api/quarantines?service=grok", cookie=self._admin_cookie())
+            self.assertEqual(st_q, 200)
+            q_str = raw_q.decode("utf-8")
+            self.assertNotIn("SECRET_ACC_DO_NOT_ECHO", q_str)
+            self.assertNotIn("SECRET_EVIDENCE_DO_NOT_ECHO", q_str)
+            q_data = json.loads(q_str)
+            self.assertTrue(q_data["ok"])
+            self.assertEqual(q_data["total_active"], 1)
+            self.assertEqual(len(q_data["active"]), 1)
+            self.assertEqual(q_data["active"][0]["ban_id"], "ban-active-1")
+            self.assertEqual(len(q_data["history"]), 2)
+
+            st_rel, _, raw_rel = self._req(
+                "/ippool/api/quarantines/release",
+                cookie=self._admin_cookie(),
+                csrf=self.csrf_tok,
+                json_body={"service": "grok", "node_id": "clash-1"},
+            )
+            self.assertEqual(st_rel, 200)
+            self.assertTrue(json.loads(raw_rel)["success"])
+
+        audit_text = self.users_mod.audit_file().read_text(encoding="utf-8")
+        self.assertIn("ippool.sub.hygiene", audit_text)
+        self.assertIn("ippool.node.share_policy_batch", audit_text)
+        self.assertIn("ippool.node.probe", audit_text)
+        self.assertIn("ippool.node.reset_circuit", audit_text)
+        self.assertIn("ippool.quarantine.release", audit_text)
+
+    def test_fetch_quarantines_requires_admin_token_or_service_on_401(self):
+        import pool_admin
+
+        read_only_cfg = pool_admin.PoolAdminConfig(
+            api_base="http://127.0.0.1:9100",
+            read_token="read-only-token",
+            admin_token="",
+        )
+        with mock.patch.object(pool_admin, "_pool_request", return_value=(401, {"error": "Unauthorized"})):
+            code, payload = pool_admin.fetch_quarantines(service="", cfg=read_only_cfg)
+        self.assertEqual(code, 401)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["error"], "需配置 SHARE_POOL_ADMIN_TOKEN 或指定 service")
+
+        # When service is specified and upstream authorizes it, returns 200 cleanly
+        with mock.patch.object(pool_admin, "_pool_request", return_value=(200, {"items": []})):
+            code_svc, payload_svc = pool_admin.fetch_quarantines(service="grok", cfg=read_only_cfg)
+        self.assertEqual(code_svc, 200)
+        self.assertTrue(payload_svc["ok"])
+
+        # With admin_token configured, service="" works seamlessly
+        admin_cfg = pool_admin.PoolAdminConfig(
+            api_base="http://127.0.0.1:9100",
+            read_token="admin-secret",
+            admin_token="admin-secret",
+        )
+        with mock.patch.object(pool_admin, "_pool_request", return_value=(200, {"items": []})):
+            code_adm, payload_adm = pool_admin.fetch_quarantines(service="", cfg=admin_cfg)
+        self.assertEqual(code_adm, 200)
+        self.assertTrue(payload_adm["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

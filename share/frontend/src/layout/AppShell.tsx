@@ -54,7 +54,7 @@ const ADMIN_ROUTES: NavRoute[] = [
 ];
 
 const MOBILE_TAB_IDS_MEMBER = ["dashboard", "nodes", "clients", "docs"] as const;
-const MOBILE_TAB_IDS_ADMIN = ["dashboard", "nodes", "clients", "admin"] as const;
+const MOBILE_TAB_IDS_ADMIN = ["dashboard", "nodes", "clients", "admin", "ippool"] as const;
 
 const MOBILE_SHORT_LABELS: Record<string, string> = {
   dashboard: "中心",
@@ -62,6 +62,7 @@ const MOBILE_SHORT_LABELS: Record<string, string> = {
   clients: "客户端",
   docs: "文档",
   admin: "管理",
+  ippool: "IP池",
 };
 
 function getRoutesForRole(role: UserRole): NavRoute[] {
@@ -321,7 +322,7 @@ const AppShellInner: React.FC<AppShellProps> = ({
             active={active}
             label="快捷导航"
             onChange={(id) => navigateById(id)}
-            className="!bg-[var(--surface)]/82 shadow-[var(--shadow-lift)] mc-glass-chrome"
+            className="!bg-[var(--surface-opaque)] !backdrop-blur-xl shadow-[var(--shadow-lift)] mc-glass-chrome"
           />
         </div>
       )}

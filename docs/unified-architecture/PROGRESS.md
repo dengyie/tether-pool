@@ -1,6 +1,8 @@
 # Monorepo migration progress
 
-Updated: 2026-12-13 (Asia/Singapore)
+Updated: 2026-12-16 (Asia/Singapore)
+
+> **Wave 4 / v2.0 Deep Iteration Active (2026-12-16)**: Live task tracking, subagent ownership matrix, API/contract deltas, and acceptance gates for the current deep-iteration wave are maintained in [深度迭代开发文档.md](./深度迭代开发文档.md).
 
 ## Phase 0 — design and source verification
 
@@ -472,3 +474,21 @@ Status: implemented and verified (closing remaining actionable architecture TODO
   - Standardized all OpenAPI schemas under `contracts/openapi/*.yaml` to `3.1.0`, added `health-events.v1.yaml` and examples (`clash-export.v1.json`, `health-events.v1.json`), added `contracts/validate_contracts.py` and `contracts/check_breaking.py`, and wired `.github/workflows/contracts.yml` + `shared/tests/test_contracts.py`.
 - **Security Hygiene (`c91c075`)**:
   - Added `.gitleaks.toml`, `.pre-commit-config.yaml`, `.env.example`, and `.env.*` `.gitignore` hardening across `dengyie/tether-pool`.
+
+## Wave 4 / v2.0 Deep Iteration (Zero-Stale-Cache UI, Targeted Slot Refresh, Source Hygiene & Governance) — 2026-12-16
+
+Status: M0–M5 implemented, verified locally & Playwright-audited (`0` P0, all 6 P1 & visual polish closed, Senior Review **APPROVE**); releasing Wave 3 / M6. Full tracking in [深度迭代开发文档.md](./深度迭代开发文档.md).
+
+- **M1 Frontend Caching & Admin Discoverability (`share/`)**:
+  - Enabled Vite `build.manifest: 'manifest.json'` and `hashCharacters: 'hex'` `chunk-<name>-[hash:8].js` filenames (`share/frontend/vite.config.ts`), resolved dynamically via mtime+size-cached manifest preloads in `share/src/ui/shell.py`, served with `Cache-Control: public, max-age=31536000, immutable` on hashed chunks while keeping `/static/ui/manifest.json` `404` (`share/src/web/base.py`), and strictly isolating `page-ippool` / `clash-globe` from non-authorized routes.
+  - Extended admin mobile `BottomTabBar` (`AppShell.tsx`) to 5 tabs including `IP池` (without modifying member/anon routes), added `"IP-Pool 运维台"` shortcut button on `AdminPage.tsx`, and wired `#section` hash routing in `IpPoolPage.tsx`.
+- **M2 Targeted Refresh & Source Hygiene (`pool/`, `contracts/`, `share/`)**:
+  - Added `--slots` targeted single/multi-slot refresh to `pool/scripts/sub_pool_refresh.py` preserving non-targeted proxies, listeners, `nodes.yaml`, `sub_slots.json`, and bindings with target-port rollback gates and `.sub_registry.lock` coordination (`FAILS_STATE` + `zero_healthy_streak` / `last_healthy_at` tracking).
+  - Added `POST /v1/subscriptions/hygiene` (`pool/core/subscription_registry.py`, `pool/api/routes_subscriptions.py`) with atomic `_locked()` `min_age_hours` / `min_remaining_enabled` guardrails and reversible `# DISABLED_HYGIENE` soft-disable, plus `HygieneDrawer` & per-source `"仅刷新"` in `/ippool`.
+- **M3 Governance Deepening & Cross-Service Health Events (`pool/`, `contracts/`, `share/`)**:
+  - Added `POST /v1/nodes/share-policy/batch` (last-wins dedupe + single export cache invalidation), non-secret `selected_nodes` Top-30 preview in `/v1/observability/summary`, `Prober` `on_health_transition` + opt-in `NodePool` `SHARE_HEALTH_EVENTS_PUSH=1` event push (`source="share"`), fail-closed `ADMIN_OPERATOR_PATHS` auth (`pool/api/auth.py`), and `NodeInspectorDrawer` (race-guarded probe/reset circuit), Section 4 multi-select/residential preset, and Section 5 Quarantines + Outbox Cutover Board.
+- **M4 Telemetry Reclamation & Reconcile Noise Floor (`pool/`)**:
+  - Enabled `PRAGMA auto_vacuum = INCREMENTAL` for fresh telemetry DBs, best-effort `incremental_vacuum(2000)` in `prune_event_tables()`, and added `pool/scripts/reclaim_telemetry_db.py` (`--dry-run` / `--apply` / `--backup-to`).
+  - Added backwards-compatible `min_drift_bytes` (`default=0` in API, `default=65536` in `check_outbox_cutover.py` and `IP_POOL_RECONCILE_MIN_DRIFT_BYTES` in `routes_observability.py`) aligned with UI Cutover Board.
+- **M5 Local & Visual Verification**:
+  - `contracts/validate_contracts.py` (13 artifacts PASS), `contracts/check_breaking.py` (OK), `shared/tests` (12/12 PASS), `share/frontend` (`tsc` + `vitest` 35/35 PASS + clean hashed build), `ruff` (PASS), `gitleaks` (0 leaks), Playwright Chromium 4-quadrant visual/runtime re-audit (`40` route views + `8` drawer checks `200`/0 errors/0 overflow), Senior Code Review **APPROVE**.

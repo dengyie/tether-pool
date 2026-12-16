@@ -80,6 +80,15 @@ paths:
         - name: events_limit
           in: query
           schema: {type: integer, minimum: 1, maximum: 100, default: 20}
+        - name: share_limit
+          in: query
+          schema: {type: integer, minimum: 1, maximum: 100, default: 30}
+        - name: share_min_score
+          in: query
+          schema: {type: integer, minimum: 0, maximum: 100, default: 65}
+        - name: min_drift_bytes
+          in: query
+          schema: {type: integer, minimum: 0, maximum: 1073741824, default: 65536}
       responses:
         '200':
           description: Unified non-secret telemetry snapshot for admin consoles and dashboards
@@ -128,6 +137,40 @@ components:
         recorded_at: {type: string}
         latency_ms: {type: [number, 'null']}
         reason: {type: string}
+    ShareExportSelectedNode:
+      type: object
+      description: Strictly non-secret summary of a selected Clash share-mode export node
+      required: [name, region, status, share_status, quality_score, export_score]
+      properties:
+        name: {type: string}
+        region: {type: string}
+        status: {type: string}
+        share_status: {type: string, enum: [alive, suspect, dead, unmanaged]}
+        quality_score: {type: number}
+        export_score: {type: integer}
+        latency_ms: {type: [number, 'null']}
+        egress_type: {type: string}
+        tier: {type: string}
+        source: {type: string}
+        share_policy: {type: string, enum: [allow, deny, auto]}
+    ShareExportSummary:
+      type: object
+      properties:
+        count: {type: integer}
+        eligible: {type: integer}
+        qualified: {type: integer}
+        generation: {type: integer}
+        membership_hash: {type: string}
+        regions: {type: object, additionalProperties: {type: integer}}
+        share_allow_nodes:
+          type: array
+          items: {type: string}
+        share_deny_nodes:
+          type: array
+          items: {type: string}
+        selected_nodes:
+          type: array
+          items: {$ref: '#/components/schemas/ShareExportSelectedNode'}
     ObservabilitySummary:
       type: object
       required: [generated_at, contract_version, pool_health, regions, egress_types, tiers, share_export, bindings, quarantines, backbone, health_events]
@@ -138,7 +181,7 @@ components:
         regions: {type: object}
         egress_types: {type: object}
         tiers: {type: object}
-        share_export: {type: object}
+        share_export: {$ref: '#/components/schemas/ShareExportSummary'}
         bindings: {type: object}
         quarantines: {type: object}
         backbone: {type: object}
