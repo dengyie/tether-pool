@@ -39,6 +39,7 @@ a slot.
 """
 
 import hashlib
+import os
 import re
 from collections import Counter
 from dataclasses import dataclass, field
@@ -53,7 +54,35 @@ _SERVABLE_STATUSES = frozenset({"healthy"})
 
 SHARE_ALLOW_TAG = "share_allow"
 SHARE_DENY_TAG = "share_deny"
+PRIVATE_EXCLUDED_TAGS = frozenset({"private", "owner_only", "self_hosted"})
+RESIDENTIAL_TAGS = frozenset({"residential", "static-isp"})
 DEFAULT_EXCLUDED_TAGS = frozenset({"residential", "private", "owner_only", SHARE_DENY_TAG})
+
+
+def _normalized_tags(node: ProxyNode) -> Set[str]:
+    return {s for s in (str(t).strip().lower() for t in (node.tags or []) if t) if s}
+
+
+def is_residential_node(node: ProxyNode) -> bool:
+    """Return True if a node is tagged or typed as residential / static-ISP."""
+    if _normalized_tags(node) & RESIDENTIAL_TAGS:
+        return True
+    return str(getattr(node, "egress_type", "") or "").strip().lower() == "residential"
+
+
+def export_share_include_residential(state: Any = None) -> bool:
+    """Return True when share export & scoped gateway include overseas residential nodes."""
+    if state is not None:
+        raw = getattr(state, "_EXPORT_CLASH_SHARE_INCLUDE_RESIDENTIAL", None)
+        if raw is not None:
+            if isinstance(raw, bool):
+                return raw
+            if isinstance(raw, str):
+                return raw.strip().lower() in ("1", "true", "yes", "on")
+            return bool(raw)
+    return os.environ.get("IP_POOL_EXPORT_SHARE_INCLUDE_RESIDENTIAL", "0").strip().lower() in (
+        "1", "true", "yes", "on"
+    )
 
 
 def is_node_export_shareable(
@@ -67,14 +96,13 @@ def is_node_export_shareable(
     """Return True if a node passes the Clash export shareability guard."""
     if exclude_cn and is_cn_region(node.region):
         return False
-    tags = {str(t).strip().lower() for t in (node.tags or []) if t}
+    tags = _normalized_tags(node)
     if SHARE_DENY_TAG in tags:
         return False
-    if exclude_residential:
-        if (tags & DEFAULT_EXCLUDED_TAGS) and SHARE_ALLOW_TAG not in tags:
-            return False
-        if "self_hosted" in tags and SHARE_ALLOW_TAG not in tags:
-            return False
+    if (tags & PRIVATE_EXCLUDED_TAGS) and SHARE_ALLOW_TAG not in tags:
+        return False
+    if exclude_residential and is_residential_node(node) and SHARE_ALLOW_TAG not in tags:
+        return False
     if exclude_native and node.egress_type in ("native_ipv4", "native_ipv6") and SHARE_ALLOW_TAG not in tags:
         return False
     if exclude_warp and node.egress_type == "warp_ipv6" and SHARE_ALLOW_TAG not in tags:
@@ -171,6 +199,8 @@ class SelectionConfig:
     use_source_diversity: bool = False
     region_floors: Dict[str, int] = field(default_factory=dict)
     deprioritize_misc: bool = False
+    prioritize_share_allow: bool = False
+    residential_floor: int = 0
 
 
 @dataclass
@@ -303,6 +333,7 @@ def summarize_selection(chosen: Sequence[ProxyNode]) -> Tuple[Dict[str, Any], in
         "fault_domains": dict(fault_domains),
         "sources": dict(sources),
         "ipv4_capable": sum(1 for n in chosen if is_ipv4_capable(n)),
+        "residential_count": sum(1 for n in chosen if is_residential_node(n)),
     }
     return composition, fd_max, membership_hash(names)
 
@@ -333,16 +364,18 @@ def _dedupe(
     out: List[ProxyNode] = []
     margin = max(0, int(getattr(cfg, "upgrade_margin", 0)))
     deprio_misc = bool(getattr(cfg, "deprioritize_misc", False))
-    if prev_names:
-        candidates = sorted(
-            ordered,
-            key=lambda n: (
-                1 if (deprio_misc and is_misc_region(n.region)) else 0,
-                -(export_score(n) + (margin if n.name in prev_names else 0)),
-                0 if n.name in prev_names else 1,
-                quality_key(n),
-            ),
-        )
+    prio_allow = bool(getattr(cfg, "prioritize_share_allow", False))
+    if prio_allow or prev_names:
+        def _dedupe_key(n: ProxyNode) -> Tuple[Any, ...]:
+            allow_rank = 0 if (prio_allow and SHARE_ALLOW_TAG in _normalized_tags(n)) else 1
+            misc_rank = 1 if (deprio_misc and is_misc_region(n.region)) else 0
+            if prev_names:
+                inc_bonus = margin if n.name in prev_names else 0
+                inc_rank = 0 if n.name in prev_names else 1
+                return (allow_rank, misc_rank, -(export_score(n) + inc_bonus), inc_rank, quality_key(n))
+            return (allow_rank, misc_rank, *quality_key(n))
+
+        candidates = sorted(ordered, key=_dedupe_key)
     else:
         candidates = ordered
     for node in candidates:
@@ -356,7 +389,7 @@ def _dedupe(
         if exit_ip:
             seen_exit_ip.add(exit_ip)
         out.append(node)
-    if prev_names:
+    if prio_allow or prev_names:
         out.sort(key=lambda n: _selection_rank_key(n, deprioritize_misc=deprio_misc))
     return out
 
@@ -374,11 +407,13 @@ def _apply_caps(
     band) never move membership, so the pool converges instead of rotating.
 
     Passes, in order:
-      1. reserve configured per-region floors (incumbents first, then deficit fill)
-      2. non-`misc` incumbents keep remaining slots, then free slots are filled
-      3. when `deprioritize_misc` is True, `misc` incumbents/newcomers backfill unused slots
-      4. material upgrades only, at most `max_new`, displacing the weakest
-         floor-safe member
+      0.   when `prioritize_share_allow` is True, reserve eligible `share_allow` nodes
+      0.5. when `residential_floor > 0`, reserve residential/static-ISP floor deficit
+      1.   reserve configured per-region floors (incumbents first, then deficit fill)
+      2.   non-`misc` incumbents keep remaining slots, then free slots are filled
+      3.   when `deprioritize_misc` is True, `misc` incumbents/newcomers backfill unused slots
+      4.   material upgrades only, at most `max_new`, displacing the weakest
+           floor-safe member
 
     The budget is consumed only when a newcomer is actually admitted, so a
     challenger blocked by the fault-domain cap cannot burn the budget of a
@@ -391,6 +426,8 @@ def _apply_caps(
     reg_cap = int(getattr(cfg, "region_cap", 0))
     use_src_div = bool(getattr(cfg, "use_source_diversity", False))
     deprio_misc = bool(getattr(cfg, "deprioritize_misc", False))
+    prio_allow = bool(getattr(cfg, "prioritize_share_allow", False))
+    res_floor = min(limit, max(0, int(getattr(cfg, "residential_floor", 0) or 0)))
     floors = _normalize_region_floors(getattr(cfg, "region_floors", None))
     floor_keys = frozenset(floors)
     budget = int(cfg.max_new) if prev_names and int(cfg.max_new) >= 0 else -1
@@ -400,6 +437,11 @@ def _apply_caps(
     region_counts: Counter = Counter()
     floor_counts: Counter = Counter()
     seen_exit_ip = set()
+    allow_count = 0
+    res_count = 0
+
+    def _has_share_allow(node: ProxyNode) -> bool:
+        return SHARE_ALLOW_TAG in _normalized_tags(node)
 
     def _region_key(node: ProxyNode) -> str:
         return canonical_region(node.region) or "unknown"
@@ -411,6 +453,15 @@ def _apply_caps(
         return floor_bucket_of(node.region, floor_keys)
 
     def _is_floor_protected(candidate: ProxyNode, incoming: ProxyNode) -> bool:
+        if prio_allow and _has_share_allow(candidate) and not _has_share_allow(incoming):
+            return True
+        if (
+            res_floor > 0
+            and is_residential_node(candidate)
+            and res_count <= res_floor
+            and not is_residential_node(incoming)
+        ):
+            return True
         if not floors:
             return False
         c_fb = _floor_key(candidate)
@@ -429,6 +480,7 @@ def _apply_caps(
         return True
 
     def _add(node: ProxyNode) -> None:
+        nonlocal allow_count, res_count
         chosen.append(node)
         chosen_names.add(node.name)
         div_counts[_div_key(node)] += 1
@@ -436,11 +488,16 @@ def _apply_caps(
         fb = _floor_key(node)
         if fb is not None:
             floor_counts[fb] += 1
+        if _has_share_allow(node):
+            allow_count += 1
+        if is_residential_node(node):
+            res_count += 1
         exit_ip = (node.exit_ip or "").strip()
         if exit_ip:
             seen_exit_ip.add(exit_ip)
 
     def _drop(node: ProxyNode) -> None:
+        nonlocal allow_count, res_count
         chosen.remove(node)
         chosen_names.discard(node.name)
         div_counts[_div_key(node)] -= 1
@@ -448,6 +505,10 @@ def _apply_caps(
         fb = _floor_key(node)
         if fb is not None:
             floor_counts[fb] -= 1
+        if _has_share_allow(node):
+            allow_count -= 1
+        if is_residential_node(node):
+            res_count -= 1
         exit_ip = (node.exit_ip or "").strip()
         if exit_ip:
             seen_exit_ip.discard(exit_ip)
@@ -460,6 +521,31 @@ def _apply_caps(
                 continue
             if predicate(node) and _fits(node):
                 _add(node)
+
+    # 0) Reserve eligible share_allow nodes first (incumbents first, then newcomers).
+    if prio_allow:
+        share_allow_cap = max(1, min(limit, max(20, int(limit * 0.25))))
+        if prev_names:
+            _fill_pass(
+                lambda n: (
+                    n.name in prev_names
+                    and allow_count < share_allow_cap
+                    and _has_share_allow(n)
+                )
+            )
+        _fill_pass(lambda n: allow_count < share_allow_cap and _has_share_allow(n))
+
+    # 0.5) Reserve residential floor deficit (Pass 0 residential nodes count in res_count).
+    if res_floor > 0:
+        if prev_names:
+            _fill_pass(
+                lambda n: (
+                    n.name in prev_names
+                    and res_count < res_floor
+                    and is_residential_node(n)
+                )
+            )
+        _fill_pass(lambda n: res_count < res_floor and is_residential_node(n))
 
     # 1) Reserve configured region floors (incumbents first, then deficit fill).
     if floors:
@@ -485,7 +571,7 @@ def _apply_caps(
             _fill_pass(lambda n: n.name in prev_names and is_misc_region(n.region))
         _fill_pass(lambda n: is_misc_region(n.region))
 
-    # 4) Material upgrades (Pass 3 hysteresis displacement): a challenger must beat
+    # 4) Material upgrades (hysteresis displacement): a challenger must beat
     #    the weakest floor-safe member's score outright. Equal band means only
     #    jitter separated them -> keep the incumbent.
     if budget != 0 and len(chosen) >= limit and chosen:
@@ -502,7 +588,7 @@ def _apply_caps(
                 key=lambda c: _selection_rank_key(c, deprioritize_misc=deprio_misc),
             )
             if not _beats_for_displacement(node, weakest, deprioritize_misc=deprio_misc):
-                if not floors and not deprio_misc:
+                if not floors and not deprio_misc and not prio_allow and res_floor <= 0:
                     break
                 continue
             _drop(weakest)

@@ -278,6 +278,7 @@ def test_export_clash_payload_carries_generation_and_egress_fields(client):
     assert data["eligible"] == 1
     assert set(data["composition"]) == {
         "regions", "egress_types", "fault_domains", "sources", "ipv4_capable",
+        "residential_count",
     }
     assert data["composition"]["ipv4_capable"] == 1
 

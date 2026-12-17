@@ -152,6 +152,9 @@ _EXPORT_CLASH_SHARE_SOURCE_CAP = int(os.environ.get("IP_POOL_EXPORT_SHARE_SOURCE
 _EXPORT_CLASH_SHARE_EXCLUDE_WARP = os.environ.get(
     "IP_POOL_EXPORT_SHARE_EXCLUDE_WARP", "1"
 ).strip().lower() not in ("0", "false", "no", "off")
+_EXPORT_CLASH_SHARE_INCLUDE_RESIDENTIAL = os.environ.get(
+    "IP_POOL_EXPORT_SHARE_INCLUDE_RESIDENTIAL", "0"
+).strip().lower() in ("1", "true", "yes", "on")
 _EXPORT_SECRET = os.environ.get("GATEWAY_EXPORT_SECRET", "").strip()
 # Generation cache for /v1/export/clash (single generation per probe sweep; refreshed
 # by lifecycle.scheduled_probe_sweep and lazily on cold start/TTL expiry).

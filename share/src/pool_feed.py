@@ -57,6 +57,9 @@ _REGION_FLAGS = {
     "de": "🇩🇪 DE", "gb": "🇬🇧 GB", "kr": "🇰🇷 KR", "nl": "🇳🇱 NL",
     "fr": "🇫🇷 FR", "ca": "🇨🇦 CA", "au": "🇦🇺 AU", "in": "🇮🇳 IN",
     "th": "🇹🇭 TH", "vn": "🇻🇳 VN", "id": "🇮🇩 ID", "ph": "🇵🇭 PH",
+    "lt": "🇱🇹 LT", "ro": "🇷🇴 RO", "cz": "🇨🇿 CZ", "hu": "🇭🇺 HU",
+    "at": "🇦🇹 AT", "be": "🇧🇪 BE", "dk": "🇩🇰 DK", "ie": "🇮🇪 IE",
+    "pt": "🇵🇹 PT", "gr": "🇬🇷 GR", "ua": "🇺🇦 UA",
 }
 _REGIONAL_GROUP_ORDER: Tuple[str, ...] = (
     "🇭🇰 香港",
@@ -70,10 +73,14 @@ _REGIONAL_GROUP_ORDER: Tuple[str, ...] = (
 _EU_FLAGS: Tuple[str, ...] = (
     "🇩🇪", "🇬🇧", "🇳🇱", "🇫🇷", "🇨🇭", "🇮🇹", "🇪🇸", "🇵🇱",
     "🇸🇪", "🇫🇮", "🇳🇴", "🇷🇴", "🇨🇿", "🇱🇻", "🇺🇦",
+    "🇱🇹", "🇦🇹", "🇧🇪", "🇩🇰", "🇮🇪", "🇵🇹", "🇬🇷", "🇭🇺",
+    "🇧🇬", "🇸🇰", "🇸🇮", "🇭🇷", "🇪🇪",
 )
 _EU_ISOS: Tuple[str, ...] = (
     "DE", "GB", "NL", "FR", "CH", "IT", "ES", "PL",
     "SE", "FI", "NO", "RO", "CZ", "LV", "UA",
+    "LT", "AT", "BE", "DK", "IE", "PT", "GR", "HU",
+    "BG", "SK", "SI", "HR", "EE",
 )
 _FLAG_TO_REGIONAL_LABEL: Dict[str, str] = {
     "🇭🇰": "🇭🇰 香港",
@@ -335,6 +342,7 @@ def _extract_display_meta(raw: Dict[str, Any], clean: Dict[str, Any], fetched_at
         "region": str(raw.get("region") or "").strip(),
         "score": score,
         "private": _is_private_server(str(clean.get("server") or "")),
+        "residential": bool(raw.get("residential") or ("🏠家宽" in clean["name"])),
         "fetched_at": fetched_at_iso,
     }
 
@@ -385,6 +393,7 @@ def load_display_meta(cfg: PoolFeedConfig) -> Tuple[Dict[str, Dict[str, Any]], s
                 "region": "",
                 "score": None,
                 "private": _is_private_server(str(p.get("server") or "")),
+                "residential": bool(p.get("residential") or ("🏠家宽" in p["name"])),
                 "fetched_at": fetched_at,
             }
     return rebuilt, fetched_at, contract
@@ -557,6 +566,28 @@ def fetch_feed(
         return [], "unavailable", f"error:{type(exc).__name__}"
 
 
+def _url_test_group(name: str, proxies: List[str]) -> Dict[str, Any]:
+    """Build a standard lazy Clash url-test proxy-group entry."""
+    return {
+        "name": name,
+        "type": "url-test",
+        "url": "http://www.gstatic.com/generate_204",
+        "interval": 300,
+        "tolerance": 80,
+        "lazy": True,
+        "proxies": proxies,
+    }
+
+
+def _is_residential_proxy_name(name: str) -> bool:
+    """Return True when ``name`` marks a non-owner residential pool node."""
+    text = str(name or "").strip()
+    if not text or "[owner]" in text.lower():
+        return False
+    body = text[len(POOL_PREFIX):].strip() if text.startswith(POOL_PREFIX) else text
+    return "🏠家宽" in body
+
+
 def build_overlay(
     proxies: List[Dict[str, Any]],
     cfg: PoolFeedConfig,
@@ -582,16 +613,7 @@ def build_overlay(
         added.append(clone)
     if not added:
         return [], None
-    group = {
-        "name": cfg.group_name,
-        "type": "url-test",
-        "url": "http://www.gstatic.com/generate_204",
-        "interval": 300,
-        "tolerance": 80,
-        "lazy": True,
-        "proxies": [p["name"] for p in added],
-    }
-    return added, group
+    return added, _url_test_group(cfg.group_name, [p["name"] for p in added])
 
 
 def _classify_proxy_region(name: str, prefix: str = POOL_PREFIX) -> Optional[str]:
@@ -621,30 +643,27 @@ def build_regional_groups(
     *,
     min_nodes: int = 2,
 ) -> List[Dict[str, Any]]:
-    """Build deterministic per-region url-test groups preserving feed proxy order."""
+    """Build deterministic residential and per-region url-test groups preserving feed proxy order."""
     threshold = max(1, int(min_nodes))
+    res_members: List[str] = []
     buckets: Dict[str, List[str]] = {label: [] for label in _REGIONAL_GROUP_ORDER}
     for p in proxies:
         if not isinstance(p, dict):
             continue
         name = str(p.get("name") or "").strip()
-        if not name:
+        if not name or "[owner]" in name.lower():
             continue
+        if _is_residential_proxy_name(name):
+            res_members.append(name)
         label = _classify_proxy_region(name, cfg.prefix)
         if label in buckets:
             buckets[label].append(name)
     groups: List[Dict[str, Any]] = []
+    if res_members:
+        groups.append(_url_test_group(f"{cfg.group_name} · 🏠 家宽", res_members))
     for label in _REGIONAL_GROUP_ORDER:
         members = buckets[label]
         if len(members) < threshold:
             continue
-        groups.append({
-            "name": f"{cfg.group_name} · {label}",
-            "type": "url-test",
-            "url": "http://www.gstatic.com/generate_204",
-            "interval": 300,
-            "tolerance": 80,
-            "lazy": True,
-            "proxies": members,
-        })
+        groups.append(_url_test_group(f"{cfg.group_name} · {label}", members))
     return groups

@@ -29,6 +29,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from core.export_selector import (
     Selection,
     SelectionConfig,
+    export_share_include_residential,
     select_nodes,
     summarize_selection,
 )
@@ -66,6 +67,7 @@ class _Entry:
     created_at: float          # wall clock, for the payload
     created_mono: float        # monotonic, for TTL
     last_used_mono: float = 0.0
+    include_residential: Optional[bool] = None
 
 
 @dataclass
@@ -126,12 +128,12 @@ _SHARE_BASE_REGION_FLOORS: Tuple[Tuple[str, int], ...] = (
 )
 
 
-def _scale_share_region_floors(limit: int) -> Dict[str, int]:
-    """Scale base share floors by limit/100 while capping total at int(limit * 0.75)."""
+def _scale_share_region_floors(limit: int, reserved: int = 0) -> Dict[str, int]:
+    """Scale base share floors by limit/100 while capping total + reserved at int(limit * 0.75)."""
     lim = int(limit)
     if lim < 4:
         return {}
-    max_total = int(lim * 0.75)
+    max_total = int(lim * 0.75) - max(0, int(reserved))
     if max_total <= 0:
         return {}
     floors: Dict[str, int] = {}
@@ -171,13 +173,23 @@ def _config(state: Any, key: Tuple[Any, ...]) -> SelectionConfig:
         eff_exclude_warp = bool(getattr(state, "_EXPORT_CLASH_SHARE_EXCLUDE_WARP", True))
         base_max_new = int(getattr(state, "_EXPORT_CLASH_MAX_NEW", 5))
         eff_max_new = max(base_max_new, math.ceil(limit * 0.15))
-        eff_region_floors = {} if region else _scale_share_region_floors(limit)
+        include_res = export_share_include_residential(state)
+        res_floor = 0
+        if include_res and not region and limit >= 4:
+            res_floor = min(
+                max(1, int((15 * limit) / 100.0 + 0.5)),
+                max(1, int(limit * 0.20)),
+            )
+            res_floor = min(res_floor, max(0, int(limit * 0.75)))
+        eff_region_floors = (
+            {} if region else _scale_share_region_floors(limit, reserved=res_floor)
+        )
         return SelectionConfig(
             limit=limit,
             min_score=min_score,
             region=region,
             exclude_cn=bool(getattr(state, "_EXPORT_CLASH_EXCLUDE_CN", True)),
-            exclude_residential=True,
+            exclude_residential=not include_res,
             exclude_native=True,
             exclude_warp=eff_exclude_warp,
             fault_domain_cap=eff_fd_cap,
@@ -186,6 +198,8 @@ def _config(state: Any, key: Tuple[Any, ...]) -> SelectionConfig:
             use_source_diversity=True,
             region_floors=eff_region_floors,
             deprioritize_misc=True,
+            prioritize_share_allow=True,
+            residential_floor=res_floor,
         )
     eff_region_cap = 0 if region else state_region_cap
     return SelectionConfig(
@@ -280,12 +294,14 @@ def _rebuild(
         if (touch_last_used or prev_entry is None)
         else (prev_entry.last_used_mono or prev_entry.created_mono)
     )
+    is_share = len(key) > 3 and key[3] == "share"
     entry = _Entry(
         selection=selection,
         generation=generation,
         created_at=time.time(),
         created_mono=now_mono,
         last_used_mono=last_used_mono,
+        include_residential=export_share_include_residential(state) if is_share else None,
     )
     cache[key] = entry
     _prune_cache(cache)
@@ -372,6 +388,8 @@ def get_export(
 ) -> ExportSnapshot:
     """Serve the current generation, rebuilding on miss/expiry/all-members-gone."""
     key = _key_tuple(limit, min_score, region, mode=mode)
+    is_share = len(key) > 3 and key[3] == "share"
+    current_include_res = export_share_include_residential(state) if is_share else None
     ttl = _ttl(state)
     with _lock(state):
         cache = _cache_map(state)
@@ -380,6 +398,8 @@ def get_export(
         trigger = "cache"
         if entry is None:
             trigger = "cold"
+        elif is_share and entry.include_residential != current_include_res:
+            trigger = "policy"
         else:
             effective_ttl = min(ttl, _EMPTY_TTL_SECONDS) if not entry.selection.nodes else ttl
             if now_mono - entry.created_mono > effective_ttl:

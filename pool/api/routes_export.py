@@ -21,6 +21,7 @@ from core.export_selector import (
     SelectionConfig,
     export_score as _selector_export_score,
     fault_domain_of,
+    is_residential_node,
 )
 from core.models import ProxyNode
 from core.storage_base import canonical_region
@@ -56,12 +57,19 @@ _REGION_FLAGS = {
     "my": "🇲🇾 MY", "tr": "🇹🇷 TR", "br": "🇧🇷 BR", "mx": "🇲🇽 MX",
     "it": "🇮🇹 IT", "es": "🇪🇸 ES", "pl": "🇵🇱 PL", "se": "🇸🇪 SE",
     "fi": "🇫🇮 FI", "no": "🇳🇴 NO", "ch": "🇨🇭 CH", "ru": "🇷🇺 RU",
+    "lt": "🇱🇹 LT", "ro": "🇷🇴 RO", "cz": "🇨🇿 CZ", "hu": "🇭🇺 HU",
+    "at": "🇦🇹 AT", "be": "🇧🇪 BE", "dk": "🇩🇰 DK", "ie": "🇮🇪 IE",
+    "pt": "🇵🇹 PT", "gr": "🇬🇷 GR", "ua": "🇺🇦 UA", "co": "🇨🇴 CO",
+    "ae": "🇦🇪 AE", "ar": "🇦🇷 AR", "cl": "🇨🇱 CL", "za": "🇿🇦 ZA",
+    "nz": "🇳🇿 NZ",
 }
 
 
 def _format_display_name(node: ProxyNode) -> str:
     canon = canonical_region(node.region) or "global"
     prefix = _REGION_FLAGS.get(canon, f"🌐 {canon.upper()}")
+    if is_residential_node(node):
+        return f"{prefix} · 🏠家宽 · {node.name}"
     return f"{prefix} · {node.name}"
 
 
@@ -275,6 +283,7 @@ def build_export_router(
                 "fault_domain": fault_domain_of(n),
                 "status": n.status,
                 "latency_ms": n.latency_ms,
+                "residential": is_residential_node(n),
             }
             if username_val:
                 proxy_entry["username"] = username_val
@@ -322,6 +331,7 @@ def build_export_router(
                 "latency_ms": n.latency_ms,
                 "status": n.status,
                 "egress_type": n.egress_type,
+                "residential": is_residential_node(n),
             })
         all_nodes = state.storage.list_nodes()
         share_allow_nodes = sorted(n.name for n in all_nodes if SHARE_ALLOW_TAG in (n.tags or []))

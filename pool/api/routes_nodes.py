@@ -17,7 +17,12 @@ from api import clash_export_cache
 from api.lifecycle import evict_node_core as _lifecycle_evict_node_core
 from api.lifecycle import load_initial_nodes as _lifecycle_load_initial_nodes
 from core.circuit import CircuitBreaker
-from core.export_selector import SHARE_ALLOW_TAG, SHARE_DENY_TAG, is_node_export_shareable
+from core.export_selector import (
+    SHARE_ALLOW_TAG,
+    SHARE_DENY_TAG,
+    export_share_include_residential,
+    is_node_export_shareable,
+)
 from core.locks import BINDING_WRITE_LOCK
 from core.models import (
     BatteryEventReport,
@@ -260,7 +265,7 @@ def build_nodes_router(state: Any) -> APIRouter:
             "shareable_share_mode": is_node_export_shareable(
                 updated,
                 exclude_cn=True,
-                exclude_residential=True,
+                exclude_residential=not export_share_include_residential(state),
                 exclude_native=True,
                 exclude_warp=True,
             ),

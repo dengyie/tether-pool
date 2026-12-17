@@ -95,6 +95,8 @@ paths:
                           enum: [healthy, degraded, half_open, dead, unprobed, disabled]
                         latency_ms:
                           type: [number, 'null']
+                        residential:
+                          type: boolean
   /v1/export/clash/share-summary:
     get:
       summary: Non-secret governance summary of the active mode=share export generation
@@ -160,6 +162,8 @@ paths:
                           type: string
                         egress_type:
                           type: string
+                        residential:
+                          type: boolean
   /v1/nodes/{name}/share-policy:
     post:
       summary: Admin override for node shareability (`allow`, `deny`, `auto`)

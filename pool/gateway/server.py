@@ -21,7 +21,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from core.models import ProxyNode, RelayMode, ProbeResult, HealthStatus, fmt_exc
 from core.auth_utils import secret_eq, verify_export_password
-from core.export_selector import is_node_export_shareable
+from core.export_selector import export_share_include_residential, is_node_export_shareable
 from core.storage import Storage
 from core.router import Router
 from core.failover import FailureDomainIsolator, EasytierPeerMonitor
@@ -675,7 +675,10 @@ class ForwardProxyGateway:
                 f"Pinned node {pinned_node} not found in pool",
             )
         if scoped_export and not is_node_export_shareable(
-            node, exclude_cn=True, exclude_residential=True, exclude_native=True,
+            node,
+            exclude_cn=True,
+            exclude_residential=not export_share_include_residential(),
+            exclude_native=True,
         ):
             self._record_attempts(1)
             await self._record_pinned_refusal("export_forbidden")
