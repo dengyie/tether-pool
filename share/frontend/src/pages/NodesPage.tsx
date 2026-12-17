@@ -597,7 +597,7 @@ const NodesInner: React.FC<NodesPageProps> = ({ data }) => {
               label: "全局数据看板",
               icon: "activity",
               variant: "secondary",
-              href: "/ippool",
+              href: data.role === "admin" ? "/admin?tab=showcase" : "/ippool",
             },
             {
               id: "refresh-nodes",

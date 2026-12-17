@@ -40,6 +40,7 @@ export const DashboardPoolShowcasePanel: React.FC<DashboardPoolShowcasePanelProp
 }) => {
   const reachable = Boolean(showcase?.pool_reachable);
   const latencyMeta = useMemo(() => resolveShowcaseLatency(showcase), [showcase]);
+  const showcaseHref = role === "admin" ? "/admin?tab=showcase" : "/ippool";
 
   const stripMetrics = useMemo<MetricStripItem[]>(() => {
     if (!showcase || !reachable) return [];
@@ -117,7 +118,7 @@ export const DashboardPoolShowcasePanel: React.FC<DashboardPoolShowcasePanelProp
 
         <div className="flex flex-wrap items-center gap-2">
           <a
-            href="/ippool"
+            href={showcaseHref}
             className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--line-2)] bg-[var(--paper)] px-3 py-1.5 text-xs font-semibold text-[var(--ink)] transition-colors hover:border-[var(--accent)] hover:bg-[var(--surface-2)] hover:no-underline"
           >
             <UiIcon name="activity" size={13} className="text-[var(--accent)]" />
@@ -125,7 +126,7 @@ export const DashboardPoolShowcasePanel: React.FC<DashboardPoolShowcasePanelProp
           </a>
           {role === "admin" ? (
             <a
-              href="/admin?tab=ippool"
+              href="/admin?tab=overview"
               className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent)] px-3 py-1.5 text-xs font-semibold text-[var(--accent-fg)] transition-colors hover:bg-[var(--accent-hover)] hover:no-underline"
             >
               <UiIcon name="sliders" size={13} />
@@ -139,7 +140,7 @@ export const DashboardPoolShowcasePanel: React.FC<DashboardPoolShowcasePanelProp
         <>
           <MetricStrip
             metrics={stripMetrics}
-            onMetricClick={() => window.location.assign("/ippool")}
+            onMetricClick={() => window.location.assign(showcaseHref)}
           />
 
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
@@ -172,7 +173,7 @@ export const DashboardPoolShowcasePanel: React.FC<DashboardPoolShowcasePanelProp
                     本地共享同步：{showcase.local_sync.count} / {showcase.local_sync.limit}
                   </span>
                   <a
-                    href="/ippool"
+                    href={showcaseHref}
                     className="inline-flex items-center gap-1 font-semibold text-[var(--accent)] hover:underline"
                   >
                     <span>查看实时趋势</span>
@@ -241,7 +242,7 @@ export const DashboardPoolShowcasePanel: React.FC<DashboardPoolShowcasePanelProp
               <span>节点现状</span>
             </a>
             <a
-              href="/ippool"
+              href={showcaseHref}
               className="inline-flex items-center gap-1 rounded-xl bg-[var(--accent)] px-3 py-1.5 text-xs font-semibold text-[var(--accent-fg)] hover:bg-[var(--accent-hover)] hover:no-underline"
             >
               <UiIcon name="activity" size={13} />

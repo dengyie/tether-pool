@@ -519,3 +519,10 @@ export interface IpPoolPublicBootstrap {
   logoutCsrf: string;
   showcase: PublicPoolShowcase;
 }
+
+export type IpPoolSectionId =
+  | "overview"
+  | "subscriptions"
+  | "automation"
+  | "share"
+  | "diagnostics";

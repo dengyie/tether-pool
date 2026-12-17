@@ -56,8 +56,10 @@ const MEMBER_NAV_LINKS: NavbarLink[] = [
 ];
 
 const ADMIN_NAV_LINKS: NavbarLink[] = [
-  ...MEMBER_NAV_LINKS,
-  { id: "admin", label: "用户管理", href: "/admin" },
+  ...MEMBER_NAV_LINKS.map((link) =>
+    link.id === "ippool" ? { ...link, href: "/admin?tab=showcase" } : link
+  ),
+  { id: "admin", label: "管理中心", href: "/admin" },
 ];
 
 const MEMBER_ROUTES: PublicRoute[] = [
@@ -69,8 +71,11 @@ const MEMBER_ROUTES: PublicRoute[] = [
 ];
 
 const ADMIN_ROUTES: PublicRoute[] = [
-  ...MEMBER_ROUTES,
-  { id: "admin", label: "用户管理", href: "/admin", icon: "users", group: "管理", hint: "账号配额、到期与重置" },
+  ...MEMBER_ROUTES.map((route) =>
+    route.id === "ippool" ? { ...route, href: "/admin?tab=showcase" } : route
+  ),
+  { id: "admin", label: "管理中心", href: "/admin", icon: "users", group: "管理", hint: "账号配额、IP-Pool 运维与数据看板" },
+  { id: "admin-ippool", label: "IP-Pool 运维", href: "/admin?tab=overview", icon: "sliders", group: "管理", hint: "出口池态势、订阅维护与共享治理" },
   { id: "audit", label: "审计流水", href: "/admin/audit", icon: "history", group: "管理", hint: "管理员操作与安全事件日志" },
 ];
 
@@ -145,12 +150,19 @@ const PublicShellInner: React.FC<PublicShellProps> = ({
             ),
           }));
     if (role === "admin") {
+      const adminAuthCols = AUTHED_FOOTER_COLUMNS.map((col) => ({
+        ...col,
+        links: col.links.map((l) =>
+          l.href === "/ippool" ? { ...l, href: "/admin?tab=showcase" } : l
+        ),
+      }));
       return normalizeCols([
-        ...AUTHED_FOOTER_COLUMNS,
+        ...adminAuthCols,
         {
           title: "管理后台",
           links: [
-            { label: "用户管理", href: "/admin" },
+            { label: "管理中心", href: "/admin" },
+            { label: "IP-Pool 运维", href: "/admin?tab=overview" },
             { label: "审计流水", href: "/admin/audit" },
           ],
         },

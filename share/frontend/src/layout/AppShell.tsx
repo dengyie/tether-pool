@@ -20,6 +20,8 @@ export interface AppShellProps {
   logoutCsrf?: string;
   narrow?: boolean;
   extraCommands?: AppShellCommand[];
+  onNavSelect?: (id: string) => boolean | void;
+  navCounts?: Partial<Record<string, number>>;
   children: React.ReactNode;
 }
 
@@ -28,7 +30,7 @@ interface NavRoute {
   label: string;
   href: string;
   icon: UiIconName;
-  group: "导航" | "管理" | "独立工作台";
+  group: "导航" | "管理" | "IP-Pool 运维";
   hint?: string;
   shortcut?: string;
 }
@@ -49,13 +51,18 @@ const MEMBER_ROUTES: NavRoute[] = [
 
 const ADMIN_ROUTES: NavRoute[] = [
   ...MEMBER_ROUTES.filter((r) => r.id !== "ippool"),
-  { id: "admin", label: "用户管理", href: "/admin", icon: "users", group: "管理", hint: "账号配额、到期与重置" },
+  { id: "admin", label: "用户与配额", href: "/admin", icon: "users", group: "管理", hint: "账号配额、到期与重置" },
+  { id: "admin-showcase", label: "全站数据看板", href: "/admin?tab=showcase", icon: "sparkles", group: "管理", hint: "全局 IP-Pool 脱敏实时健康与地区看板" },
   { id: "audit", label: "审计流水", href: "/admin/audit", icon: "history", group: "管理", hint: "管理员操作与安全事件日志" },
-  { id: "ippool", label: "IP-Pool 运维台", href: "/ippool", icon: "layers", group: "独立工作台", hint: "独立 IP 池自动维护、订阅导入与可视化" },
+  { id: "admin-overview", label: "池态势可视化", href: "/admin?tab=overview", icon: "activity", group: "IP-Pool 运维", hint: "健康分布、地区延迟与绑定容量" },
+  { id: "admin-subscriptions", label: "订阅源自动维护", href: "/admin?tab=subscriptions", icon: "layers", group: "IP-Pool 运维", hint: "导入预检、死链清理与槽位管理" },
+  { id: "admin-automation", label: "自动巡检与刷新", href: "/admin?tab=automation", icon: "zap", group: "IP-Pool 运维", hint: "全池探活、动态池刷新与脱敏日志" },
+  { id: "admin-share", label: "共享出口治理", href: "/admin?tab=share", icon: "sliders", group: "IP-Pool 运维", hint: "mode=share 白名单/黑名单与即时同步" },
+  { id: "admin-diagnostics", label: "健康事件与对账", href: "/admin?tab=diagnostics", icon: "shield", group: "IP-Pool 运维", hint: "Backbone 对账与近期健康事件流" },
 ];
 
 const MOBILE_TAB_IDS_MEMBER = ["dashboard", "ippool", "nodes", "clients", "docs"] as const;
-const MOBILE_TAB_IDS_ADMIN = ["dashboard", "nodes", "clients", "admin", "ippool"] as const;
+const MOBILE_TAB_IDS_ADMIN = ["dashboard", "nodes", "clients", "admin", "admin-overview"] as const;
 
 const MOBILE_SHORT_LABELS: Record<string, string> = {
   dashboard: "中心",
@@ -63,6 +70,7 @@ const MOBILE_SHORT_LABELS: Record<string, string> = {
   clients: "客户端",
   docs: "文档",
   admin: "管理",
+  "admin-overview": "IP池",
 };
 
 function getRoutesForRole(role: UserRole): NavRoute[] {
@@ -77,6 +85,8 @@ const AppShellInner: React.FC<AppShellProps> = ({
   logoutCsrf = "",
   narrow = false,
   extraCommands = [],
+  onNavSelect,
+  navCounts,
   children,
 }) => {
   const [drawerOpen, setDrawerOpen] = useState(false);
@@ -92,24 +102,23 @@ const AppShellInner: React.FC<AppShellProps> = ({
   }, [routes]);
 
   const navGroups = useMemo<SideNavGroup[]>(() => {
-    const navItems = routes
-      .filter((r) => r.group === "导航")
-      .map(({ id, label, icon }) => ({ id, label, icon }));
-    const adminItems = routes
-      .filter((r) => r.group === "管理")
-      .map(({ id, label, icon }) => ({ id, label, icon }));
-    const studioItems = routes
-      .filter((r) => r.group === "独立工作台")
-      .map(({ id, label, icon }) => ({ id, label, icon }));
-    const groups: SideNavGroup[] = [{ title: "导航", items: navItems }];
-    if (adminItems.length > 0) {
-      groups.push({ title: "管理", items: adminItems });
-    }
-    if (studioItems.length > 0) {
-      groups.push({ title: "独立工作台", items: studioItems });
+    const groupOrder: NavRoute["group"][] = ["导航", "管理", "IP-Pool 运维"];
+    const groups: SideNavGroup[] = [];
+    for (const title of groupOrder) {
+      const items = routes
+        .filter((r) => r.group === title)
+        .map(({ id, label, icon }) => ({
+          id,
+          label,
+          icon,
+          count: navCounts?.[id],
+        }));
+      if (items.length > 0) {
+        groups.push({ title, items });
+      }
     }
     return groups;
-  }, [routes]);
+  }, [routes, navCounts]);
 
   const commandItems = useMemo<CommandItem[]>(() => {
     const navCommands: CommandItem[] = routes.map((r) => ({
@@ -139,15 +148,28 @@ const AppShellInner: React.FC<AppShellProps> = ({
       .filter((r): r is NavRoute => Boolean(r))
       .map((r) => ({
         id: r.id,
-        label:
-          r.id === "ippool"
-            ? role === "admin"
-              ? "IP池"
-              : "看板"
-            : MOBILE_SHORT_LABELS[r.id] || r.label,
+        label: r.id === "ippool" ? "看板" : MOBILE_SHORT_LABELS[r.id] || r.label,
         icon: r.icon,
       }));
   }, [authed, role, routeMap]);
+
+  const bottomActive = useMemo(() => {
+    if (role === "admin") {
+      if (
+        active === "admin-overview" ||
+        active === "admin-subscriptions" ||
+        active === "admin-automation" ||
+        active === "admin-share" ||
+        active === "admin-diagnostics"
+      ) {
+        return "admin-overview";
+      }
+      if (active === "admin-showcase") {
+        return "admin";
+      }
+    }
+    return active;
+  }, [role, active]);
 
   const navigateById = useCallback(
     (id: string) => {
@@ -162,12 +184,15 @@ const AppShellInner: React.FC<AppShellProps> = ({
           return;
         }
       }
+      if (onNavSelect?.(id) === true) {
+        return;
+      }
       const route = routeMap.get(id);
       if (route) {
         window.location.assign(route.href);
       }
     },
-    [extraCommands, routeMap]
+    [extraCommands, onNavSelect, routeMap]
   );
 
   useEffect(() => {
@@ -324,7 +349,7 @@ const AppShellInner: React.FC<AppShellProps> = ({
         <div className="fixed inset-x-3 bottom-3 z-30 lg:hidden">
           <BottomTabBar
             tabs={bottomTabs}
-            active={active}
+            active={bottomActive}
             label="快捷导航"
             onChange={(id) => navigateById(id)}
             className="!bg-[var(--surface-opaque)] !backdrop-blur-xl shadow-[var(--shadow-lift)] mc-glass-chrome"

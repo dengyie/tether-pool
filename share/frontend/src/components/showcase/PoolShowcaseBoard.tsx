@@ -388,7 +388,7 @@ export const PoolShowcaseBoard: React.FC<PoolShowcaseBoardProps> = ({
   const roleCta = useMemo(() => {
     if (embeddedInAdmin) return null;
     if (role === "admin") {
-      return { href: "/admin?tab=ippool", label: "管理运维台", icon: "sliders" as const };
+      return { href: "/admin?tab=overview", label: "管理运维台", icon: "sliders" as const };
     }
     if (role === "user") {
       return { href: "/dashboard", label: "返回用户中心", icon: "user" as const };

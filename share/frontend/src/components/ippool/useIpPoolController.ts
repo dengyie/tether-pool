@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { IpPoolSectionId } from "../../layout/PoolConsoleShell";
 import type { HealthDonutSlice, HealthDonutStatsProps } from "../awesome-ui/HealthDonutStats";
 import type { TailLogLine } from "../awesome-ui/LiveTailLogConsole";
 import { useToast } from "../../lib/toast";
 import type {
   ExportSelectedNode,
   HygieneReport,
+  IpPoolSectionId,
   NodePresetOption,
   NodeSortOption,
   PoolAdminOverview,

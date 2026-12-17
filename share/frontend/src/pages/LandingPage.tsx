@@ -378,7 +378,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({ data }) => {
 
                 <button
                   type="button"
-                  onClick={() => navigateTo("/ippool")}
+                  onClick={() => navigateTo(data.role === "admin" ? "/admin?tab=showcase" : "/ippool")}
                   className="inline-flex items-center gap-2 rounded-xl border border-[var(--line-2)] bg-[var(--surface)]/70 mc-glass px-5 py-2.5 text-xs font-semibold text-[var(--ink)] transition-colors hover:border-[var(--accent)] hover:bg-[var(--surface)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 sm:text-sm"
                 >
                   <UiIcon name="activity" size={15} className="text-amber-600 dark:text-amber-300" />

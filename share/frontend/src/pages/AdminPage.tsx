@@ -1,4 +1,4 @@
-import React, { Suspense, useMemo, useRef, useState } from "react";
+import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AppShell } from "../layout/AppShell";
 import { PageHeader, type PageHeaderAction } from "../components/awesome-ui/PageHeader";
 import { AlertBanner } from "../components/awesome-ui/AlertBanner";
@@ -18,6 +18,7 @@ import { UiIcon } from "../components/awesome-ui/UiIcon";
 import { PoolShowcaseBoard } from "../components/showcase/PoolShowcaseBoard";
 import { fmtBytes, fmtDate, fmtLatencyMs, fmtTs, resolveShowcaseLatency } from "../lib/format";
 import type { AdminUserRow, PageBootstrap } from "../types/bootstrap";
+import type { IpPoolSectionId, PoolAdminOverview } from "../types/ippool";
 
 const LazyIpPoolOpsWorkspace = React.lazy(() => import("../components/ippool/IpPoolOpsWorkspace"));
 
@@ -25,15 +26,71 @@ export interface AdminPageProps {
   data: Extract<PageBootstrap, { page: "admin" }>;
 }
 
-type AdminWorkspaceTab = "users" | "ippool" | "showcase";
+type AdminWorkspaceTab = "users" | IpPoolSectionId | "showcase";
+
+const IPPOOL_SECTIONS: ReadonlySet<IpPoolSectionId> = new Set([
+  "overview",
+  "subscriptions",
+  "automation",
+  "share",
+  "diagnostics",
+]);
+
+function isIpPoolSection(tab: AdminWorkspaceTab): tab is IpPoolSectionId {
+  return IPPOOL_SECTIONS.has(tab as IpPoolSectionId);
+}
+
+function normalizeAdminTab(raw?: string | null): AdminWorkspaceTab | null {
+  const val = (raw || "").trim().toLowerCase();
+  if (!val) return null;
+  if (val === "ippool") return "overview";
+  if (
+    val === "users" ||
+    val === "overview" ||
+    val === "subscriptions" ||
+    val === "automation" ||
+    val === "share" ||
+    val === "diagnostics" ||
+    val === "showcase"
+  ) {
+    return val;
+  }
+  return null;
+}
 
 function readInitialAdminTab(): AdminWorkspaceTab {
   if (typeof window === "undefined") return "users";
-  const qTab = new URLSearchParams(window.location.search).get("tab")?.trim();
-  if (qTab === "ippool" || qTab === "showcase" || qTab === "users") return qTab;
-  const hash = (window.location.hash || "").replace(/^#/, "").trim();
-  if (hash === "ippool" || hash === "showcase" || hash === "users") return hash;
+  const hashTab = normalizeAdminTab((window.location.hash || "").replace(/^#/, ""));
+  if (hashTab) return hashTab;
+  const queryTab = normalizeAdminTab(new URLSearchParams(window.location.search).get("tab"));
+  if (queryTab) return queryTab;
   return "users";
+}
+
+function syncAdminUrl(next: AdminWorkspaceTab): void {
+  if (
+    typeof window === "undefined" ||
+    !window.history ||
+    typeof window.history.replaceState !== "function"
+  ) {
+    return;
+  }
+  try {
+    const url = new URL(window.location.href);
+    if (next === "users") {
+      url.searchParams.delete("tab");
+    } else {
+      url.searchParams.set("tab", next);
+    }
+    url.hash = "";
+    const nextPath = `${url.pathname}${url.search}`;
+    const curPath = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+    if (nextPath !== curPath) {
+      window.history.replaceState(null, "", nextPath);
+    }
+  } catch {
+    // ignore restricted history environments
+  }
 }
 
 type StatusBucket = "all" | "active" | "warning" | "disabled";
@@ -262,6 +319,44 @@ function getQuotaMetrics(u: AdminUserRow) {
 
 export const AdminPage: React.FC<AdminPageProps> = ({ data }) => {
   const [adminTab, setAdminTab] = useState<AdminWorkspaceTab>(() => readInitialAdminTab());
+  const adminTabRef = useRef<AdminWorkspaceTab>(adminTab);
+  adminTabRef.current = adminTab;
+  const [poolOverview, setPoolOverview] = useState<PoolAdminOverview | null>(null);
+
+  const selectAdminTab = useCallback((next: AdminWorkspaceTab) => {
+    adminTabRef.current = next;
+    setAdminTab(next);
+    syncAdminUrl(next);
+  }, []);
+
+  const handleIpPoolSectionChange = useCallback<React.Dispatch<React.SetStateAction<IpPoolSectionId>>>(
+    (updater) => {
+      const currentSection: IpPoolSectionId = isIpPoolSection(adminTabRef.current)
+        ? adminTabRef.current
+        : "overview";
+      const next = typeof updater === "function" ? updater(currentSection) : updater;
+      selectAdminTab(next);
+    },
+    [selectAdminTab]
+  );
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.addEventListener !== "function") {
+      return;
+    }
+    const onLocationChange = () => {
+      const next = readInitialAdminTab();
+      adminTabRef.current = next;
+      setAdminTab((prev) => (prev === next ? prev : next));
+    };
+    window.addEventListener("hashchange", onLocationChange);
+    window.addEventListener("popstate", onLocationChange);
+    return () => {
+      window.removeEventListener("hashchange", onLocationChange);
+      window.removeEventListener("popstate", onLocationChange);
+    };
+  }, []);
+
   const [query, setQuery] = useState<string>(data.q || "");
   const [statusFilter, setStatusFilter] = useState<StatusBucket>("all");
   const [page, setPage] = useState<number>(1);
@@ -377,18 +472,11 @@ export const AdminPage: React.FC<AdminPageProps> = ({ data }) => {
   };
 
   const headerActions: PageHeaderAction[] = [
-    ...(data.role === "admin"
-      ? [{ id: "open-ippool", label: "IP-Pool 运维台", icon: "layers" as const, variant: "secondary" as const }]
-      : []),
     { id: "audit-log", label: "审计流水", variant: "secondary", icon: "history" },
     { id: "create-user", label: "新建用户", variant: "primary", icon: "plus" },
   ];
 
   const handleHeaderAction = (action: PageHeaderAction) => {
-    if (action.id === "open-ippool" || action.label === "IP-Pool 运维台") {
-      setAdminTab("ippool");
-      return;
-    }
     if (action.id === "audit-log" || action.label === "审计流水") {
       window.location.assign("/admin/audit");
       return;
@@ -465,20 +553,74 @@ export const AdminPage: React.FC<AdminPageProps> = ({ data }) => {
   const managedStatus = managedUser ? classifyUserStatus(managedUser, nowSec) : null;
   const managedQuota = managedUser ? getQuotaMetrics(managedUser) : null;
 
+  const subWarningCount = poolOverview?.subscriptions?.summary.warning_sources || 0;
+  const runningJobFlag = Boolean(poolOverview?.jobs?.running);
+  const shellActive = adminTab === "users" ? "admin" : `admin-${adminTab}`;
+
+  const navCounts = useMemo<Partial<Record<string, number>> | undefined>(() => {
+    if (subWarningCount <= 0 && !runningJobFlag) return undefined;
+    return {
+      ...(subWarningCount > 0 ? { "admin-subscriptions": subWarningCount } : {}),
+      ...(runningJobFlag ? { "admin-automation": 1 } : {}),
+    };
+  }, [subWarningCount, runningJobFlag]);
+
+  const handleShellNavSelect = useCallback(
+    (id: string): boolean => {
+      if (id === "admin") {
+        selectAdminTab("users");
+        return true;
+      }
+      if (id === "admin-showcase") {
+        selectAdminTab("showcase");
+        return true;
+      }
+      if (id.startsWith("admin-")) {
+        const sec = id.slice(6) as IpPoolSectionId;
+        if (IPPOOL_SECTIONS.has(sec)) {
+          selectAdminTab(sec);
+          return true;
+        }
+      }
+      return false;
+    },
+    [selectAdminTab]
+  );
+
   const adminTabs = useMemo<TabItem[]>(
     () => [
-      { id: "users", label: "用户与配额管理", icon: "users", badge: data.totalCount },
-      { id: "ippool", label: "IP-Pool 运维台", icon: "layers" },
-      { id: "showcase", label: "全站数据看板", icon: "activity" },
+      { id: "users", label: "用户与配额", icon: "users", badge: data.totalCount },
+      { id: "overview", label: "池态势可视化", icon: "activity" },
+      {
+        id: "subscriptions",
+        label: "订阅源自动维护",
+        icon: "layers",
+        badge: subWarningCount > 0 ? subWarningCount : undefined,
+      },
+      {
+        id: "automation",
+        label: "自动巡检与刷新",
+        icon: "zap",
+        badge: runningJobFlag ? "运行中" : undefined,
+      },
+      { id: "share", label: "共享出口治理", icon: "sliders" },
+      { id: "diagnostics", label: "健康事件与对账", icon: "shield" },
+      { id: "showcase", label: "全站数据看板", icon: "sparkles" },
     ],
-    [data.totalCount]
+    [data.totalCount, subWarningCount, runningJobFlag]
   );
 
   const poolShowcase = data.poolShowcase;
   const poolLatency = useMemo(() => resolveShowcaseLatency(poolShowcase), [poolShowcase]);
 
   return (
-    <AppShell role={data.role} active="admin" logoutCsrf={data.logoutCsrf}>
+    <AppShell
+      role={data.role}
+      active={shellActive}
+      logoutCsrf={data.logoutCsrf}
+      navCounts={navCounts}
+      onNavSelect={handleShellNavSelect}
+    >
       <div className="space-y-6">
         <PageHeader
           title="统一管理中心"
@@ -493,7 +635,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({ data }) => {
             ariaLabel="管理工作区切换"
             tabs={adminTabs}
             activeId={adminTab}
-            onChange={(id) => setAdminTab(id as AdminWorkspaceTab)}
+            onChange={(id) => selectAdminTab(id as AdminWorkspaceTab)}
           />
         </div>
 
@@ -597,7 +739,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({ data }) => {
                       },
                     ]
               }
-              onMetricClick={() => setAdminTab("ippool")}
+              onMetricClick={() => selectAdminTab("overview")}
             />
           </div>
         ) : null}
@@ -832,8 +974,8 @@ export const AdminPage: React.FC<AdminPageProps> = ({ data }) => {
           </div>
         ) : null}
 
-        {adminTab === "ippool" ? (
-          <div id="panel-ippool" role="tabpanel" aria-labelledby="tab-ippool">
+        {isIpPoolSection(adminTab) ? (
+          <div id={`panel-${adminTab}`} role="tabpanel" aria-labelledby={`tab-${adminTab}`}>
             <Suspense
               fallback={
                 <div
@@ -841,11 +983,19 @@ export const AdminPage: React.FC<AdminPageProps> = ({ data }) => {
                   className="flex items-center gap-3 rounded-2xl border border-[var(--line)] bg-[var(--surface)] mc-glass p-6 text-sm text-[var(--ink-2)] shadow-[var(--shadow)]"
                 >
                   <UiIcon name="loader" size={18} className="animate-spin text-[var(--accent)]" />
-                  <span>正在按需加载 IP-Pool 运维台工作区…</span>
+                  <span>正在按需加载 IP-Pool 运维工作区…</span>
                 </div>
               }
             >
-              <LazyIpPoolOpsWorkspace csrf={data.csrf} embedded />
+              <LazyIpPoolOpsWorkspace
+                csrf={data.csrf}
+                embedded
+                hideSectionTabs
+                section={adminTab}
+                onSectionChange={handleIpPoolSectionChange}
+                overview={poolOverview}
+                onOverviewChange={setPoolOverview}
+              />
             </Suspense>
           </div>
         ) : null}

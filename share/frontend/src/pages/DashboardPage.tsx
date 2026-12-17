@@ -346,7 +346,7 @@ const DashboardInner: React.FC<DashboardPageProps> = ({ data }) => {
                   <span>管理页</span>
                 </a>
                 <a
-                  href="/admin?tab=ippool"
+                  href="/admin?tab=overview"
                   className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--line-2)] bg-[var(--surface)] px-3 py-1.5 text-xs font-semibold text-[var(--ink)] transition-colors hover:border-[var(--accent)] hover:bg-[var(--surface-2)] hover:no-underline"
                 >
                   <UiIcon name="sliders" size={14} className="text-[var(--accent)]" />
@@ -355,7 +355,7 @@ const DashboardInner: React.FC<DashboardPageProps> = ({ data }) => {
               </>
             ) : null}
             <a
-              href="/ippool"
+              href={isAdmin ? "/admin?tab=showcase" : "/ippool"}
               className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--line-2)] bg-[var(--surface)] px-3 py-1.5 text-xs font-semibold text-[var(--ink)] transition-colors hover:border-[var(--accent)] hover:bg-[var(--surface-2)] hover:no-underline"
             >
               <UiIcon name="layers" size={14} className="text-[var(--accent)]" />

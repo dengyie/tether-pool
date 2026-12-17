@@ -58,7 +58,6 @@ export default defineConfig({
           }
           if (
             id.includes('/src/components/ippool/') ||
-            id.includes('/src/layout/PoolConsoleShell.') ||
             id.includes('/src/pages/IpPoolPage.')
           ) {
             return 'page-ippool';

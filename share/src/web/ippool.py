@@ -11,6 +11,22 @@ from urllib.parse import parse_qs, quote, urlsplit
 import pool_admin
 
 _SUB_SLOT_ACTION_RE = re.compile(r"^/ippool/api/subscriptions/(\d+)/(probe|update|delete)$")
+_ADMIN_IPPOOL_TABS = frozenset(
+    {"users", "overview", "subscriptions", "automation", "share", "diagnostics", "showcase"}
+)
+
+
+def _resolve_admin_redirect_target(raw_path: str) -> str:
+    """Resolve safe `/admin` tab redirect target from `/ippool` or `/admin/pool` query."""
+    query = parse_qs(urlsplit(raw_path or "").query)
+    tab = (query.get("tab") or [""])[0].strip().lower()
+    if tab == "ippool":
+        tab = "overview"
+    if tab == "users":
+        return "/admin"
+    if tab in _ADMIN_IPPOOL_TABS:
+        return f"/admin?tab={tab}"
+    return "/admin?tab=overview"
 
 
 class IpPoolRoutesMixin:
@@ -24,18 +40,12 @@ class IpPoolRoutesMixin:
         if user.get("role") != "admin":
             self._redirect("/dashboard?err=" + quote("仅管理员可访问 IP-Pool 控制台"))
             return
-        self._redirect("/ippool")
+        self._redirect(_resolve_admin_redirect_target(self.path))
 
     def _serve_ippool(self) -> None:
         user = self._current_user()
         if user is not None and user.get("role") == "admin":
-            tok, setc = self._csrf_pair()
-            uptime_s = max(0, int(time.time() - self._ctx.started_at))
-            overview = pool_admin.fetch_overview(self._ctx.state, uptime_s=uptime_s)
-            html_body = self._ctx.pages.ippool_page(
-                tok, overview, actor=str(user.get("username") or "")
-            )
-            self._send_authed_html(html_body, user, setc)
+            self._redirect(_resolve_admin_redirect_target(self.path))
             return
         showcase = pool_admin.fetch_public_pool_showcase(self._ctx.state)
         if user is not None:

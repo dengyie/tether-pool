@@ -195,23 +195,26 @@ describe("Isolated IP-Pool Console & Relative Clash Isolation", () => {
     window.history.replaceState(null, "", "/");
   });
 
-  it("exposes /ippool ops console ONLY to admins while exposing public showcase route to members inside AppShell and hiding both from anon", () => {
+  it("exposes unified IP-Pool ops group ONLY to admins while exposing public showcase route to members inside AppShell and hiding both from anon", () => {
     const { rerender } = render(
       <AppShell role="anon" active="landing">
         <div>anon</div>
       </AppShell>
     );
-    expect(screen.queryByText("IP-Pool 运维台")).not.toBeInTheDocument();
+    expect(screen.queryByText("IP-Pool 运维")).not.toBeInTheDocument();
+    expect(screen.queryByText("池态势可视化")).not.toBeInTheDocument();
     expect(screen.queryByText("实时数据看板")).not.toBeInTheDocument();
     expect(document.querySelector('[data-bottomtab-item="ippool"]')).not.toBeInTheDocument();
+    expect(document.querySelector('[data-bottomtab-item="admin-overview"]')).not.toBeInTheDocument();
 
     rerender(
       <AppShell role="user" active="dashboard" logoutCsrf="c">
         <div>member</div>
       </AppShell>
     );
-    expect(screen.queryByText("IP-Pool 运维台")).not.toBeInTheDocument();
+    expect(screen.queryByText("IP-Pool 运维")).not.toBeInTheDocument();
     expect(screen.queryByText("独立工作台")).not.toBeInTheDocument();
+    expect(screen.queryByText("池态势可视化")).not.toBeInTheDocument();
     expect(screen.getAllByText("实时数据看板").length).toBeGreaterThanOrEqual(1);
     const memberIpTab = document.querySelector('[data-bottomtab-item="ippool"]') as HTMLElement;
     expect(memberIpTab).toBeInTheDocument();
@@ -225,14 +228,39 @@ describe("Isolated IP-Pool Console & Relative Clash Isolation", () => {
         <div>admin</div>
       </AppShell>
     );
-    expect(screen.getAllByText("独立工作台").length).toBeGreaterThanOrEqual(1);
-    expect(screen.getAllByText("IP-Pool 运维台").length).toBeGreaterThanOrEqual(1);
-    const mobileIpTab = document.querySelector('[data-bottomtab-item="ippool"]') as HTMLElement;
+    expect(screen.queryByText("独立工作台")).not.toBeInTheDocument();
+    expect(screen.getAllByText("IP-Pool 运维").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText("池态势可视化").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText("订阅源自动维护").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText("自动巡检与刷新").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText("共享出口治理").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText("健康事件与对账").length).toBeGreaterThanOrEqual(1);
+    const mobileIpTab = document.querySelector('[data-bottomtab-item="admin-overview"]') as HTMLElement;
     expect(mobileIpTab).toBeInTheDocument();
     expect(mobileIpTab).toHaveTextContent("IP池");
+
+    rerender(
+      <AppShell role="admin" active="admin-subscriptions" logoutCsrf="c">
+        <div>admin subs</div>
+      </AppShell>
+    );
+    expect(document.querySelector('[data-bottomtab-item="admin-overview"]')).toHaveAttribute(
+      "aria-current",
+      "page"
+    );
+
+    rerender(
+      <AppShell role="admin" active="admin-showcase" logoutCsrf="c">
+        <div>admin showcase</div>
+      </AppShell>
+    );
+    expect(document.querySelector('[data-bottomtab-item="admin"]')).toHaveAttribute(
+      "aria-current",
+      "page"
+    );
   });
 
-  it("renders isolated PoolConsoleShell, donuts, preflight import, probe-all, and share governance", async () => {
+  it("renders IpPoolPage inside unified AppShell with donuts, preflight import, probe-all, and share governance", async () => {
     const user = userEvent.setup();
     const bootstrap = makeBootstrap();
 
@@ -334,16 +362,19 @@ describe("Isolated IP-Pool Console & Relative Clash Isolation", () => {
 
     render(<App bootstrap={bootstrap} />);
 
-    // Isolated shell brand + back link to Clash site + solid opaque mobile sticky header
+    // Unified AppShell sidebar + data-pool-console container + solid opaque mobile sticky header
     const consoleRoot = document.querySelector("[data-pool-console]") as HTMLElement;
     expect(consoleRoot).toBeInTheDocument();
-    const mobileHeader = consoleRoot.querySelector("header.sticky") as HTMLElement;
+    const sideNav = document.querySelector("[data-side-nav]") as HTMLElement;
+    expect(sideNav).toBeInTheDocument();
+    expect(within(sideNav).getByText("IP-Pool 运维")).toBeInTheDocument();
+    expect(sideNav.querySelector('[data-nav-id="admin"]')).toBeInTheDocument();
+    expect(sideNav.querySelector('[data-nav-id="dashboard"]')).toBeInTheDocument();
+    const mobileHeader = document.querySelector("header.sticky") as HTMLElement;
     expect(mobileHeader).toBeInTheDocument();
     expect(mobileHeader.className).toContain("bg-[var(--paper-solid)]");
     expect(mobileHeader.className).not.toContain("mc-glass-chrome");
     expect(screen.getByText("IP-Pool 运维控制台")).toBeInTheDocument();
-    expect(document.querySelector('a[href="/admin"]')).toBeInTheDocument();
-    expect(document.querySelector('a[href="/dashboard"]')).toBeInTheDocument();
 
     // Overview charts rendered cleanly with CSS var colors
     const donuts = document.querySelectorAll("[data-donut-card]");
@@ -2017,4 +2048,172 @@ describe("Isolated IP-Pool Console & Relative Clash Isolation", () => {
       vi.useRealTimers();
     }
   });
+
+  it("AdminPage unifies all 7 tabs & IP-Pool sidebar items into one system without full reload, caches overview across switches, and resolves deep links", async () => {
+    const user = userEvent.setup();
+    const baseOverview = makeBootstrap().overview;
+    let overviewCalls = 0;
+
+    const assignSpy = vi.fn();
+    const origLocation = window.location;
+    vi.stubGlobal(
+      "location",
+      new Proxy(origLocation, {
+        get(target, prop) {
+          if (prop === "assign") return assignSpy;
+          const val = Reflect.get(target, prop, target);
+          return typeof val === "function" ? val.bind(target) : val;
+        },
+      })
+    );
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/ippool/api/overview") {
+        overviewCalls += 1;
+        return new Response(JSON.stringify(baseOverview), { status: 200 });
+      }
+      if (url.startsWith("/ippool/api/trends")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            labels: ["00:00", "12:00"],
+            probe_total: [10, 10],
+            probe_ok: [9, 10],
+            health_rate_pct: [90, 100],
+            avg_latency_ms: [45, 42],
+            circuit_transitions: [0, 0],
+            circuit_opens: [0, 0],
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.startsWith("/ippool/api/nodes")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            total: 0,
+            page: 1,
+            page_size: 20,
+            total_pages: 1,
+            regions: [],
+            sources: [],
+            items: [],
+          }),
+          { status: 200 }
+        );
+      }
+      if (url === "/ippool/api/quarantines") {
+        return new Response(
+          JSON.stringify({ ok: true, total_active: 0, active: [], history: [] }),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const adminBootstrap = {
+      page: "admin" as const,
+      role: "admin" as const,
+      logoutCsrf: "logout-csrf",
+      csrf: "admin-csrf",
+      q: "alice",
+      msg: "",
+      err: "",
+      totalCount: 1,
+      activeCount: 1,
+      expiring: [],
+      nearQuota: [],
+      users: [],
+    };
+
+    window.history.replaceState(null, "", "/admin?q=alice");
+    const first = render(<App bootstrap={adminBootstrap} />);
+
+    // Unified 7-tab bar + unified AppShell sidebar, zero 独立工作台, zero nested OPS_TABS, zero a[href="/ippool"]
+    const workspaceTablist = screen.getByRole("tablist", { name: "管理工作区切换" });
+    const expectedTabs = [
+      /用户与配额/,
+      /池态势可视化/,
+      /订阅源自动维护/,
+      /自动巡检与刷新/,
+      /共享出口治理/,
+      /健康事件与对账/,
+      /全站数据看板/,
+    ];
+    for (const pat of expectedTabs) {
+      expect(within(workspaceTablist).getByRole("tab", { name: pat })).toBeInTheDocument();
+    }
+    const sideNav = document.querySelector("[data-side-nav]") as HTMLElement;
+    expect(within(sideNav).getByText("IP-Pool 运维")).toBeInTheDocument();
+    expect(screen.queryByText("独立工作台")).not.toBeInTheDocument();
+    expect(screen.queryByRole("tablist", { name: "IP-Pool 运维模块切换" })).not.toBeInTheDocument();
+    expect(document.querySelector('a[href="/ippool"]')).not.toBeInTheDocument();
+
+    // Clicking sidebar button switches in-place without calling assign, preserves ?q=alice, updates URL, and hides nested OPS_TABS
+    const subNavBtn = sideNav.querySelector('[data-nav-id="admin-subscriptions"]') as HTMLButtonElement;
+    await user.click(subNavBtn);
+
+    await waitFor(() => {
+      expect(document.querySelector("[data-ippool-ops-workspace]")).toBeInTheDocument();
+      expect(screen.getByText("Vendor12")).toBeInTheDocument();
+    });
+    expect(overviewCalls).toBe(1);
+    expect(assignSpy).not.toHaveBeenCalled();
+    expect(window.location.search).toBe("?q=alice&tab=subscriptions");
+    expect(subNavBtn).toHaveAttribute("aria-current", "page");
+    expect(screen.queryByRole("tablist", { name: "IP-Pool 运维模块切换" })).not.toBeInTheDocument();
+    expect(document.querySelector('a[href="/ippool"]')).not.toBeInTheDocument();
+    const embeddedHeader = document.querySelector("[data-ippool-embedded-header]") as HTMLElement;
+    expect(within(embeddedHeader).getByRole("heading", { name: "订阅源自动维护" })).toBeInTheDocument();
+
+    // Switch through overview -> share -> diagnostics -> users -> diagnostics; overview remains cached (1 fetch)
+    await user.click(within(workspaceTablist).getByRole("tab", { name: /池态势可视化/ }));
+    expect(window.location.search).toBe("?q=alice&tab=overview");
+    expect(sideNav.querySelector('[data-nav-id="admin-overview"]')).toHaveAttribute("aria-current", "page");
+
+    await user.click(within(workspaceTablist).getByRole("tab", { name: /共享出口治理/ }));
+    expect(window.location.search).toBe("?q=alice&tab=share");
+    expect(sideNav.querySelector('[data-nav-id="admin-share"]')).toHaveAttribute("aria-current", "page");
+
+    await user.click(within(workspaceTablist).getByRole("tab", { name: /健康事件与对账/ }));
+    expect(window.location.search).toBe("?q=alice&tab=diagnostics");
+    expect(sideNav.querySelector('[data-nav-id="admin-diagnostics"]')).toHaveAttribute("aria-current", "page");
+
+    await user.click(within(workspaceTablist).getByRole("tab", { name: /用户与配额/ }));
+    expect(window.location.search).toBe("?q=alice");
+    expect(sideNav.querySelector('[data-nav-id="admin"]')).toHaveAttribute("aria-current", "page");
+
+    await user.click(within(workspaceTablist).getByRole("tab", { name: /健康事件与对账/ }));
+    await waitFor(() => {
+      expect(document.querySelector("[data-outbox-cutover-board]")).toBeInTheDocument();
+    });
+    expect(overviewCalls).toBe(1);
+    first.unmount();
+
+    // Deep-link: ?tab=subscriptions
+    window.history.replaceState(null, "", "/admin?tab=subscriptions");
+    const subDeep = render(<App bootstrap={adminBootstrap} />);
+    await waitFor(() => {
+      expect(screen.getByRole("tab", { name: /订阅源自动维护/ })).toHaveAttribute("aria-selected", "true");
+    });
+    subDeep.unmount();
+
+    // Legacy deep-link: ?tab=ippool -> overview
+    window.history.replaceState(null, "", "/admin?tab=ippool");
+    const legacyDeep = render(<App bootstrap={adminBootstrap} />);
+    await waitFor(() => {
+      expect(screen.getByRole("tab", { name: /池态势可视化/ })).toHaveAttribute("aria-selected", "true");
+    });
+    legacyDeep.unmount();
+
+    // Legacy redirect deep-link: /admin?tab=overview#diagnostics -> diagnostics (hash wins!)
+    window.history.replaceState(null, "", "/admin?tab=overview#diagnostics");
+    const hashDeep = render(<App bootstrap={adminBootstrap} />);
+    await waitFor(() => {
+      expect(screen.getByRole("tab", { name: /健康事件与对账/ })).toHaveAttribute("aria-selected", "true");
+    });
+    hashDeep.unmount();
+  }, 15000);
 });

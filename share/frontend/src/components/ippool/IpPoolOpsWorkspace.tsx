@@ -1,7 +1,6 @@
 // Source: awesome-ui v3.19.0 llms.txt #11 StatusIndicator, #32 StatCard, #55 Tabs,
 // #80 PageHeader, #217 AnimatedCounter
-import React, { useEffect, useMemo, useState } from "react";
-import type { IpPoolSectionId } from "../../layout/PoolConsoleShell";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertBanner } from "../awesome-ui/AlertBanner";
 import { AnimatedCounter } from "../awesome-ui/AnimatedCounter";
 import { ConfirmDialog } from "../awesome-ui/ConfirmDialog";
@@ -9,7 +8,7 @@ import { PageHeader, type PageHeaderAction } from "../awesome-ui/PageHeader";
 import { StatCard } from "../awesome-ui/StatCard";
 import { StatusIndicator } from "../awesome-ui/StatusIndicator";
 import { Tabs, type TabItem } from "../awesome-ui/Tabs";
-import { UiIcon } from "../awesome-ui/UiIcon";
+import { UiIcon, type UiIconName } from "../awesome-ui/UiIcon";
 import { AutomationSection } from "./AutomationSection";
 import { DiagnosticsSection } from "./DiagnosticsSection";
 import { HygieneDrawer } from "./HygieneDrawer";
@@ -21,7 +20,7 @@ import { EditSubscriptionDrawer, ImportSubscriptionDrawer } from "./Subscription
 import { SubscriptionsSection } from "./SubscriptionsSection";
 import { useIpPoolController } from "./useIpPoolController";
 import { fmtLatencyMs } from "../../lib/format";
-import type { PoolAdminOverview } from "../../types/ippool";
+import type { IpPoolSectionId, PoolAdminOverview } from "../../types/ippool";
 
 const EMPTY_OVERVIEW: PoolAdminOverview = {
   ok: false,
@@ -35,6 +34,37 @@ const EMPTY_OVERVIEW: PoolAdminOverview = {
   local: {},
 };
 
+const SECTION_META: Record<
+  IpPoolSectionId,
+  { label: string; hint: string; icon: UiIconName }
+> = {
+  overview: {
+    label: "池态势可视化",
+    hint: "健康分布、地区延迟与绑定容量",
+    icon: "activity",
+  },
+  subscriptions: {
+    label: "订阅源自动维护",
+    hint: "导入预检、死链清理与槽位管理",
+    icon: "layers",
+  },
+  automation: {
+    label: "自动巡检与刷新",
+    hint: "全池探活、动态池刷新与脱敏日志",
+    icon: "zap",
+  },
+  share: {
+    label: "共享出口治理",
+    hint: "mode=share 白名单/黑名单与即时同步",
+    icon: "sliders",
+  },
+  diagnostics: {
+    label: "健康事件与对账",
+    hint: "Backbone 对账与近期健康事件流",
+    icon: "shield",
+  },
+};
+
 const OPS_TABS: TabItem[] = [
   { id: "overview", label: "池态势可视化", icon: "activity" },
   { id: "subscriptions", label: "订阅源自动维护", icon: "layers" },
@@ -45,17 +75,22 @@ const OPS_TABS: TabItem[] = [
 
 export interface IpPoolOpsWorkspaceProps {
   csrf: string;
-  /** Embedded inside /admin tab (renders inline Tabs switcher & /ippool link, auto-fetches overview when omitted). */
+  /** Embedded inside /admin tab (renders streamlined header & auto-fetches overview when omitted). */
   embedded?: boolean;
+  /** Hide nested OPS_TABS bar when outer shell/tabs already control active section. */
+  hideSectionTabs?: boolean;
   overview?: PoolAdminOverview | null;
   section?: IpPoolSectionId;
   onSectionChange?: React.Dispatch<React.SetStateAction<IpPoolSectionId>>;
-  onOverviewChange?: React.Dispatch<React.SetStateAction<PoolAdminOverview>>;
+  onOverviewChange?:
+    | React.Dispatch<React.SetStateAction<PoolAdminOverview | null>>
+    | React.Dispatch<React.SetStateAction<PoolAdminOverview>>;
 }
 
 export const IpPoolOpsWorkspace: React.FC<IpPoolOpsWorkspaceProps> = ({
   csrf,
   embedded = false,
+  hideSectionTabs = false,
   overview: overviewProp,
   section: sectionProp,
   onSectionChange,
@@ -73,12 +108,33 @@ export const IpPoolOpsWorkspace: React.FC<IpPoolOpsWorkspaceProps> = ({
   const section = sectionProp ?? internalSection;
   const setSection = onSectionChange ?? setInternalSection;
   const overview = overviewProp ?? internalOverview;
-  const setOverview = onOverviewChange ?? setInternalOverview;
+
+  const overviewPropRef = useRef<PoolAdminOverview | null | undefined>(overviewProp);
+  overviewPropRef.current = overviewProp;
+  const internalOverviewRef = useRef<PoolAdminOverview>(internalOverview);
+  internalOverviewRef.current = internalOverview;
+  const onOverviewChangeRef = useRef(onOverviewChange);
+  onOverviewChangeRef.current = onOverviewChange;
+
+  const setOverview = useCallback<React.Dispatch<React.SetStateAction<PoolAdminOverview>>>(
+    (updater) => {
+      const current = overviewPropRef.current ?? internalOverviewRef.current;
+      const next = typeof updater === "function" ? updater(current) : updater;
+      internalOverviewRef.current = next;
+      setInternalOverview(next);
+      if (onOverviewChangeRef.current) {
+        (onOverviewChangeRef.current as (value: PoolAdminOverview) => void)(next);
+      }
+    },
+    []
+  );
 
   useEffect(() => {
     if (overviewProp) {
+      internalOverviewRef.current = overviewProp;
       setInternalOverview(overviewProp);
       setInitialLoading(false);
+      setInitialLoadError("");
     }
   }, [overviewProp]);
 
@@ -166,6 +222,7 @@ export const IpPoolOpsWorkspace: React.FC<IpPoolOpsWorkspaceProps> = ({
   );
 
   const { summary, subsData } = ctrl;
+  const activeMeta = SECTION_META[section];
 
   return (
     <>
@@ -177,8 +234,13 @@ export const IpPoolOpsWorkspace: React.FC<IpPoolOpsWorkspaceProps> = ({
           >
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex flex-wrap items-center gap-2.5">
+                {hideSectionTabs ? (
+                  <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-xl bg-[var(--accent-wash)] text-[var(--accent)]">
+                    <UiIcon name={activeMeta.icon} size={15} />
+                  </span>
+                ) : null}
                 <h3 className="font-serif-display text-lg font-semibold text-[var(--ink)]">
-                  IP-Pool 运维控制台
+                  {hideSectionTabs ? activeMeta.label : "IP-Pool 运维控制台"}
                 </h3>
                 <StatusIndicator
                   status={
@@ -196,16 +258,14 @@ export const IpPoolOpsWorkspace: React.FC<IpPoolOpsWorkspaceProps> = ({
                         : "控制面离线"
                   }
                 />
+                {hideSectionTabs ? (
+                  <span className="hidden text-xs text-[var(--ink-3)] sm:inline">
+                    {activeMeta.hint}
+                  </span>
+                ) : null}
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
-                <a
-                  href="/ippool"
-                  className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--line-2)] bg-[var(--paper)] px-3 py-1.5 text-xs font-semibold text-[var(--ink)] transition-colors hover:bg-[var(--surface-2)] hover:no-underline"
-                >
-                  <UiIcon name="external-link" size={13} className="text-[var(--accent)]" />
-                  <span>独立控制台 /ippool</span>
-                </a>
                 <button
                   type="button"
                   disabled={ctrl.reloading}
@@ -247,15 +307,17 @@ export const IpPoolOpsWorkspace: React.FC<IpPoolOpsWorkspaceProps> = ({
               </div>
             </div>
 
-            <div className="overflow-x-auto pb-0.5">
-              <Tabs
-                variant="pills"
-                ariaLabel="IP-Pool 运维模块切换"
-                tabs={embeddedTabs}
-                activeId={section}
-                onChange={(id) => setSection(id as IpPoolSectionId)}
-              />
-            </div>
+            {!hideSectionTabs ? (
+              <div className="overflow-x-auto pb-0.5">
+                <Tabs
+                  variant="pills"
+                  ariaLabel="IP-Pool 运维模块切换"
+                  tabs={embeddedTabs}
+                  activeId={section}
+                  onChange={(id) => setSection(id as IpPoolSectionId)}
+                />
+              </div>
+            ) : null}
           </div>
         ) : (
           <PageHeader

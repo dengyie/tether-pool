@@ -286,16 +286,60 @@ class IpPoolConsoleTests(unittest.TestCase):
 
             m_req.side_effect = _fake
 
-            st_page, _, raw_html = self._req("/ippool", cookie=self._admin_cookie())
-            self.assertEqual(st_page, 200)
-            html_str = raw_html.decode("utf-8")
-            self.assertIn('"page":"ippool"', html_str)
-            self.assertIn('"can_manage":true', html_str)
+            # Admin GET /ippool and /admin/pool redirect to unified /admin tabs (safe allowlist)
+            for req_path, expected_loc in (
+                ("/ippool", "/admin?tab=overview"),
+                ("/ippool?tab=overview", "/admin?tab=overview"),
+                ("/ippool?tab=subscriptions", "/admin?tab=subscriptions"),
+                ("/ippool?tab=automation", "/admin?tab=automation"),
+                ("/ippool?tab=share", "/admin?tab=share"),
+                ("/ippool?tab=diagnostics", "/admin?tab=diagnostics"),
+                ("/ippool?tab=showcase", "/admin?tab=showcase"),
+                ("/ippool?tab=ippool", "/admin?tab=overview"),
+                ("/ippool?tab=users", "/admin"),
+                ("/ippool?tab=https://evil.test", "/admin?tab=overview"),
+                ("/ippool?tab=evil", "/admin?tab=overview"),
+                ("/admin/pool", "/admin?tab=overview"),
+                ("/admin/pool?tab=share", "/admin?tab=share"),
+                ("/admin/pool?tab=users", "/admin"),
+                ("/admin/pool?tab=https://evil.test", "/admin?tab=overview"),
+            ):
+                st_redir, hdrs_redir, _ = self._req(req_path, cookie=self._admin_cookie())
+                self.assertEqual(st_redir, 303, req_path)
+                self.assertEqual(hdrs_redir.get("Location"), expected_loc, req_path)
 
-            # /admin/pool redirects to /ippool for admin
-            st_redir, hdrs_redir, _ = self._req("/admin/pool", cookie=self._admin_cookie())
-            self.assertEqual(st_redir, 303)
-            self.assertEqual(hdrs_redir.get("Location"), "/ippool")
+            # Admin GET /admin renders bootstrap with page="admin", CSRF token, and zero chunk-page-ippool preload
+            st_admin, _, raw_admin = self._req("/admin", cookie=self._admin_cookie())
+            self.assertEqual(st_admin, 200)
+            admin_html = raw_admin.decode("utf-8")
+            self.assertIn('"page":"admin"', admin_html)
+            m_boot = re.search(
+                r'<script id="mc-bootstrap" type="application/json">(.*?)</script>',
+                admin_html,
+                re.S,
+            )
+            self.assertIsNotNone(m_boot)
+            admin_boot = json.loads(m_boot.group(1))
+            self.assertEqual(admin_boot["page"], "admin")
+            self.assertEqual(admin_boot["csrf"], self.csrf_tok)
+            preload_hrefs = re.findall(r'<link rel="modulepreload" href="([^"]+)"', admin_html)
+            self.assertFalse(
+                any(re.search(r"chunk-page-ippool(?:-[0-9a-f]+)?\.js", href) for href in preload_hrefs),
+                preload_hrefs,
+            )
+
+            # Admin GET /ippool/api/overview fetches summary/subscriptions/jobs and returns can_manage=true
+            st_ov, _, raw_ov = self._req("/ippool/api/overview", cookie=self._admin_cookie())
+            self.assertEqual(st_ov, 200)
+            ov = json.loads(raw_ov.decode("utf-8"))
+            self.assertTrue(ov["ok"])
+            self.assertIs(ov["can_manage"], True)
+            self.assertEqual(ov["subscriptions"]["contract_version"], "subscriptions.v1")
+            self.assertEqual(ov["jobs"]["running"], False)
+            called_paths = [c.args[2] for c in m_req.call_args_list]
+            self.assertTrue(any(p.startswith("/v1/observability/summary") for p in called_paths), called_paths)
+            self.assertIn("/v1/subscriptions", called_paths)
+            self.assertIn("/v1/subscriptions/jobs", called_paths)
 
         # POST without CSRF header fails 403
         st_nocsrf, _, _ = self._req(

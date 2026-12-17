@@ -1,7 +1,7 @@
-import React, { useEffect, useRef, useState } from "react";
-import { PoolConsoleShell, type IpPoolSectionId } from "../layout/PoolConsoleShell";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AppShell } from "../layout/AppShell";
 import { IpPoolOpsWorkspace } from "../components/ippool/IpPoolOpsWorkspace";
-import type { IpPoolBootstrap, PoolAdminOverview } from "../types/ippool";
+import type { IpPoolBootstrap, IpPoolSectionId, PoolAdminOverview } from "../types/ippool";
 
 export interface IpPoolPageProps {
   data: IpPoolBootstrap;
@@ -61,23 +61,43 @@ export const IpPoolPage: React.FC<IpPoolPageProps> = ({ data }) => {
   const subWarningCount = overview.subscriptions?.summary.warning_sources || 0;
   const runningJobFlag = Boolean(overview.jobs?.running);
 
+  const navCounts = useMemo<Partial<Record<string, number>> | undefined>(() => {
+    if (subWarningCount <= 0 && !runningJobFlag) return undefined;
+    return {
+      ...(subWarningCount > 0 ? { "admin-subscriptions": subWarningCount } : {}),
+      ...(runningJobFlag ? { "admin-automation": 1 } : {}),
+    };
+  }, [subWarningCount, runningJobFlag]);
+
+  const handleNavSelect = useCallback((id: string): boolean => {
+    if (id.startsWith("admin-")) {
+      const next = id.slice(6) as IpPoolSectionId;
+      if (VALID_SECTIONS.has(next)) {
+        setSection(next);
+        return true;
+      }
+    }
+    return false;
+  }, []);
+
   return (
-    <PoolConsoleShell
-      activeSection={section}
-      onSectionChange={setSection}
-      warningCount={subWarningCount}
-      runningJob={runningJobFlag}
+    <AppShell
+      role="admin"
+      active={`admin-${section}`}
       logoutCsrf={data.logoutCsrf}
-      actor={data.actor}
+      navCounts={navCounts}
+      onNavSelect={handleNavSelect}
     >
-      <IpPoolOpsWorkspace
-        csrf={data.csrf}
-        overview={overview}
-        section={section}
-        onSectionChange={setSection}
-        onOverviewChange={setOverview}
-      />
-    </PoolConsoleShell>
+      <div data-pool-console>
+        <IpPoolOpsWorkspace
+          csrf={data.csrf}
+          overview={overview}
+          section={section}
+          onSectionChange={setSection}
+          onOverviewChange={setOverview}
+        />
+      </div>
+    </AppShell>
   );
 };
 
