@@ -23,8 +23,10 @@ ROOT = TESTS_DIR.parent
 sys.path.insert(0, str(TESTS_DIR))
 sys.path.insert(0, str(ROOT / "src"))
 
+import format_converters  # noqa: E402
 import pool_feed  # noqa: E402
 import render_public as rp  # noqa: E402
+import render_rules  # noqa: E402
 import traffic_ingest  # noqa: E402
 import usage_outbox  # noqa: E402
 from test_owner_feed import _make_urlopen  # noqa: E402
@@ -113,7 +115,7 @@ class PoolFeedTests(unittest.TestCase):
                 stale_max=3600,
                 state_dir=Path(td) / "pool-feed",
             )
-            url = "http://127.0.0.1:9100/v1/export/clash?mode=share&limit=30&min_score=65&service=backbone"
+            url = "http://127.0.0.1:9100/v1/export/clash?mode=share&limit=0&min_score=65&service=backbone"
 
             def _open_ok(req_url, headers=None, timeout=None):
                 self.assertEqual(req_url, url)
@@ -265,23 +267,27 @@ class PoolFeedTests(unittest.TestCase):
             self.assertTrue(ip_pool_grp_full["lazy"])
 
     def test_pool_feed_defaults_regional_groups_and_relay_pruning(self):
-        # 1. load_config defaults limit=100, _MAX_PROXIES=200, _MAX_FEED_BYTES=1MiB, status_snapshot exposes limit/min_score
-        self.assertEqual(pool_feed._MAX_PROXIES, 200)
-        self.assertEqual(pool_feed._MAX_FEED_BYTES, 1024 * 1024)
+        # 1. load_config defaults limit=0 (all qualified), _MAX_PROXIES=2000, _MAX_FEED_BYTES=8MiB
+        self.assertEqual(pool_feed._MAX_PROXIES, 2000)
+        self.assertEqual(pool_feed._MAX_FEED_BYTES, 8 * 1024 * 1024)
         cfg = pool_feed.load_config({})
-        self.assertEqual(cfg.limit, 100)
+        self.assertEqual(cfg.limit, 0)
         self.assertEqual(cfg.min_score, 65)
         snap = pool_feed.status_snapshot(cfg)
-        self.assertEqual(snap["limit"], 100)
+        self.assertEqual(snap["limit"], 0)
         self.assertEqual(snap["min_score"], 65)
 
-        cfg_over = pool_feed.load_config({"SHARE_POOL_FEED": "1", "SHARE_POOL_LIMIT": "250"})
-        self.assertEqual(cfg_over.limit, 200)
+        cfg_zero = pool_feed.load_config({"SHARE_POOL_FEED": "1", "SHARE_POOL_LIMIT": "0"})
+        self.assertEqual(cfg_zero.limit, 0)
+        cfg_neg = pool_feed.load_config({"SHARE_POOL_FEED": "1", "SHARE_POOL_LIMIT": "-5"})
+        self.assertEqual(cfg_neg.limit, 0)
+        cfg_over = pool_feed.load_config({"SHARE_POOL_FEED": "1", "SHARE_POOL_LIMIT": "2500"})
+        self.assertEqual(cfg_over.limit, 2000)
         snap_on = pool_feed.status_snapshot(cfg_over)
-        self.assertEqual(snap_on["limit"], 200)
+        self.assertEqual(snap_on["limit"], 2000)
         self.assertEqual(snap_on["min_score"], 65)
 
-        # 2. build_overlay has lazy=True & build_regional_groups builds deterministic groups (>=2 nodes)
+        # 2. build_overlay has lazy=True & build_regional_groups defaults to min_nodes=1 (and respects min_nodes=2)
         proxies = [
             {"name": "[ip-pool] 🇯🇵 JP · tokyo-1", "type": "socks5", "server": "jp1.example.com", "port": 1080},
             {"name": "[ip-pool] 🇭🇰 HK · hk-1", "type": "socks5", "server": "hk1.example.com", "port": 1080},
@@ -294,7 +300,14 @@ class PoolFeedTests(unittest.TestCase):
         added, main_grp = pool_feed.build_overlay(proxies, cfg)
         self.assertIsNotNone(main_grp)
         self.assertTrue(main_grp["lazy"])
-        reg_groups = pool_feed.build_regional_groups(added, cfg)
+        reg_groups_default = pool_feed.build_regional_groups(added, cfg)
+        self.assertEqual(
+            [g["name"] for g in reg_groups_default],
+            ["IP-Pool · 🇭🇰 香港", "IP-Pool · 🇯🇵 日本", "IP-Pool · 🇸🇬 新加坡", "IP-Pool · 🇪🇺 欧洲"],
+        )
+        self.assertEqual(reg_groups_default[2]["proxies"], ["[ip-pool] 🇸🇬 SG · sg-singleton"])
+
+        reg_groups = pool_feed.build_regional_groups(added, cfg, min_nodes=2)
         self.assertEqual(
             [g["name"] for g in reg_groups],
             ["IP-Pool · 🇭🇰 香港", "IP-Pool · 🇯🇵 日本", "IP-Pool · 🇪🇺 欧洲"],
@@ -307,6 +320,37 @@ class PoolFeedTests(unittest.TestCase):
         self.assertEqual(reg_groups[0]["proxies"], ["[ip-pool] 🇭🇰 HK · hk-1", "[ip-pool] 🇭🇰 HK · hk-2"])
         self.assertEqual(reg_groups[1]["proxies"], ["[ip-pool] 🇯🇵 JP · tokyo-1", "[ip-pool] 🇯🇵 JP · tokyo-2"])
         self.assertEqual(reg_groups[2]["proxies"], ["[ip-pool] 🌐 PL · warsaw-1", "[ip-pool] 🇩🇪 DE · fra-1"])
+
+        # All 11 groups emit deterministically with min_nodes=1 across global/macro regions
+        all_11_proxies = [
+            {"name": "[ip-pool] 🇭🇰 香港 · 🏠家宽 · hk-res", "type": "socks5", "server": "r1.example.com", "port": 1080},
+            {"name": "[ip-pool] 🇯🇵 日本 · jp-1", "type": "socks5", "server": "r2.example.com", "port": 1080},
+            {"name": "[ip-pool] 🇸🇬 新加坡 · sg-1", "type": "socks5", "server": "r3.example.com", "port": 1080},
+            {"name": "[ip-pool] 🇺🇸 美国 · us-1", "type": "socks5", "server": "r4.example.com", "port": 1080},
+            {"name": "[ip-pool] 🇹🇼 台湾 · tw-1", "type": "socks5", "server": "r5.example.com", "port": 1080},
+            {"name": "[ip-pool] 🇰🇷 韩国 · kr-1", "type": "socks5", "server": "r6.example.com", "port": 1080},
+            {"name": "[ip-pool] 🇱🇹 立陶宛 · lt-1", "type": "socks5", "server": "r7.example.com", "port": 1080},
+            {"name": "[ip-pool] 🇧🇩 孟加拉 · bd-1", "type": "socks5", "server": "r8.example.com", "port": 1080},
+            {"name": "[ip-pool] 🇬🇹 危地马拉 · gt-1", "type": "socks5", "server": "r9.example.com", "port": 1080},
+            {"name": "[ip-pool] 🇰🇿 哈萨克斯坦 · kz-1", "type": "socks5", "server": "r10.example.com", "port": 1080},
+        ]
+        groups_11 = pool_feed.build_regional_groups(all_11_proxies, cfg)
+        self.assertEqual(
+            [g["name"] for g in groups_11],
+            [
+                "IP-Pool · 🏠 家宽",
+                "IP-Pool · 🇭🇰 香港",
+                "IP-Pool · 🇯🇵 日本",
+                "IP-Pool · 🇸🇬 新加坡",
+                "IP-Pool · 🇺🇸 美国",
+                "IP-Pool · 🇹🇼 台湾",
+                "IP-Pool · 🇰🇷 韩国",
+                "IP-Pool · 🇪🇺 欧洲",
+                "IP-Pool · 🌏 东南亚/南亚",
+                "IP-Pool · 🌎 美洲",
+                "IP-Pool · 🌍 其他地区",
+            ],
+        )
 
         # 3. render_user places [IP-Pool, IP-Pool · ...] right after AUTO at top of PROXY,
         # and drops regional groups when relay-pruned below min_nodes
@@ -528,17 +572,20 @@ class PoolFeedTests(unittest.TestCase):
 
     def test_extended_eu_region_flags_and_classification(self):
         expected_region_flags = {
-            "lt": "🇱🇹 LT",
-            "ro": "🇷🇴 RO",
-            "cz": "🇨🇿 CZ",
-            "hu": "🇭🇺 HU",
-            "at": "🇦🇹 AT",
-            "be": "🇧🇪 BE",
-            "dk": "🇩🇰 DK",
-            "ie": "🇮🇪 IE",
-            "pt": "🇵🇹 PT",
-            "gr": "🇬🇷 GR",
-            "ua": "🇺🇦 UA",
+            "lt": "🇱🇹 立陶宛",
+            "ro": "🇷🇴 罗马尼亚",
+            "cz": "🇨🇿 捷克",
+            "hu": "🇭🇺 匈牙利",
+            "at": "🇦🇹 奥地利",
+            "be": "🇧🇪 比利时",
+            "dk": "🇩🇰 丹麦",
+            "ie": "🇮🇪 爱尔兰",
+            "pt": "🇵🇹 葡萄牙",
+            "gr": "🇬🇷 希腊",
+            "ua": "🇺🇦 乌克兰",
+            "kz": "🇰🇿 哈萨克斯坦",
+            "bd": "🇧🇩 孟加拉",
+            "gt": "🇬🇹 危地马拉",
         }
         for code, tag in expected_region_flags.items():
             self.assertEqual(pool_feed._REGION_FLAGS.get(code), tag)
@@ -572,6 +619,38 @@ class PoolFeedTests(unittest.TestCase):
                 pool_feed._classify_proxy_region(f"[ip-pool] brd-{iso}-edge-1"),
                 "🇪🇺 欧洲",
             )
+
+        # All 10 coarse Clash groups via flag emoji, ISO code, Chinese name, and fallback
+        group_cases = (
+            ("[ip-pool] 🇭🇰 香港 · n1", "🇭🇰 香港"),
+            ("[ip-pool] 🇯🇵 日本 · n1", "🇯🇵 日本"),
+            ("[ip-pool] 🇸🇬 新加坡 · n1", "🇸🇬 新加坡"),
+            ("[ip-pool] 🇺🇸 美国-美西 · n1", "🇺🇸 美国"),
+            ("[ip-pool] US-W · n1", "🇺🇸 美国"),
+            ("[ip-pool] US-E · n1", "🇺🇸 美国"),
+            ("[ip-pool] US-C · n1", "🇺🇸 美国"),
+            ("[ip-pool] 🇹🇼 台湾 · n1", "🇹🇼 台湾"),
+            ("[ip-pool] 🇰🇷 韩国 · n1", "🇰🇷 韩国"),
+            ("[ip-pool] 🇪🇺 欧洲 · n1", "🇪🇺 欧洲"),
+            ("[ip-pool] 🇷🇺 俄罗斯 · n1", "🇪🇺 欧洲"),
+            ("[ip-pool] 🇹🇭 泰国 · n1", "🌏 东南亚/南亚"),
+            ("[ip-pool] 🇧🇩 孟加拉 · n1", "🌏 东南亚/南亚"),
+            ("[ip-pool] brd-PK-edge-1", "🌏 东南亚/南亚"),
+            ("[ip-pool] 印度尼西亚 · n1", "🌏 东南亚/南亚"),
+            ("[ip-pool] 🇨🇦 加拿大 · n1", "🌎 美洲"),
+            ("[ip-pool] 🇬🇹 危地马拉 · n1", "🌎 美洲"),
+            ("[ip-pool] brd-BR-edge-1", "🌎 美洲"),
+            ("[ip-pool] 🇦🇺 澳大利亚 · n1", "🌍 其他地区"),
+            ("[ip-pool] 🇰🇿 哈萨克斯坦 · n1", "🌍 其他地区"),
+            ("[ip-pool] 🌐 全球 · mystery-01", "🌍 其他地区"),
+            ("[ip-pool] 🌐 其他 · mystery-02", "🌍 其他地区"),
+            ("[ip-pool] unrecognized-node", "🌍 其他地区"),
+        )
+        for sample, expected_group in group_cases:
+            self.assertEqual(pool_feed._classify_proxy_region(sample), expected_group, sample)
+        self.assertIsNone(pool_feed._classify_proxy_region(""))
+        self.assertIsNone(pool_feed._classify_proxy_region("   "))
+        self.assertIsNone(pool_feed._classify_proxy_region("[owner] 🇺🇸 US · secret"))
 
     def test_residential_group_dual_routing_owner_exclusion_and_display_meta(self):
         cfg = pool_feed.PoolFeedConfig(enabled=True)
@@ -720,6 +799,15 @@ class PoolFeedTests(unittest.TestCase):
                         "udp": True,
                         "region": "at",
                     },
+                    {
+                        "name": "brd-kz-01",
+                        "type": "socks5",
+                        "server": "kz1.example.com",
+                        "port": 1080,
+                        "udp": True,
+                        "region": "kz",
+                        "residential": True,
+                    },
                 ],
             }
             proxies, st, _ = pool_feed.fetch_feed(
@@ -731,15 +819,17 @@ class PoolFeedTests(unittest.TestCase):
             self.assertEqual(
                 [p["name"] for p in proxies],
                 [
-                    "[ip-pool] 🇱🇹 LT · 🏠家宽 · brd-static-202612-lt-cancun-01",
-                    "[ip-pool] 🇦🇹 AT · dc-at-01",
+                    "[ip-pool] 🇱🇹 立陶宛 · 🏠家宽 · brd-static-202612-lt-cancun-01",
+                    "[ip-pool] 🇦🇹 奥地利 · dc-at-01",
+                    "[ip-pool] 🇰🇿 哈萨克斯坦 · 🏠家宽 · brd-kz-01",
                 ],
             )
             dmeta, _, _ = pool_feed.load_display_meta(fcfg)
             self.assertTrue(
-                dmeta["[ip-pool] 🇱🇹 LT · 🏠家宽 · brd-static-202612-lt-cancun-01"]["residential"]
+                dmeta["[ip-pool] 🇱🇹 立陶宛 · 🏠家宽 · brd-static-202612-lt-cancun-01"]["residential"]
             )
-            self.assertFalse(dmeta["[ip-pool] 🇦🇹 AT · dc-at-01"]["residential"])
+            self.assertFalse(dmeta["[ip-pool] 🇦🇹 奥地利 · dc-at-01"]["residential"])
+            self.assertTrue(dmeta["[ip-pool] 🇰🇿 哈萨克斯坦 · 🏠家宽 · brd-kz-01"]["residential"])
 
     def test_render_user_integration_places_residential_group_first_without_dangling_refs(self):
         with tempfile.TemporaryDirectory() as td:
@@ -902,14 +992,171 @@ class PoolFeedTests(unittest.TestCase):
             proxy_names_wl, by_grp_wl = _assert_valid_clash_doc(doc_wl)
             self.assertNotIn("[ip-pool] 🇱🇹 LT · 🏠家宽 · brd-static-202612-lt-cancun-01", proxy_names_wl)
             self.assertEqual(
-                by_grp_wl["PROXY"]["proxies"][:4],
-                ["AUTO", "IP-Pool", "IP-Pool · 🏠 家宽", "IP-Pool · 🇯🇵 日本"],
+                by_grp_wl["PROXY"]["proxies"][:5],
+                ["AUTO", "IP-Pool", "IP-Pool · 🏠 家宽", "IP-Pool · 🇯🇵 日本", "IP-Pool · 🇪🇺 欧洲"],
             )
             self.assertEqual(
                 by_grp_wl["IP-Pool · 🏠 家宽"]["proxies"],
                 ["[ip-pool] 🇯🇵 JP · 🏠家宽 · brd-jp-02"],
             )
-            self.assertNotIn("IP-Pool · 🇪🇺 欧洲", by_grp_wl)
+            self.assertEqual(
+                by_grp_wl["IP-Pool · 🇪🇺 欧洲"]["proxies"],
+                ["[ip-pool] 🇦🇹 AT · dc-at-01"],
+            )
+
+    def test_fetch_feed_limit_zero_all_250_plus_11_groups_and_all_converters(self):
+        regions_cycle = [
+            "hk", "jp", "sg", "us-west", "us-east", "tw", "kr",
+            "de", "lt", "ru", "th", "in", "bd", "ca", "br", "gt",
+            "au", "kz", "global", "misc",
+        ]
+        raw_proxies = []
+        for idx in range(260):
+            reg = regions_cycle[idx % len(regions_cycle)]
+            is_res = idx < 20
+            raw_proxies.append({
+                "name": f"edge-{reg}-{idx:03d}",
+                "type": "socks5" if idx % 2 == 0 else "http",
+                "server": f"node-{idx:03d}.example.com",
+                "port": 1080 if idx % 2 == 0 else 8080,
+                "udp": (idx % 2 == 0),
+                "username": f"u{idx}",
+                "password": f"p{idx}",
+                "region": reg,
+                "residential": is_res,
+                "status": "healthy",
+                "latency_ms": 40.0 + (idx % 50),
+                "score": 90,
+            })
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = pool_feed.load_config({
+                "SHARE_POOL_FEED": "1",
+                "SHARE_POOL_API_BASE": "http://127.0.0.1:9100",
+                "SHARE_POOL_TOKEN": "tok-all",
+                "SHARE_POOL_STATE_DIR": str(root / "pool-feed"),
+            })
+            self.assertEqual(cfg.limit, 0)
+            seen_urls = []
+
+            def _open_260(req_url, headers=None, timeout=None):
+                seen_urls.append(req_url)
+                return _FakeJsonResponse({"count": len(raw_proxies), "proxies": raw_proxies})
+
+            proxies, st, reason = pool_feed.fetch_feed(cfg, now=1000.0, urlopen=_open_260)
+            self.assertEqual((st, reason), ("fresh", "fetched"))
+            self.assertEqual(len(seen_urls), 1)
+            self.assertIn("limit=0", seen_urls[0])
+            self.assertEqual(len(proxies), 260)
+
+            names = [p["name"] for p in proxies]
+            self.assertIn("[ip-pool] 🇰🇿 哈萨克斯坦 · 🏠家宽 · edge-kz-017", names)
+            self.assertIn("[ip-pool] 🇱🇹 立陶宛 · 🏠家宽 · edge-lt-008", names)
+            self.assertIn("[ip-pool] 🇧🇩 孟加拉 · 🏠家宽 · edge-bd-012", names)
+            self.assertIn("[ip-pool] 🇬🇹 危地马拉 · 🏠家宽 · edge-gt-015", names)
+            self.assertIn("[ip-pool] 🇺🇸 美国-美西 · edge-us-west-023", names)
+            self.assertIn("[ip-pool] 🌐 全球 · edge-global-038", names)
+            self.assertIn("[ip-pool] 🌐 其他 · edge-misc-039", names)
+
+            # node_regions recognizes cold Chinese regions instead of collapsing into 其他
+            region_counts = {item["region"]: item["count"] for item in render_rules.node_regions(names)}
+            self.assertEqual(region_counts.get("哈萨克斯坦"), 13)
+            self.assertEqual(region_counts.get("立陶宛"), 13)
+            self.assertEqual(region_counts.get("孟加拉"), 13)
+            self.assertEqual(region_counts.get("危地马拉"), 13)
+
+            expected_11_groups = [
+                "IP-Pool · 🏠 家宽",
+                "IP-Pool · 🇭🇰 香港",
+                "IP-Pool · 🇯🇵 日本",
+                "IP-Pool · 🇸🇬 新加坡",
+                "IP-Pool · 🇺🇸 美国",
+                "IP-Pool · 🇹🇼 台湾",
+                "IP-Pool · 🇰🇷 韩国",
+                "IP-Pool · 🇪🇺 欧洲",
+                "IP-Pool · 🌏 东南亚/南亚",
+                "IP-Pool · 🌎 美洲",
+                "IP-Pool · 🌍 其他地区",
+            ]
+            reg_groups = pool_feed.build_regional_groups(proxies, cfg)
+            self.assertEqual([g["name"] for g in reg_groups], expected_11_groups)
+
+            src = root / "mango-clash.yaml"
+            wl = root / "share-nodes.json"
+            excl = root / "exclude.json"
+            out_yaml = root / "user-260.yaml"
+            src.write_text(
+                yaml.safe_dump({
+                    "proxies": [
+                        {
+                            "name": "[自建] 🇺🇸 US-Base",
+                            "type": "trojan",
+                            "server": "us-base.example.com",
+                            "port": 443,
+                            "password": "base-trojan-password",
+                            "sni": "us-base.example.com",
+                        },
+                    ],
+                    "proxy-groups": [
+                        {"name": "PROXY", "type": "select", "proxies": ["AUTO", "[自建] 🇺🇸 US-Base", "DIRECT"]},
+                        {"name": "AUTO", "type": "url-test", "proxies": ["[自建] 🇺🇸 US-Base"]},
+                    ],
+                    "rules": ["MATCH,PROXY"],
+                }, allow_unicode=True),
+                encoding="utf-8",
+            )
+            wl.write_text(json.dumps(["[自建] 🇺🇸 US-Base"]), encoding="utf-8")
+            excl.write_text(json.dumps([]), encoding="utf-8")
+
+            user = {"id": "u-all", "username": "alice", "role": "member", "credentials": {}}
+            meta = rp.render_user(
+                src, wl, excl, out_yaml, None,
+                user=user, cred_map=[], other_secrets=[],
+                pool_feed_proxies=proxies, pool_feed_config=cfg,
+                config=rp.RenderConfig(scope="whitelist", subscriber_relay=False),
+            )
+            self.assertEqual(meta["node_count"], 261)
+            doc = yaml.safe_load(out_yaml.read_text(encoding="utf-8"))
+            self.assertEqual(len(doc["proxies"]), 261)
+            grp_by_name = {g["name"]: g for g in doc["proxy-groups"]}
+            self.assertTrue(grp_by_name["AUTO"]["lazy"])
+            self.assertEqual(
+                grp_by_name["PROXY"]["proxies"][:13],
+                ["AUTO", "IP-Pool", *expected_11_groups],
+            )
+            for gname in expected_11_groups:
+                self.assertIn(gname, grp_by_name)
+                self.assertTrue(grp_by_name[gname]["lazy"])
+
+            # Verify all 4 format_converters handle the 260+ proxy, 11-group Clash doc cleanly
+            sb_json, sb_skipped = format_converters.to_singbox_json(doc)
+            self.assertEqual(sb_skipped, [])
+            sb_doc = json.loads(sb_json)
+            sb_tags = {o["tag"] for o in sb_doc["outbounds"]}
+            for gname in expected_11_groups:
+                self.assertIn(gname, sb_tags)
+            self.assertIn("[ip-pool] 🇰🇿 哈萨克斯坦 · 🏠家宽 · edge-kz-017", sb_tags)
+
+            surge_txt, surge_skipped = format_converters.to_surge(doc)
+            self.assertEqual(surge_skipped, [])
+            self.assertIn("[Proxy Group]", surge_txt)
+            for gname in expected_11_groups:
+                self.assertIn(f"{gname} = url-test,", surge_txt)
+
+            qx_txt, qx_skipped = format_converters.to_qx(doc)
+            self.assertEqual(qx_skipped, [])
+            self.assertIn("[server_local]", qx_txt)
+            self.assertIn("[policy]", qx_txt)
+            for gname in expected_11_groups:
+                self.assertIn(f"url-latency-benchmark={gname},", qx_txt)
+
+            uri_b64, uri_skipped = format_converters.to_uri_list(doc)
+            self.assertTrue(uri_b64)
+            import base64
+            decoded_uris = base64.b64decode(uri_b64).decode("utf-8")
+            self.assertIn("trojan://base-trojan-password@us-base.example.com:443", decoded_uris)
+            self.assertEqual(len(uri_skipped), 260)
 
 
 class UsageOutboxFilteringAndQuarantineTests(unittest.TestCase):
@@ -1166,6 +1413,49 @@ class UsageOutboxAndUnifiedStateTests(unittest.TestCase):
                 self.assertEqual(refreshed_stat["count"], 1)
                 new_proxies, _ = st._pool_feed_proxies()
                 self.assertEqual([p["name"] for p in new_proxies], ["[ip-pool] 🇸🇬 SG · refreshed-sg-01"])
+
+
+class PoolFeedRegressionGuardTests(unittest.TestCase):
+    def test_global_misc_guards_do_not_misclassify_trailing_iso_or_commercial_global(self):
+        self.assertEqual(pool_feed._classify_proxy_region("[ip-pool] 🌐 全球 · edge-IT-01"), "🌍 其他地区")
+        self.assertEqual(pool_feed._classify_proxy_region("[ip-pool] 🌐 其他 · VIP-IN-2"), "🌍 其他地区")
+        self.assertEqual(pool_feed._classify_proxy_region("[ip-pool] 🇪🇺 欧洲 · eu-edge-01"), "🇪🇺 欧洲")
+        self.assertEqual(pool_feed._classify_proxy_region("全球加速-HK-01"), "🇭🇰 香港")
+
+        badges = render_rules.node_regions([
+            "[ip-pool] 🌐 全球 · edge-IN-01",
+            "[ip-pool] 🌐 其他 · VIP-IT-2",
+            "[ip-pool] 🇪🇺 欧洲 · eu-edge-01",
+            "[ip-pool] brd-AT-01",
+            "全球加速-HK-01",
+        ])
+        counts = {item["region"]: item["count"] for item in badges}
+        self.assertEqual(counts, {"其他": 2, "欧洲": 1, "奥地利": 1, "香港": 1})
+
+    def test_unique_name_collision_uses_middle_dot_and_passes_surge_and_qx(self):
+        seen: set[str] = set()
+        first = pool_feed._unique_name("[ip-pool] 🇭🇰 香港 · edge-01", seen)
+        second = pool_feed._unique_name("[ip-pool] 🇭🇰 香港 · edge-01", seen)
+        self.assertEqual(first, "[ip-pool] 🇭🇰 香港 · edge-01")
+        self.assertEqual(second, "[ip-pool] 🇭🇰 香港 · edge-01 ·2")
+        self.assertNotIn("#", second)
+
+        doc = {
+            "proxies": [
+                {"name": first, "type": "http", "server": "198.51.100.10", "port": 8080},
+                {"name": second, "type": "http", "server": "198.51.100.11", "port": 8080},
+            ],
+            "proxy-groups": [
+                {"name": "PROXY", "type": "select", "proxies": [first, second, "DIRECT"]},
+            ],
+            "rules": ["MATCH,PROXY"],
+        }
+        surge_txt, surge_skipped = format_converters.to_surge(doc)
+        qx_txt, qx_skipped = format_converters.to_qx(doc)
+        self.assertEqual(surge_skipped, [])
+        self.assertEqual(qx_skipped, [])
+        self.assertIn(second, surge_txt)
+        self.assertIn(second, qx_txt)
 
 
 if __name__ == "__main__":

@@ -52,7 +52,7 @@ except ImportError:  # top-level import (`sys.path` includes `src/`)
     import share_constants as _sh  # noqa: F401
     import usage_outbox
 
-_MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+_MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 _URL_REDACT_RE = re.compile(r"https?://[^\s'\"<>),]+", re.I)
 
 _PUBLIC_CACHE_LOCK = threading.Lock()
@@ -108,6 +108,28 @@ _PUBLIC_REGION_LABELS: Dict[str, str] = {
     "ro": "罗马尼亚",
     "hu": "匈牙利",
     "gr": "希腊",
+    "bg": "保加利亚",
+    "lt": "立陶宛",
+    "lv": "拉脱维亚",
+    "ee": "爱沙尼亚",
+    "sk": "斯洛伐克",
+    "si": "斯洛文尼亚",
+    "hr": "克罗地亚",
+    "al": "阿尔巴尼亚",
+    "rs": "塞尔维亚",
+    "ba": "波黑",
+    "me": "黑山",
+    "mk": "北马其顿",
+    "lu": "卢森堡",
+    "is": "冰岛",
+    "md": "摩尔多瓦",
+    "bd": "孟加拉",
+    "pk": "巴基斯坦",
+    "kh": "柬埔寨",
+    "la": "老挝",
+    "mm": "缅甸",
+    "lk": "斯里兰卡",
+    "np": "尼泊尔",
     "tr": "土耳其",
     "ru": "俄罗斯",
     "ua": "乌克兰",
@@ -115,10 +137,25 @@ _PUBLIC_REGION_LABELS: Dict[str, str] = {
     "ar": "阿根廷",
     "mx": "墨西哥",
     "cl": "智利",
+    "co": "哥伦比亚",
+    "pe": "秘鲁",
+    "ve": "委内瑞拉",
+    "ec": "厄瓜多尔",
+    "gt": "危地马拉",
+    "py": "巴拉圭",
+    "pa": "巴拿马",
+    "cr": "哥斯达黎加",
+    "uy": "乌拉圭",
     "za": "南非",
+    "ke": "肯尼亚",
+    "ly": "利比亚",
+    "eg": "埃及",
+    "ng": "尼日利亚",
+    "ma": "摩洛哥",
     "ae": "阿联酋",
     "il": "以色列",
     "sa": "沙特",
+    "kz": "哈萨克斯坦",
     "nz": "新西兰",
     "cm": "喀麦隆",
     "eu": "欧洲",
@@ -511,7 +548,7 @@ def fetch_overview(
         local["uptime_s"] = max(0, int(resolved_uptime))
 
     pf_cfg = pool_feed.load_config()
-    share_limit = max(1, min(200, int(pf_cfg.limit)))
+    share_limit = max(0, min(pool_feed._MAX_PROXIES, _safe_int(pf_cfg.limit, 0)))
     share_min_score = max(0, min(100, int(pf_cfg.min_score)))
     summary_code, summary_data = _pool_request(
         conf,
@@ -1606,7 +1643,7 @@ def fetch_public_pool_showcase(
     """
     conf = cfg or load_config()
     pf_cfg = pool_feed.load_config()
-    share_limit = max(1, min(200, _safe_int(pf_cfg.limit, 100)))
+    share_limit = max(0, min(pool_feed._MAX_PROXIES, _safe_int(pf_cfg.limit, 0)))
     share_min_score = max(0, min(100, _safe_int(pf_cfg.min_score, 65)))
     local_sync = _public_local_sync(state, share_limit)
 

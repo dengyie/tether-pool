@@ -463,7 +463,10 @@ export const LandingPage: React.FC<LandingPageProps> = ({ data }) => {
                     {
                       value: <AnimatedCounter target={data.nodeCount} duration={900} />,
                       label: "当前分享节点",
-                      note: `Clash 精选出口 ${data.poolShowcase.share_export.count} / ${data.poolShowcase.share_export.limit} · 实时同步`,
+                      note:
+                        data.poolShowcase.share_export.limit > 0
+                          ? `Clash 精选出口 ${data.poolShowcase.share_export.count} / ${data.poolShowcase.share_export.limit} · 实时同步`
+                          : `Clash 精选出口 ${data.poolShowcase.share_export.count} 条（全量达标） · 实时同步`,
                     },
                     {
                       value: (

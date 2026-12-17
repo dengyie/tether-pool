@@ -6,11 +6,63 @@ from dataclasses import dataclass
 import ipaddress
 import math
 import os
+from pathlib import Path
 import re
+import sys
 from typing import Any, Dict, List, Optional, Tuple
 
 import share_constants as _sh
 from owner_feed import parent_domain as _owner_parent_domain
+
+_SHARED_ROOT = Path(__file__).resolve().parents[2] / 'shared'
+if _SHARED_ROOT.is_dir() and str(_SHARED_ROOT) not in sys.path:
+    sys.path.insert(0, str(_SHARED_ROOT))
+
+try:
+    from mango_shared.region import (
+        REGION_ZH_NAMES as _SHARED_REGION_ZH,
+        flag_to_iso as _flag_to_iso,
+    )
+except ImportError:
+    _SHARED_REGION_ZH = {
+        'hk': '香港', 'tw': '台湾', 'mo': '澳门', 'jp': '日本',
+        'sg': '新加坡', 'kr': '韩国', 'us': '美国',
+        'de': '德国', 'nl': '荷兰', 'gb': '英国', 'uk': '英国',
+        'fr': '法国', 'it': '意大利', 'es': '西班牙', 'pt': '葡萄牙',
+        'pl': '波兰', 'ch': '瑞士', 'se': '瑞典', 'no': '挪威',
+        'fi': '芬兰', 'dk': '丹麦', 'ie': '爱尔兰', 'at': '奥地利',
+        'be': '比利时', 'cz': '捷克', 'ro': '罗马尼亚', 'hu': '匈牙利',
+        'gr': '希腊', 'bg': '保加利亚', 'lt': '立陶宛', 'lv': '拉脱维亚',
+        'ee': '爱沙尼亚', 'sk': '斯洛伐克', 'si': '斯洛文尼亚', 'hr': '克罗地亚',
+        'al': '阿尔巴尼亚', 'rs': '塞尔维亚', 'ba': '波黑', 'me': '黑山',
+        'mk': '北马其顿', 'lu': '卢森堡', 'is': '冰岛', 'md': '摩尔多瓦',
+        'ua': '乌克兰', 'ru': '俄罗斯', 'eu': '欧洲',
+        'id': '印尼', 'th': '泰国', 'vn': '越南', 'my': '马来西亚',
+        'ph': '菲律宾', 'in': '印度', 'bd': '孟加拉', 'pk': '巴基斯坦',
+        'kh': '柬埔寨', 'la': '老挝', 'mm': '缅甸', 'lk': '斯里兰卡', 'np': '尼泊尔',
+        'ca': '加拿大', 'mx': '墨西哥', 'br': '巴西', 'ar': '阿根廷',
+        'cl': '智利', 'co': '哥伦比亚', 'pe': '秘鲁', 've': '委内瑞拉',
+        'ec': '厄瓜多尔', 'gt': '危地马拉', 'py': '巴拉圭', 'pa': '巴拿马',
+        'cr': '哥斯达黎加', 'uy': '乌拉圭',
+        'au': '澳大利亚', 'nz': '新西兰', 'tr': '土耳其', 'il': '以色列',
+        'ae': '阿联酋', 'sa': '沙特', 'kz': '哈萨克斯坦',
+        'za': '南非', 'ke': '肯尼亚', 'ly': '利比亚', 'eg': '埃及',
+        'ng': '尼日利亚', 'ma': '摩洛哥', 'cm': '喀麦隆', 'cn': '中国',
+    }
+
+    def _flag_to_iso(flag: Optional[str]) -> str:
+        if not flag or not isinstance(flag, str):
+            return ''
+        cleaned = flag.strip()
+        if len(cleaned) != 2:
+            return ''
+        chars = []
+        for ch in cleaned:
+            cp = ord(ch)
+            if not (0x1F1E6 <= cp <= 0x1F1FF):
+                return ''
+            chars.append(chr(ord('A') + (cp - 0x1F1E6)))
+        return ''.join(chars)
 
 NODE_PREFIX = _sh.NODE_PREFIX
 LOOP_GUARD_PREFIXES = _sh.LOOP_GUARD_PREFIXES
@@ -24,7 +76,8 @@ FAKE_NODE_RE = re.compile(DEFAULT_EXCLUDE_FILTER, re.IGNORECASE)
 PUBLIC_GROUPS: List[Dict[str, Any]] = [
     {'name': 'PROXY', 'type': 'select', 'proxies': ['AUTO', 'DIRECT']},
     {'name': 'AUTO', 'type': 'url-test', 'proxies': [],
-     'url': 'https://www.gstatic.com/generate_204', 'interval': 300, 'tolerance': 50},
+     'url': 'https://www.gstatic.com/generate_204', 'interval': 300, 'tolerance': 50,
+     'lazy': True},
 ]
 PUBLIC_RULES: List[str] = [
     'GEOIP,LAN,DIRECT,no-resolve',
@@ -76,7 +129,7 @@ def select_nodes_full(
     return picked
 
 
-REGION_FLAGS = [
+_BASE_REGION_FLAGS = [
     ('US', '美国'), ('JP', '日本'), ('HK', '香港'), ('TW', '台湾'),
     ('SG', '新加坡'), ('GB', '英国'), ('UK', '英国'), ('KR', '韩国'),
     ('AU', '澳大利亚'), ('CA', '加拿大'), ('DE', '德国'), ('IN', '印度'),
@@ -85,24 +138,53 @@ REGION_FLAGS = [
     ('TH', '泰国'), ('ID', '印度尼西亚'), ('PH', '菲律宾'), ('BR', '巴西'),
     ('MO', '澳门'),
 ]
+_BASE_REGION_CODES = {code for code, _ in _BASE_REGION_FLAGS}
+REGION_FLAGS = list(_BASE_REGION_FLAGS) + [
+    (code.upper(), zh)
+    for code, zh in _SHARED_REGION_ZH.items()
+    if len(code) == 2 and code.isascii() and code.isalpha()
+    and code.upper() not in _BASE_REGION_CODES
+    and code not in ('eu', 'uk')
+]
 _REGION_FLAG_RE = re.compile('[\U0001F1E6-\U0001F1FF]{2}')
 _FLAG_NAMES = {''.join(chr(0x1F1E6 + ord(ch) - 65) for ch in code): rname
                for code, rname in REGION_FLAGS}
 _CODE_TO_REGION = {code: rname for code, rname in REGION_FLAGS}
-_UPPER_ISO_RE = re.compile(
-    r'(?<![A-Za-z0-9])(US|JP|HK|TW|SG|GB|UK|KR|AU|CA|DE|NL|CN|CH|VN|FR|RU|TR|MY|TH|BR|MO)(?![A-Za-z0-9])'
+_ZH_MATCH_MAP: Dict[str, str] = {
+    **{rname: rname for _code, rname in REGION_FLAGS},
+    '欧洲': '欧洲',
+    '🌐 全球': '其他',
+    '🌐 其他': '其他',
+    '印尼': '印度尼西亚',
+    '中国香港': '香港',
+    '中国台湾': '台湾',
+    '中国澳门': '澳门',
+    '美西': '美国',
+    '美东': '美国',
+    '美中': '美国',
+}
+_ZH_MATCH_LIST: List[Tuple[str, str]] = sorted(
+    _ZH_MATCH_MAP.items(), key=lambda kv: len(kv[0]), reverse=True
 )
+_ISO_CODES_PATTERN = '|'.join(
+    sorted(
+        (code for code in _CODE_TO_REGION if len(code) == 2 and code.isascii() and code.isalpha()),
+        key=len,
+        reverse=True,
+    )
+)
+_UPPER_ISO_RE = re.compile(rf'(?<![A-Za-z0-9])({_ISO_CODES_PATTERN})(?![A-Za-z0-9])')
 _LOWER_HINT_TO_REGION = {
     'jp': '日本', 'tokyo': '日本', 'osaka': '日本', 'japan': '日本', 'narita': '日本',
     'sg': '新加坡', 'singapore': '新加坡',
     'hk': '香港', 'hongkong': '香港', 'hong-kong': '香港',
     'tw': '台湾', 'taipei': '台湾', 'taiwan': '台湾',
-    'kr': '韩国', 'seoul': '韩国', 'korea': '韩国',
+    'kr': '韩国', 'seoul': '韩国', 'korea': '韩国', 'south-korea': '韩国',
     'usa': '美国', 'nyc': '美国', 'losangeles': '美国', 'los-angeles': '美国',
     'seattle': '美国', 'sanjose': '美国', 'san-jose': '美国', 'silicon': '美国',
     'dallas': '美国', 'chicago': '美国', 'miami': '美国', 'ashburn': '美国',
     'lasvegas': '美国', 'las-vegas': '美国',
-    'uk': '英国', 'london': '英国',
+    'uk': '英国', 'london': '英国', 'britain': '英国', 'united-kingdom': '英国',
     'frankfurt': '德国', 'germany': '德国',
     'nl': '荷兰', 'amsterdam': '荷兰', 'netherlands': '荷兰',
     'zurich': '瑞士', 'bern': '瑞士', 'switzerland': '瑞士',
@@ -118,6 +200,24 @@ _LOWER_HINT_TO_REGION = {
     'jakarta': '印度尼西亚', 'indonesia': '印度尼西亚',
     'manila': '菲律宾', 'philippines': '菲律宾',
     'saopaulo': '巴西', 'brazil': '巴西',
+    'italy': '意大利', 'spain': '西班牙', 'portugal': '葡萄牙', 'poland': '波兰',
+    'sweden': '瑞典', 'norway': '挪威', 'finland': '芬兰', 'denmark': '丹麦',
+    'ireland': '爱尔兰', 'austria': '奥地利', 'belgium': '比利时', 'czech': '捷克',
+    'romania': '罗马尼亚', 'hungary': '匈牙利', 'greece': '希腊', 'bulgaria': '保加利亚',
+    'lithuania': '立陶宛', 'latvia': '拉脱维亚', 'estonia': '爱沙尼亚',
+    'slovakia': '斯洛伐克', 'slovenia': '斯洛文尼亚', 'croatia': '克罗地亚',
+    'albania': '阿尔巴尼亚', 'serbia': '塞尔维亚', 'luxembourg': '卢森堡',
+    'iceland': '冰岛', 'moldova': '摩尔多瓦', 'ukraine': '乌克兰',
+    'bangladesh': '孟加拉', 'pakistan': '巴基斯坦', 'cambodia': '柬埔寨',
+    'myanmar': '缅甸', 'sri-lanka': '斯里兰卡', 'nepal': '尼泊尔',
+    'mexico': '墨西哥', 'argentina': '阿根廷', 'chile': '智利', 'colombia': '哥伦比亚',
+    'peru': '秘鲁', 'venezuela': '委内瑞拉', 'ecuador': '厄瓜多尔',
+    'guatemala': '危地马拉', 'paraguay': '巴拉圭', 'panama': '巴拿马',
+    'costa-rica': '哥斯达黎加', 'uruguay': '乌拉圭',
+    'kazakhstan': '哈萨克斯坦', 'new-zealand': '新西兰', 'israel': '以色列',
+    'uae': '阿联酋', 'saudi': '沙特', 'south-africa': '南非', 'kenya': '肯尼亚',
+    'libya': '利比亚', 'egypt': '埃及', 'nigeria': '尼日利亚', 'morocco': '摩洛哥',
+    'cameroon': '喀麦隆',
 }
 _CITY_HINT_RE = re.compile(
     r'(?<![a-z0-9])('
@@ -138,11 +238,15 @@ def node_regions(names: List[str]) -> List[Dict[str, Any]]:
         if m:
             pair = m.group(0)
             info = _FLAG_NAMES.get(pair)
+            if not info:
+                iso = _flag_to_iso(pair)
+                if iso:
+                    info = _CODE_TO_REGION.get(iso) or _SHARED_REGION_ZH.get(iso.lower())
             if info:
                 flag, region = pair, info
         if region is None:
-            for _code, rname in REGION_FLAGS:
-                if rname in text:
+            for token, rname in _ZH_MATCH_LIST:
+                if token in text:
                     region, flag = rname, ''
                     break
         if region is None:

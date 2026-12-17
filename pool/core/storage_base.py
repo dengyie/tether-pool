@@ -102,6 +102,17 @@ REGION_ALIASES = {
     "south-africa": "za",
     "uae": "ae",
     "united-states": "us", "united_states": "us", "usa": "us",
+    "bangladesh": "bd", "kazakhstan": "kz", "guatemala": "gt",
+    "paraguay": "py", "ecuador": "ec", "croatia": "hr", "libya": "ly",
+    "pakistan": "pk", "kenya": "ke", "venezuela": "ve", "latvia": "lv",
+    "lithuania": "lt", "slovakia": "sk", "hungary": "hu", "albania": "al",
+    "greece": "gr", "bulgaria": "bg", "estonia": "ee", "slovenia": "si",
+    "serbia": "rs", "luxembourg": "lu", "iceland": "is", "moldova": "md",
+    "new-zealand": "nz", "new_zealand": "nz", "portugal": "pt",
+    "saudi": "sa", "egypt": "eg", "nigeria": "ng", "morocco": "ma",
+    "cameroon": "cm", "macau": "mo", "macao": "mo", "cambodia": "kh",
+    "myanmar": "mm", "laos": "la", "sri-lanka": "lk", "nepal": "np",
+    "panama": "pa", "uruguay": "uy", "costa-rica": "cr",
 }
 
 
@@ -139,8 +150,10 @@ def regions_match(requested: Optional[str], actual: Optional[str]) -> bool:
 # package is available it is authoritative, and these names remain exported
 # from ``core.storage_base`` for existing pool callers.
 _shared_root = Path(__file__).resolve().parents[2] / "shared"
-if _shared_root.is_dir() and str(_shared_root) not in sys.path:
-    sys.path.insert(0, str(_shared_root))
+_deploy_root = Path(__file__).resolve().parents[1]
+for _cand in (_shared_root, _deploy_root):
+    if _cand.is_dir() and str(_cand) not in sys.path:
+        sys.path.insert(0, str(_cand))
 try:
     from mango_shared.region import (  # type: ignore[no-redef]
         REGION_ALIASES as _SHARED_REGION_ALIASES,

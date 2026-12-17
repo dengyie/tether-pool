@@ -54,7 +54,7 @@ const SITE_ADVANTAGE_TILES: BentoTile[] = [
   },
   {
     id: "clash-url-test",
-    title: "百条 Clash 精选出口 + 地区 url-test 自动测速分组",
+    title: "全量达标 Clash 精选出口 + 全球地区 url-test 自动测速分组",
     description:
       "按综合质量评分与区域配额筛选高可用出口同步至客户端，结合地区级 url-test 分组自动切换低延迟链路。",
     icon: "sliders",
@@ -429,7 +429,11 @@ export const PoolShowcaseBoard: React.FC<PoolShowcaseBoardProps> = ({
                   size="sm"
                   tone={activeShowcase.local_sync.status === "fresh" ? "emerald" : "amber"}
                   icon="refresh"
-                  label={`本地同步 ${activeShowcase.local_sync.count}/${activeShowcase.local_sync.limit}`}
+                  label={
+                    activeShowcase.local_sync.limit > 0
+                      ? `本地同步 ${activeShowcase.local_sync.count}/${activeShowcase.local_sync.limit}`
+                      : `本地同步 ${activeShowcase.local_sync.count} 条（全量达标）`
+                  }
                 />
               ) : null}
             </div>
@@ -513,7 +517,9 @@ export const PoolShowcaseBoard: React.FC<PoolShowcaseBoardProps> = ({
             reachable ? (
               <span className="inline-flex items-baseline gap-1.5">
                 <AnimatedCounter key={shareCount} target={shareCount} duration={700} />
-                <span className="text-sm font-medium text-[var(--ink-3)]">/ {shareLimit}</span>
+                <span className="text-sm font-medium text-[var(--ink-3)]">
+                  {shareLimit > 0 ? `/ ${shareLimit}` : "/ 全量达标"}
+                </span>
               </span>
             ) : (
               "—"
@@ -587,16 +593,20 @@ export const PoolShowcaseBoard: React.FC<PoolShowcaseBoardProps> = ({
               remainingLabel={`在线 ${healthyNodes} / 总计 ${totalNodes} 个出口`}
             />
             <TargetGauge
-              label="Clash 优选席位满载度"
+              label={shareLimit > 0 ? "Clash 优选席位满载度" : "Clash 达标入池率"}
               value={shareCount}
-              target={Math.max(1, shareLimit)}
+              target={shareLimit > 0 ? shareLimit : Math.max(1, shareQualified, shareCount)}
               valueSuffix=" 条"
               zones={[
                 { from: 0, tone: "rose" },
                 { from: 40, tone: "amber" },
                 { from: 75, tone: "emerald" },
               ]}
-              remainingLabel={`合格池 ${shareQualified} 条 · 目标上限 ${shareLimit} 条`}
+              remainingLabel={
+                shareLimit > 0
+                  ? `合格池 ${shareQualified} 条 · 目标上限 ${shareLimit} 条`
+                  : `全量达标模式 · 已入池 ${shareCount} / 合格 ${shareQualified} 条`
+              }
             />
           </div>
 

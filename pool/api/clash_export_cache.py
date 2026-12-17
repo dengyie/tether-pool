@@ -48,6 +48,7 @@ _MAX_CACHED_KEYS = 16
 # matters if the sweep loop stalls, and then the DB is still the best truth.
 _FALLBACK_TTL_SECONDS = 600.0
 _EMPTY_TTL_SECONDS = 30.0
+SHARE_MAX_LIMIT = 2000
 
 # Default generation key. Derived from the policy dataclass on purpose: this used
 # to be a hardcoded `(30, 70, None)` while the route default moved to 65 (§114),
@@ -68,6 +69,7 @@ class _Entry:
     created_mono: float        # monotonic, for TTL
     last_used_mono: float = 0.0
     include_residential: Optional[bool] = None
+    policy_sig: Optional[Tuple[Any, ...]] = None
 
 
 @dataclass
@@ -158,34 +160,55 @@ def _scale_share_region_floors(limit: int, reserved: int = 0) -> Dict[str, int]:
     return floors
 
 
+def _share_latency_policy(state: Any) -> Tuple[float, float]:
+    """Return (max_latency_ms, residential_max_latency_ms) for share export."""
+    raw_max = getattr(state, "_EXPORT_CLASH_SHARE_MAX_LATENCY_MS", None) if state is not None else None
+    raw_res = getattr(state, "_EXPORT_CLASH_SHARE_RESIDENTIAL_MAX_LATENCY_MS", None) if state is not None else None
+    max_lat = 2000.0 if (raw_max is None or raw_max == "") else max(0.0, float(raw_max))
+    res_lat = 3500.0 if (raw_res is None or raw_res == "") else max(0.0, float(raw_res))
+    return max_lat, res_lat
+
+
 def _config(state: Any, key: Tuple[Any, ...]) -> SelectionConfig:
     limit, min_score, region = key[0], key[1], key[2]
     is_share = len(key) > 3 and key[3] == "share"
     state_region_cap = int(getattr(state, "_EXPORT_CLASH_REGION_CAP", 0) or 0)
     if is_share:
+        unbounded = int(limit) == 0
+        eff_limit = SHARE_MAX_LIMIT if unbounded else int(limit)
         eff_region_cap = (
             0
-            if region
-            else (state_region_cap if state_region_cap > 0 else max(6, math.ceil(limit * 0.20)))
+            if (region or unbounded)
+            else (state_region_cap if state_region_cap > 0 else max(6, math.ceil(eff_limit * 0.20)))
         )
         state_share_src_cap = int(getattr(state, "_EXPORT_CLASH_SHARE_SOURCE_CAP", 0) or 0)
-        eff_fd_cap = state_share_src_cap if state_share_src_cap > 0 else max(8, math.ceil(limit * 0.22))
+        eff_fd_cap = (
+            0
+            if unbounded
+            else (state_share_src_cap if state_share_src_cap > 0 else max(8, math.ceil(eff_limit * 0.22)))
+        )
         eff_exclude_warp = bool(getattr(state, "_EXPORT_CLASH_SHARE_EXCLUDE_WARP", True))
         base_max_new = int(getattr(state, "_EXPORT_CLASH_MAX_NEW", 5))
-        eff_max_new = max(base_max_new, math.ceil(limit * 0.15))
+        eff_max_new = -1 if unbounded else max(base_max_new, math.ceil(eff_limit * 0.15))
         include_res = export_share_include_residential(state)
         res_floor = 0
-        if include_res and not region and limit >= 4:
-            res_floor = min(
-                max(1, int((15 * limit) / 100.0 + 0.5)),
-                max(1, int(limit * 0.20)),
-            )
-            res_floor = min(res_floor, max(0, int(limit * 0.75)))
+        if include_res and not region:
+            if unbounded:
+                res_floor = min(30, eff_limit)
+            elif eff_limit >= 4:
+                res_floor = min(
+                    max(1, int((15 * eff_limit) / 100.0 + 0.5)),
+                    max(1, int(eff_limit * 0.20)),
+                )
+                res_floor = min(res_floor, max(0, int(eff_limit * 0.75)))
         eff_region_floors = (
-            {} if region else _scale_share_region_floors(limit, reserved=res_floor)
+            {}
+            if (region or unbounded)
+            else _scale_share_region_floors(eff_limit, reserved=res_floor)
         )
+        max_lat_ms, res_max_lat_ms = _share_latency_policy(state)
         return SelectionConfig(
-            limit=limit,
+            limit=eff_limit,
             min_score=min_score,
             region=region,
             exclude_cn=bool(getattr(state, "_EXPORT_CLASH_EXCLUDE_CN", True)),
@@ -200,10 +223,16 @@ def _config(state: Any, key: Tuple[Any, ...]) -> SelectionConfig:
             deprioritize_misc=True,
             prioritize_share_allow=True,
             residential_floor=res_floor,
+            every_region_min=0 if region else 1,
+            max_latency_ms=max_lat_ms,
+            residential_max_latency_ms=res_max_lat_ms,
+            require_exit_ip=True,
+            max_consecutive_failures=0,
         )
+    eff_limit = SHARE_MAX_LIMIT if int(limit) == 0 else int(limit)
     eff_region_cap = 0 if region else state_region_cap
     return SelectionConfig(
-        limit=limit,
+        limit=eff_limit,
         min_score=min_score,
         region=region,
         exclude_cn=bool(getattr(state, "_EXPORT_CLASH_EXCLUDE_CN", True)),
@@ -295,13 +324,19 @@ def _rebuild(
         else (prev_entry.last_used_mono or prev_entry.created_mono)
     )
     is_share = len(key) > 3 and key[3] == "share"
+    policy_sig = (
+        (export_share_include_residential(state), *_share_latency_policy(state))
+        if is_share
+        else None
+    )
     entry = _Entry(
         selection=selection,
         generation=generation,
         created_at=time.time(),
         created_mono=now_mono,
         last_used_mono=last_used_mono,
-        include_residential=export_share_include_residential(state) if is_share else None,
+        include_residential=policy_sig[0] if policy_sig is not None else None,
+        policy_sig=policy_sig,
     )
     cache[key] = entry
     _prune_cache(cache)
@@ -389,7 +424,11 @@ def get_export(
     """Serve the current generation, rebuilding on miss/expiry/all-members-gone."""
     key = _key_tuple(limit, min_score, region, mode=mode)
     is_share = len(key) > 3 and key[3] == "share"
-    current_include_res = export_share_include_residential(state) if is_share else None
+    current_policy_sig = (
+        (export_share_include_residential(state), *_share_latency_policy(state))
+        if is_share
+        else None
+    )
     ttl = _ttl(state)
     with _lock(state):
         cache = _cache_map(state)
@@ -398,7 +437,7 @@ def get_export(
         trigger = "cache"
         if entry is None:
             trigger = "cold"
-        elif is_share and entry.include_residential != current_include_res:
+        elif is_share and entry.policy_sig != current_policy_sig:
             trigger = "policy"
         else:
             effective_ttl = min(ttl, _EMPTY_TTL_SECONDS) if not entry.selection.nodes else ttl

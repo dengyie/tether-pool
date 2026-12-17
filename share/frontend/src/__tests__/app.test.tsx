@@ -2715,3 +2715,202 @@ describe("3. Wave 7 / M17 P50/P90 Prominence & Member /nodes Upgrades", () => {
     }
   });
 });
+
+describe("4. All-Qualified Mode (limit=0) UI Support", () => {
+  const FULL_QUALIFIED_SHOWCASE: PublicPoolShowcase = {
+    ...SAMPLE_POOL_SHOWCASE,
+    share_export: {
+      ...SAMPLE_POOL_SHOWCASE.share_export,
+      count: 280,
+      limit: 0,
+      qualified: 320,
+      p50_latency_ms: 42.3,
+      p90_latency_ms: 88.6,
+      avg_latency_ms: 51.0,
+    },
+    local_sync: {
+      status: "fresh",
+      count: 280,
+      limit: 0,
+      share_node_count: 288,
+    },
+  };
+
+  it("renders limit=0 all-qualified labels and TargetGauge math across PoolShowcaseBoard, DashboardPoolShowcasePanel, AdminPage, and LandingPage", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.startsWith("/ippool/api/public/trends")) {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              generated_at: "2026-12-17T00:00:00Z",
+              hours: 24,
+              bucket_minutes: 60,
+              labels: ["00:00", "12:00"],
+              health_rate_pct: [90, 92],
+              avg_latency_ms: [55, 51],
+              p50_latency_ms: [44, 42],
+              p90_latency_ms: [90, 89],
+              summary: {
+                current_health_rate_pct: 92,
+                delta_health_rate_pct: 2,
+                current_avg_latency_ms: 51,
+                current_p50_latency_ms: 42,
+                current_p90_latency_ms: 89,
+                total_probes: 200,
+                ok_probes: 184,
+              },
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response(JSON.stringify({}), { status: 200 });
+      })
+    );
+
+    // 1) PoolShowcaseBoard with limit=0 (280 / 320 qualified)
+    const boardView = render(<PoolShowcaseBoard initialShowcase={FULL_QUALIFIED_SHOWCASE} role="anon" />);
+    const board = document.querySelector("[data-pool-showcase-board]") as HTMLElement;
+    expect(board).toHaveTextContent("本地同步 280 条（全量达标）");
+    expect(board).toHaveTextContent("/ 全量达标");
+    expect(board).toHaveTextContent("全量达标 Clash 精选出口 + 全球地区 url-test 自动测速分组");
+    expect(board).not.toHaveTextContent("百条 Clash");
+    expect(board).not.toHaveTextContent("/ 0");
+
+    const gauges = board.querySelectorAll("[data-target-gauge]");
+    expect(gauges).toHaveLength(2);
+    expect(gauges[1]).toHaveAttribute("aria-label", "Clash 达标入池率: 280 条 / 320 条");
+    expect(gauges[1]).toHaveTextContent("Clash 达标入池率");
+    expect(gauges[1]).toHaveTextContent("全量达标模式 · 已入池 280 / 合格 320 条");
+
+    // Zero count & zero qualified edge case -> TargetGauge target clamps to Math.max(1, 0, 0) = 1
+    boardView.rerender(
+      <PoolShowcaseBoard
+        initialShowcase={{
+          ...FULL_QUALIFIED_SHOWCASE,
+          share_export: {
+            ...FULL_QUALIFIED_SHOWCASE.share_export,
+            count: 0,
+            limit: 0,
+            qualified: 0,
+          },
+          local_sync: {
+            status: "stale",
+            count: 0,
+            limit: 0,
+            share_node_count: 0,
+          },
+        }}
+        role="anon"
+      />
+    );
+    const zeroGauges = document.querySelectorAll("[data-target-gauge]");
+    expect(zeroGauges[1]).toHaveAttribute("aria-label", "Clash 达标入池率: 0 条 / 1 条");
+    boardView.unmount();
+
+    // 2) DashboardPoolShowcasePanel with limit=0
+    const dashView = render(
+      <App
+        bootstrap={{
+          page: "dashboard",
+          role: "user",
+          logoutCsrf: "logout-csrf",
+          csrf: "dash-csrf",
+          user: {
+            id: "u-1",
+            username: "alice",
+            role: "user",
+            status: "active",
+            quotaBytes: 100 * 1024 ** 3,
+            usedBytes: 10 * 1024 ** 3,
+            expireTs: 0,
+            cycleStart: 1700000000,
+            resetDay: 1,
+          },
+          statusReason: "",
+          subUrl: "https://sub.example.test/sub/tok123",
+          subKind: "token",
+          exportUrl: "/sub/download",
+          clientLinks: SAMPLE_CLIENT_LINKS,
+          qrTargets: SEVEN_QR_TARGETS,
+          nodeCount: 280,
+          lastUsed: 0,
+          cycleStart: 1700000000,
+          nextReset: "2026-12-31",
+          resetDay: 1,
+          msg: "",
+          err: "",
+          poolShowcase: FULL_QUALIFIED_SHOWCASE,
+        }}
+      />
+    );
+    const dashPanel = document.querySelector("[data-dashboard-pool-showcase]") as HTMLElement;
+    expect(dashPanel).toHaveTextContent("全量达标 Clash 精选出口 + 全球地区 url-test 自动测速分组");
+    expect(dashPanel).toHaveTextContent("280 条");
+    expect(dashPanel).toHaveTextContent("合格 320 · 全量达标");
+    expect(dashPanel).toHaveTextContent("本地共享同步：280 条（全量达标）");
+    expect(dashPanel).not.toHaveTextContent("百条 Clash");
+    expect(dashPanel).not.toHaveTextContent("/ 0");
+    dashView.unmount();
+
+    // 3) AdminPage MetricStrip (online limit=0 and offline limit=0)
+    const adminBase = {
+      page: "admin" as const,
+      role: "admin" as const,
+      logoutCsrf: "logout-csrf",
+      csrf: "admin-csrf",
+      users: [],
+      expiring: [],
+      nearQuota: [],
+      q: "",
+      msg: "",
+      err: "",
+      totalCount: 0,
+      activeCount: 0,
+    };
+    const adminView = render(<App bootstrap={{ ...adminBase, poolShowcase: FULL_QUALIFIED_SHOWCASE }} />);
+    const adminOnlineStrip = document.querySelector("[data-admin-pool-telemetry]") as HTMLElement;
+    expect(adminOnlineStrip).toHaveTextContent("280 条");
+    expect(adminOnlineStrip).toHaveTextContent("合格 320 · 全量达标");
+    expect(adminOnlineStrip).not.toHaveTextContent("/ 0");
+
+    adminView.rerender(
+      <App
+        bootstrap={{
+          ...adminBase,
+          poolShowcase: {
+            ...FULL_QUALIFIED_SHOWCASE,
+            ok: false,
+            pool_reachable: false,
+          },
+        }}
+      />
+    );
+    const adminOfflineStrip = document.querySelector("[data-admin-pool-telemetry]") as HTMLElement;
+    expect(adminOfflineStrip).toHaveTextContent("本地同步缓存");
+    expect(adminOfflineStrip).toHaveTextContent("280 条");
+    expect(adminOfflineStrip).not.toHaveTextContent("/ 0");
+    adminView.unmount();
+
+    // 4) LandingPage StatsBand with limit=0
+    render(
+      <App
+        bootstrap={{
+          page: "landing",
+          role: "anon",
+          logoutCsrf: "",
+          nodeCount: 280,
+          regions: [{ region: "香港", count: 40 }],
+          clients: ["Clash Verge Rev"],
+          formatCount: 5,
+          poolShowcase: FULL_QUALIFIED_SHOWCASE,
+        }}
+      />
+    );
+    const band = document.querySelector("[data-stats-band]") as HTMLElement;
+    expect(band).toHaveTextContent("Clash 精选出口 280 条（全量达标） · 实时同步");
+    expect(band).not.toHaveTextContent("/ 0");
+  });
+});

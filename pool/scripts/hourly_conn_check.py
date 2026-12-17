@@ -99,6 +99,17 @@ _REGION_ALIASES = {
     "south-africa": "za",
     "uae": "ae",
     "united-states": "us", "usa": "us",
+    "bangladesh": "bd", "kazakhstan": "kz", "guatemala": "gt",
+    "paraguay": "py", "ecuador": "ec", "croatia": "hr", "libya": "ly",
+    "pakistan": "pk", "kenya": "ke", "venezuela": "ve", "latvia": "lv",
+    "lithuania": "lt", "slovakia": "sk", "hungary": "hu", "albania": "al",
+    "greece": "gr", "bulgaria": "bg", "estonia": "ee", "slovenia": "si",
+    "serbia": "rs", "luxembourg": "lu", "iceland": "is", "moldova": "md",
+    "new-zealand": "nz", "new_zealand": "nz", "portugal": "pt",
+    "saudi": "sa", "egypt": "eg", "nigeria": "ng", "morocco": "ma",
+    "cameroon": "cm", "macau": "mo", "macao": "mo", "cambodia": "kh",
+    "myanmar": "mm", "laos": "la", "sri-lanka": "lk", "nepal": "np",
+    "panama": "pa", "uruguay": "uy", "costa-rica": "cr",
 }
 
 

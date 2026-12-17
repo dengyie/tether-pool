@@ -167,9 +167,10 @@ def test_export_clash_limit_and_truncated(client):
 
 
 def test_export_clash_limit_bounds(client):
-    assert client.get("/v1/export/clash", params={"limit": 0}).status_code == 422
-    assert client.get("/v1/export/clash", params={"limit": 200}).status_code == 200
-    assert client.get("/v1/export/clash", params={"limit": 201}).status_code == 422
+    assert client.get("/v1/export/clash", params={"limit": -1}).status_code == 422
+    assert client.get("/v1/export/clash", params={"limit": 0}).status_code == 200
+    assert client.get("/v1/export/clash", params={"limit": 2000}).status_code == 200
+    assert client.get("/v1/export/clash", params={"limit": 2001}).status_code == 422
 
 
 def test_export_clash_region_filter(client):

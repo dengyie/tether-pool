@@ -40,26 +40,166 @@ if _SHARED_ROOT.is_dir() and str(_SHARED_ROOT) not in sys.path:
 LOGGER = logging.getLogger("mango-share.pool-feed")
 
 try:
-    from mango_shared.region import canonical_region
+    from mango_shared.region import (
+        AMERICAS_NON_US_ISO_CODES,
+        EU_ISO_CODES,
+        REGION_ZH_NAMES,
+        SEA_SA_ISO_CODES,
+        canonical_region,
+        flag_to_iso,
+        iso_to_flag,
+        region_clash_group,
+        region_display_tag,
+    )
 except ImportError:
-    def canonical_region(value: Optional[str]) -> str:
-        return (value or "").strip().lower()
+    _FALLBACK_REGION_ALIASES: Dict[str, str] = {
+        "hongkong": "hk", "hong-kong": "hk", "hong_kong": "hk",
+        "tokyo": "jp", "osaka": "jp", "japan": "jp",
+        "singapore": "sg", "germany": "de",
+        "netherlands": "nl", "amsterdam": "nl", "india": "in",
+        "france": "fr", "italy": "it", "taiwan": "tw", "china": "cn",
+        "russia": "ru", "australia": "au", "united-kingdom": "gb",
+        "united_kingdom": "gb", "uk": "gb", "britain": "gb", "korea": "kr",
+        "south-korea": "kr", "south_korea": "kr", "vietnam": "vn",
+        "switzerland": "ch", "norway": "no", "canada": "ca", "brazil": "br",
+        "mexico": "mx", "turkey": "tr", "poland": "pl", "sweden": "se",
+        "finland": "fi", "spain": "es", "malaysia": "my", "thailand": "th",
+        "indonesia": "id", "philippines": "ph", "romania": "ro", "ukraine": "ua",
+        "ireland": "ie", "austria": "at", "belgium": "be", "denmark": "dk",
+        "czech": "cz", "israel": "il", "argentina": "ar", "chile": "cl",
+        "colombia": "co", "peru": "pe", "south-africa": "za", "uae": "ae",
+        "united-states": "us", "united_states": "us", "usa": "us",
+        "bangladesh": "bd", "kazakhstan": "kz", "guatemala": "gt",
+        "paraguay": "py", "ecuador": "ec", "croatia": "hr", "libya": "ly",
+        "pakistan": "pk", "kenya": "ke", "venezuela": "ve", "latvia": "lv",
+        "lithuania": "lt", "slovakia": "sk", "hungary": "hu", "albania": "al",
+        "greece": "gr", "bulgaria": "bg", "estonia": "ee", "slovenia": "si",
+        "serbia": "rs", "luxembourg": "lu", "iceland": "is", "moldova": "md",
+        "new-zealand": "nz", "new_zealand": "nz", "portugal": "pt",
+        "saudi": "sa", "egypt": "eg", "nigeria": "ng", "morocco": "ma",
+        "cameroon": "cm", "macau": "mo", "macao": "mo", "cambodia": "kh",
+        "myanmar": "mm", "laos": "la", "sri-lanka": "lk", "nepal": "np",
+        "panama": "pa", "uruguay": "uy", "costa-rica": "cr",
+    }
+    _RI_BASE = 0x1F1E6
+    _RI_MAX = 0x1F1FF
 
-_MAX_FEED_BYTES = 1024 * 1024
-_MAX_PROXIES = 200
+    EU_ISO_CODES = frozenset({
+        "ru", "ua", "de", "nl", "gb", "uk", "fr", "it", "es", "pt", "pl", "ch",
+        "se", "no", "fi", "dk", "ie", "at", "be", "cz", "ro", "hu", "gr", "bg",
+        "lt", "lv", "ee", "sk", "si", "hr", "al", "rs", "ba", "me", "mk", "lu",
+        "is", "md", "eu",
+    })
+    SEA_SA_ISO_CODES = frozenset({
+        "id", "th", "vn", "my", "ph", "in", "bd", "pk", "kh", "la", "mm", "lk", "np",
+    })
+    AMERICAS_NON_US_ISO_CODES = frozenset({
+        "ca", "mx", "br", "ar", "cl", "co", "pe", "ve", "ec", "gt", "py", "pa", "cr", "uy",
+    })
+    REGION_ZH_NAMES: Dict[str, str] = {
+        "hk": "香港", "tw": "台湾", "mo": "澳门", "jp": "日本",
+        "sg": "新加坡", "kr": "韩国", "us": "美国",
+        "us-west": "美国-美西", "us-east": "美国-美东", "us-central": "美国-美中",
+        "us-w": "美国-美西", "us-e": "美国-美东", "us-c": "美国-美中",
+        "de": "德国", "nl": "荷兰", "gb": "英国", "uk": "英国",
+        "fr": "法国", "it": "意大利", "es": "西班牙", "pt": "葡萄牙",
+        "pl": "波兰", "ch": "瑞士", "se": "瑞典", "no": "挪威",
+        "fi": "芬兰", "dk": "丹麦", "ie": "爱尔兰", "at": "奥地利",
+        "be": "比利时", "cz": "捷克", "ro": "罗马尼亚", "hu": "匈牙利",
+        "gr": "希腊", "bg": "保加利亚", "lt": "立陶宛", "lv": "拉脱维亚",
+        "ee": "爱沙尼亚", "sk": "斯洛伐克", "si": "斯洛文尼亚", "hr": "克罗地亚",
+        "al": "阿尔巴尼亚", "rs": "塞尔维亚", "ba": "波黑", "me": "黑山",
+        "mk": "北马其顿", "lu": "卢森堡", "is": "冰岛", "md": "摩尔多瓦",
+        "ua": "乌克兰", "ru": "俄罗斯", "eu": "欧洲",
+        "id": "印尼", "th": "泰国", "vn": "越南", "my": "马来西亚",
+        "ph": "菲律宾", "in": "印度", "bd": "孟加拉", "pk": "巴基斯坦",
+        "kh": "柬埔寨", "la": "老挝", "mm": "缅甸", "lk": "斯里兰卡", "np": "尼泊尔",
+        "ca": "加拿大", "mx": "墨西哥", "br": "巴西", "ar": "阿根廷",
+        "cl": "智利", "co": "哥伦比亚", "pe": "秘鲁", "ve": "委内瑞拉",
+        "ec": "厄瓜多尔", "gt": "危地马拉", "py": "巴拉圭", "pa": "巴拿马",
+        "cr": "哥斯达黎加", "uy": "乌拉圭",
+        "au": "澳大利亚", "nz": "新西兰", "tr": "土耳其", "il": "以色列",
+        "ae": "阿联酋", "sa": "沙特", "kz": "哈萨克斯坦",
+        "za": "南非", "ke": "肯尼亚", "ly": "利比亚", "eg": "埃及",
+        "ng": "尼日利亚", "ma": "摩洛哥", "cm": "喀麦隆",
+        "cn": "中国", "global": "全球", "misc": "其他", "unknown": "其他",
+    }
+
+    def canonical_region(value: Optional[str]) -> str:
+        normalized = (value or "").strip().lower()
+        return _FALLBACK_REGION_ALIASES.get(normalized, normalized)
+
+    def iso_to_flag(iso2: Optional[str]) -> str:
+        if not iso2 or not isinstance(iso2, str):
+            return ""
+        code = iso2.strip().upper()
+        if len(code) != 2 or not code.isascii() or not code.isalpha():
+            return ""
+        return "".join(chr(_RI_BASE + (ord(ch) - ord("A"))) for ch in code)
+
+    def flag_to_iso(flag: Optional[str]) -> str:
+        if not flag or not isinstance(flag, str):
+            return ""
+        cleaned = flag.strip()
+        if len(cleaned) != 2:
+            return ""
+        chars = []
+        for ch in cleaned:
+            cp = ord(ch)
+            if not (_RI_BASE <= cp <= _RI_MAX):
+                return ""
+            chars.append(chr(ord("A") + (cp - _RI_BASE)))
+        return "".join(chars)
+
+    def region_display_tag(region: Optional[str]) -> str:
+        canon = canonical_region(region) or "global"
+        if canon == "global":
+            return "🌐 全球"
+        if canon in ("misc", "unknown"):
+            return "🌐 其他"
+        if canon == "eu":
+            return "🇪🇺 欧洲"
+        iso2 = (
+            "us" if canon.startswith("us-")
+            else ("gb" if canon == "uk"
+                  else (canon if len(canon) == 2 and canon.isascii() and canon.isalpha() else ""))
+        )
+        flag = iso_to_flag(iso2) or "🌐"
+        zh = REGION_ZH_NAMES.get(canon) or canon.upper()
+        return f"{flag} {zh}"
+
+    def region_clash_group(region: Optional[str]) -> str:
+        canon = canonical_region(region)
+        if canon == "hk":
+            return "🇭🇰 香港"
+        if canon == "jp":
+            return "🇯🇵 日本"
+        if canon == "sg":
+            return "🇸🇬 新加坡"
+        if canon == "us" or canon.startswith("us-"):
+            return "🇺🇸 美国"
+        if canon == "tw":
+            return "🇹🇼 台湾"
+        if canon == "kr":
+            return "🇰🇷 韩国"
+        if canon == "eu" or canon.startswith("eu-") or canon in EU_ISO_CODES:
+            return "🇪🇺 欧洲"
+        if canon in SEA_SA_ISO_CODES:
+            return "🌏 东南亚/南亚"
+        if canon in AMERICAS_NON_US_ISO_CODES:
+            return "🌎 美洲"
+        return "🌍 其他地区"
+
+_MAX_FEED_BYTES = 8 * 1024 * 1024
+_MAX_PROXIES = 2000
 POOL_PREFIX = "[ip-pool] "
 DEFAULT_GROUP_NAME = "IP-Pool"
 VALID_TYPES = frozenset({"http", "socks5"})
 _HOST_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?\Z")
-_REGION_FLAGS = {
-    "hk": "🇭🇰 HK", "jp": "🇯🇵 JP", "sg": "🇸🇬 SG", "tw": "🇹🇼 TW",
-    "us": "🇺🇸 US", "us-west": "🇺🇸 US-W", "us-east": "🇺🇸 US-E", "us-central": "🇺🇸 US-C",
-    "de": "🇩🇪 DE", "gb": "🇬🇧 GB", "kr": "🇰🇷 KR", "nl": "🇳🇱 NL",
-    "fr": "🇫🇷 FR", "ca": "🇨🇦 CA", "au": "🇦🇺 AU", "in": "🇮🇳 IN",
-    "th": "🇹🇭 TH", "vn": "🇻🇳 VN", "id": "🇮🇩 ID", "ph": "🇵🇭 PH",
-    "lt": "🇱🇹 LT", "ro": "🇷🇴 RO", "cz": "🇨🇿 CZ", "hu": "🇭🇺 HU",
-    "at": "🇦🇹 AT", "be": "🇧🇪 BE", "dk": "🇩🇰 DK", "ie": "🇮🇪 IE",
-    "pt": "🇵🇹 PT", "gr": "🇬🇷 GR", "ua": "🇺🇦 UA",
+_REGION_FLAGS: Dict[str, str] = {
+    code: region_display_tag(code)
+    for code in REGION_ZH_NAMES
+    if code not in ("global", "misc", "unknown")
 }
 _REGIONAL_GROUP_ORDER: Tuple[str, ...] = (
     "🇭🇰 香港",
@@ -69,43 +209,60 @@ _REGIONAL_GROUP_ORDER: Tuple[str, ...] = (
     "🇹🇼 台湾",
     "🇰🇷 韩国",
     "🇪🇺 欧洲",
+    "🌏 东南亚/南亚",
+    "🌎 美洲",
+    "🌍 其他地区",
 )
-_EU_FLAGS: Tuple[str, ...] = (
-    "🇩🇪", "🇬🇧", "🇳🇱", "🇫🇷", "🇨🇭", "🇮🇹", "🇪🇸", "🇵🇱",
-    "🇸🇪", "🇫🇮", "🇳🇴", "🇷🇴", "🇨🇿", "🇱🇻", "🇺🇦",
-    "🇱🇹", "🇦🇹", "🇧🇪", "🇩🇰", "🇮🇪", "🇵🇹", "🇬🇷", "🇭🇺",
-    "🇧🇬", "🇸🇰", "🇸🇮", "🇭🇷", "🇪🇪",
+_EU_ISOS: Tuple[str, ...] = tuple(
+    sorted(c.upper() for c in EU_ISO_CODES if c not in ("eu", "uk"))
 )
-_EU_ISOS: Tuple[str, ...] = (
-    "DE", "GB", "NL", "FR", "CH", "IT", "ES", "PL",
-    "SE", "FI", "NO", "RO", "CZ", "LV", "UA",
-    "LT", "AT", "BE", "DK", "IE", "PT", "GR", "HU",
-    "BG", "SK", "SI", "HR", "EE",
-)
+_EU_FLAGS: Tuple[str, ...] = tuple(iso_to_flag(code) for code in _EU_ISOS)
+_ALL_REGION_ISOS: Tuple[str, ...] = tuple(dict.fromkeys([
+    "HK", "JP", "SG", "US", "TW", "KR", "EU", "UK",
+    *(c.upper() for c in sorted(EU_ISO_CODES)),
+    *(c.upper() for c in sorted(SEA_SA_ISO_CODES)),
+    *(c.upper() for c in sorted(AMERICAS_NON_US_ISO_CODES)),
+    *(c.upper() for c in REGION_ZH_NAMES if len(c) == 2 and c.isascii() and c.isalpha()),
+]))
 _FLAG_TO_REGIONAL_LABEL: Dict[str, str] = {
-    "🇭🇰": "🇭🇰 香港",
-    "🇯🇵": "🇯🇵 日本",
-    "🇸🇬": "🇸🇬 新加坡",
-    "🇺🇸": "🇺🇸 美国",
-    "🇹🇼": "🇹🇼 台湾",
-    "🇰🇷": "🇰🇷 韩国",
-    **{flag: "🇪🇺 欧洲" for flag in _EU_FLAGS},
+    **{
+        iso_to_flag(c): region_clash_group(c)
+        for c in _ALL_REGION_ISOS
+        if c not in ("UK", "EU") and iso_to_flag(c)
+    },
+    "🇪🇺": "🇪🇺 欧洲",
 }
 _ISO_TO_REGIONAL_LABEL: Dict[str, str] = {
-    "HK": "🇭🇰 香港",
-    "JP": "🇯🇵 日本",
-    "SG": "🇸🇬 新加坡",
-    "US": "🇺🇸 美国",
-    "TW": "🇹🇼 台湾",
-    "KR": "🇰🇷 韩国",
-    **{code: "🇪🇺 欧洲" for code in _EU_ISOS},
+    code: region_clash_group(code)
+    for code in _ALL_REGION_ISOS
 }
-_FLAG_SEARCH_RE = re.compile("|".join(re.escape(k) for k in _FLAG_TO_REGIONAL_LABEL))
+_FLAG_PAIR_RE = re.compile(r"[\U0001F1E6-\U0001F1FF]{2}")
+_ISO_TOKENS: Tuple[str, ...] = (
+    "US-WEST", "US-EAST", "US-CENTRAL", "US-W", "US-E", "US-C",
+    *_ALL_REGION_ISOS,
+)
 _LEADING_ISO_RE = re.compile(
-    r"^(" + "|".join(_ISO_TO_REGIONAL_LABEL) + r")(?=$|[\s·\-_/:.])"
+    r"^(" + "|".join(re.escape(t) for t in _ISO_TOKENS) + r")(?=$|[\s·\-_/:.])"
 )
 _BOUNDED_ISO_RE = re.compile(
-    r"(?<![A-Za-z0-9])(" + "|".join(_ISO_TO_REGIONAL_LABEL) + r")(?=$|[\s·\-_/:.])"
+    r"(?<![A-Za-z0-9])(" + "|".join(re.escape(t) for t in _ISO_TOKENS) + r")(?=$|[\s·\-_/:.])"
+)
+_ZH_TO_CANON: Dict[str, str] = {
+    **{
+        zh: code
+        for code, zh in REGION_ZH_NAMES.items()
+        if zh and code not in ("global", "misc", "unknown")
+    },
+    "印度尼西亚": "id",
+    "中国香港": "hk",
+    "中国台湾": "tw",
+    "中国澳门": "mo",
+    "美西": "us-west",
+    "美东": "us-east",
+    "美中": "us-central",
+}
+_ZH_NAME_RE = re.compile(
+    "|".join(re.escape(name) for name in sorted(_ZH_TO_CANON, key=len, reverse=True))
 )
 
 
@@ -117,7 +274,7 @@ class PoolFeedConfig:
     api_base: str = "http://127.0.0.1:9100"
     token: str = ""
     service: str = "backbone"
-    limit: int = 30
+    limit: int = 0
     min_score: int = 65
     ttl: int = 300
     stale_max: int = 3600
@@ -170,7 +327,7 @@ def load_config(env: Optional[Dict[str, str]] = None) -> PoolFeedConfig:
         or ""
     ).strip()
     service = (env.get("SHARE_POOL_SERVICE") or "backbone").strip() or "backbone"
-    limit = _env_number(env, "SHARE_POOL_LIMIT", 100, int, 1, _MAX_PROXIES)
+    limit = _env_number(env, "SHARE_POOL_LIMIT", 0, int, 0, _MAX_PROXIES)
     min_score = _env_number(env, "SHARE_POOL_MIN_SCORE", 65, int, 0, 100)
     ttl = _env_number(env, "SHARE_POOL_TTL", 300, int, 30, 86400)
     stale_max = _env_number(env, "SHARE_POOL_STALE_MAX", 3600, int, ttl, 7 * 86400)
@@ -239,12 +396,11 @@ def _format_proxy_name(raw: Dict[str, Any], prefix: str) -> str:
     elif raw_name.startswith(prefix):
         base = raw_name[len(prefix):].strip()
     else:
-        canon = canonical_region(raw.get("region"))
-        if canon:
-            tag = _REGION_FLAGS.get(canon, f"🌐 {canon.upper()}")
-            base = f"{tag} · {raw_name}"
+        tag = region_display_tag(raw.get("region"))
+        if raw.get("residential") and "🏠家宽" not in raw_name:
+            base = f"{tag} · 🏠家宽 · {raw_name}"
         else:
-            base = raw_name
+            base = f"{tag} · {raw_name}"
     return base if base.startswith(prefix) else f"{prefix}{base}"
 
 
@@ -308,7 +464,8 @@ def _unique_name(name: str, seen: set[str]) -> str:
     candidate = name
     idx = 2
     while candidate in seen:
-        candidate = f"{name} #{idx}"
+        # Avoid `#` because Surge / Quantumult X treat `#` as a line delimiter.
+        candidate = f"{name} ·{idx}"
         idx += 1
     seen.add(candidate)
     return candidate
@@ -498,7 +655,7 @@ def fetch_feed(
 
     query = urlencode({
         "mode": "share",
-        "limit": cfg.limit,
+        "limit": max(0, min(cfg.limit, _MAX_PROXIES)),
         "min_score": cfg.min_score,
         "service": cfg.service,
     })
@@ -541,7 +698,8 @@ def fetch_feed(
         seen_names: set[str] = set()
         fetched_iso = datetime.fromtimestamp(
             current, timezone.utc).isoformat().replace("+00:00", "Z")
-        for item in doc["proxies"][: cfg.limit]:
+        effective_limit = _MAX_PROXIES if cfg.limit <= 0 else min(cfg.limit, _MAX_PROXIES)
+        for item in doc["proxies"][:effective_limit]:
             proxy = _sanitize_proxy(item, prefix=cfg.prefix)
             if proxy is None:
                 continue
@@ -618,30 +776,40 @@ def build_overlay(
 
 def _classify_proxy_region(name: str, prefix: str = POOL_PREFIX) -> Optional[str]:
     text = str(name or "").strip()
-    if not text:
+    if not text or "[owner]" in text.lower():
         return None
-    flag_match = _FLAG_SEARCH_RE.search(text)
+    flag_match = _FLAG_PAIR_RE.search(text)
     if flag_match:
-        return _FLAG_TO_REGIONAL_LABEL.get(flag_match.group(0))
+        iso = flag_to_iso(flag_match.group(0))
+        if iso:
+            return region_clash_group(iso)
     body = text[len(prefix):].strip() if prefix and text.startswith(prefix) else text
     if body.startswith(POOL_PREFIX):
         body = body[len(POOL_PREFIX):].strip()
+    if body.startswith(("🌐 全球", "🌐 其他")):
+        return "🌍 其他地区"
     if body.startswith("🌐"):
         body = body[1:].strip()
+    lead_zh = _ZH_NAME_RE.match(body)
+    if lead_zh:
+        return region_clash_group(_ZH_TO_CANON[lead_zh.group(0)])
     lead_match = _LEADING_ISO_RE.match(body)
     if lead_match:
-        return _ISO_TO_REGIONAL_LABEL.get(lead_match.group(1))
+        return region_clash_group(lead_match.group(1))
+    zh_match = _ZH_NAME_RE.search(body)
+    if zh_match:
+        return region_clash_group(_ZH_TO_CANON[zh_match.group(0)])
     bounded_match = _BOUNDED_ISO_RE.search(body)
     if bounded_match:
-        return _ISO_TO_REGIONAL_LABEL.get(bounded_match.group(1))
-    return None
+        return region_clash_group(bounded_match.group(1))
+    return "🌍 其他地区"
 
 
 def build_regional_groups(
     proxies: List[Dict[str, Any]],
     cfg: PoolFeedConfig,
     *,
-    min_nodes: int = 2,
+    min_nodes: int = 1,
 ) -> List[Dict[str, Any]]:
     """Build deterministic residential and per-region url-test groups preserving feed proxy order."""
     threshold = max(1, int(min_nodes))

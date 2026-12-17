@@ -449,7 +449,7 @@ def build_observability_router(
         response: Response,
         include_events: bool = Query(default=False),
         events_limit: int = Query(default=20, ge=1, le=100),
-        share_limit: int = Query(default=30, ge=1, le=200),
+        share_limit: int = Query(default=30, ge=0, le=2000),
         share_min_score: int = Query(default=65, ge=0, le=100),
         min_drift_bytes: Optional[int] = Query(default=None, ge=0, le=1073741824),
     ):
@@ -497,7 +497,7 @@ def build_observability_router(
             tr = (n.tier or "standard").strip() or "standard"
             tiers[tr] = tiers.get(tr, 0) + 1
 
-            tags = n.tags or []
+            tags = {str(t).strip().lower() for t in (n.tags or []) if t}
             if SHARE_ALLOW_TAG in tags:
                 share_allow_nodes.append(n.name)
             if SHARE_DENY_TAG in tags:

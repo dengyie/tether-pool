@@ -39,6 +39,7 @@ a slot.
 """
 
 import hashlib
+import math
 import os
 import re
 from collections import Counter
@@ -201,6 +202,11 @@ class SelectionConfig:
     deprioritize_misc: bool = False
     prioritize_share_allow: bool = False
     residential_floor: int = 0
+    every_region_min: int = 0
+    max_latency_ms: float = 0.0
+    residential_max_latency_ms: float = 0.0
+    require_exit_ip: bool = False
+    max_consecutive_failures: int = -1
 
 
 @dataclass
@@ -343,6 +349,11 @@ def _eligible(node: ProxyNode, cfg: SelectionConfig) -> bool:
         return False
     if cfg.region and not regions_match(cfg.region, node.region):
         return False
+    if bool(getattr(cfg, "require_exit_ip", False)) and not (node.exit_ip or "").strip():
+        return False
+    max_failures = int(getattr(cfg, "max_consecutive_failures", -1))
+    if max_failures >= 0 and int(node.consecutive_failures or 0) > max_failures:
+        return False
     if not is_node_export_shareable(
         node,
         exclude_cn=cfg.exclude_cn,
@@ -354,6 +365,38 @@ def _eligible(node: ProxyNode, cfg: SelectionConfig) -> bool:
     return export_score(node) >= cfg.min_score
 
 
+def _passes_strict_latency(node: ProxyNode, cfg: SelectionConfig) -> bool:
+    """Check strict latency ceiling for share mode; share_allow nodes are exempt."""
+    max_lat = float(getattr(cfg, "max_latency_ms", 0.0) or 0.0)
+    res_max_lat = float(getattr(cfg, "residential_max_latency_ms", 0.0) or 0.0)
+    if max_lat <= 0 and res_max_lat <= 0:
+        return True
+    if SHARE_ALLOW_TAG in _normalized_tags(node):
+        return True
+    cap = res_max_lat if (is_residential_node(node) and res_max_lat > 0) else max_lat
+    if cap <= 0:
+        return True
+    lat = effective_latency(node)
+    return lat is not None and math.isfinite(lat) and lat <= cap
+
+
+def _dedupe_rank_key(
+    node: ProxyNode,
+    cfg: SelectionConfig,
+    prev_names: frozenset = frozenset(),
+) -> Tuple[Any, ...]:
+    margin = max(0, int(getattr(cfg, "upgrade_margin", 0)))
+    deprio_misc = bool(getattr(cfg, "deprioritize_misc", False))
+    prio_allow = bool(getattr(cfg, "prioritize_share_allow", False))
+    allow_rank = 0 if (prio_allow and SHARE_ALLOW_TAG in _normalized_tags(node)) else 1
+    misc_rank = 1 if (deprio_misc and is_misc_region(node.region)) else 0
+    if prev_names:
+        inc_bonus = margin if node.name in prev_names else 0
+        inc_rank = 0 if node.name in prev_names else 1
+        return (allow_rank, misc_rank, -(export_score(node) + inc_bonus), inc_rank, quality_key(node))
+    return (allow_rank, misc_rank, *quality_key(node))
+
+
 def _dedupe(
     ordered: List[ProxyNode],
     cfg: SelectionConfig,
@@ -362,20 +405,10 @@ def _dedupe(
     seen_endpoint = set()
     seen_exit_ip = set()
     out: List[ProxyNode] = []
-    margin = max(0, int(getattr(cfg, "upgrade_margin", 0)))
     deprio_misc = bool(getattr(cfg, "deprioritize_misc", False))
     prio_allow = bool(getattr(cfg, "prioritize_share_allow", False))
     if prio_allow or prev_names:
-        def _dedupe_key(n: ProxyNode) -> Tuple[Any, ...]:
-            allow_rank = 0 if (prio_allow and SHARE_ALLOW_TAG in _normalized_tags(n)) else 1
-            misc_rank = 1 if (deprio_misc and is_misc_region(n.region)) else 0
-            if prev_names:
-                inc_bonus = margin if n.name in prev_names else 0
-                inc_rank = 0 if n.name in prev_names else 1
-                return (allow_rank, misc_rank, -(export_score(n) + inc_bonus), inc_rank, quality_key(n))
-            return (allow_rank, misc_rank, *quality_key(n))
-
-        candidates = sorted(ordered, key=_dedupe_key)
+        candidates = sorted(ordered, key=lambda n: _dedupe_rank_key(n, cfg, prev_names))
     else:
         candidates = ordered
     for node in candidates:
@@ -409,6 +442,7 @@ def _apply_caps(
     Passes, in order:
       0.   when `prioritize_share_allow` is True, reserve eligible `share_allow` nodes
       0.5. when `residential_floor > 0`, reserve residential/static-ISP floor deficit
+      0.8. when `every_region_min > 0`, reserve rarest-first per-region minimum floor
       1.   reserve configured per-region floors (incumbents first, then deficit fill)
       2.   non-`misc` incumbents keep remaining slots, then free slots are filled
       3.   when `deprioritize_misc` is True, `misc` incumbents/newcomers backfill unused slots
@@ -428,6 +462,7 @@ def _apply_caps(
     deprio_misc = bool(getattr(cfg, "deprioritize_misc", False))
     prio_allow = bool(getattr(cfg, "prioritize_share_allow", False))
     res_floor = min(limit, max(0, int(getattr(cfg, "residential_floor", 0) or 0)))
+    every_region_min = max(0, int(getattr(cfg, "every_region_min", 0) or 0))
     floors = _normalize_region_floors(getattr(cfg, "region_floors", None))
     floor_keys = frozenset(floors)
     budget = int(cfg.max_new) if prev_names and int(cfg.max_new) >= 0 else -1
@@ -462,6 +497,13 @@ def _apply_caps(
             and not is_residential_node(incoming)
         ):
             return True
+        if (
+            every_region_min > 0
+            and not is_misc_region(candidate.region)
+            and region_counts[_region_key(candidate)] <= every_region_min
+            and _region_key(incoming) != _region_key(candidate)
+        ):
+            return True
         if not floors:
             return False
         c_fb = _floor_key(candidate)
@@ -476,6 +518,18 @@ def _apply_caps(
         if cap > 0 and div_counts[_div_key(node)] >= cap:
             return False
         if reg_cap > 0 and region_counts[_region_key(node)] >= reg_cap:
+            return False
+        return True
+
+    def _fits_region_floor(node: ProxyNode) -> bool:
+        exit_ip = (node.exit_ip or "").strip()
+        if cfg.dedupe_exit_ip and exit_ip and exit_ip in seen_exit_ip:
+            return False
+        rk = _region_key(node)
+        if reg_cap > 0 and region_counts[rk] >= reg_cap:
+            return False
+        # Never let fault_domain/source cap starve a region's very first slot.
+        if region_counts[rk] > 0 and cap > 0 and div_counts[_div_key(node)] >= cap:
             return False
         return True
 
@@ -547,6 +601,33 @@ def _apply_caps(
             )
         _fill_pass(lambda n: res_count < res_floor and is_residential_node(n))
 
+    # 0.8) Rarest-first universal per-region minimum floor.
+    if every_region_min > 0 and len(chosen) < limit:
+        avail_by_reg: Counter = Counter(
+            _region_key(n) for n in qualified if not is_misc_region(n.region)
+        )
+        by_reg_nodes: Dict[str, List[ProxyNode]] = {}
+        for n in qualified:
+            if not is_misc_region(n.region):
+                by_reg_nodes.setdefault(_region_key(n), []).append(n)
+        for rk, _ in sorted(avail_by_reg.items(), key=lambda kv: (kv[1], kv[0])):
+            if len(chosen) >= limit:
+                break
+            if region_counts[rk] >= every_region_min:
+                continue
+            reg_nodes = by_reg_nodes.get(rk, [])
+            ordered_reg = (
+                [n for n in reg_nodes if n.name in prev_names]
+                + [n for n in reg_nodes if n.name not in prev_names]
+            ) if prev_names else reg_nodes
+            for node in ordered_reg:
+                if len(chosen) >= limit or region_counts[rk] >= every_region_min:
+                    break
+                if node.name in chosen_names:
+                    continue
+                if _fits_region_floor(node):
+                    _add(node)
+
     # 1) Reserve configured region floors (incumbents first, then deficit fill).
     if floors:
         def _needs_floor(node: ProxyNode) -> bool:
@@ -588,7 +669,13 @@ def _apply_caps(
                 key=lambda c: _selection_rank_key(c, deprioritize_misc=deprio_misc),
             )
             if not _beats_for_displacement(node, weakest, deprioritize_misc=deprio_misc):
-                if not floors and not deprio_misc and not prio_allow and res_floor <= 0:
+                if (
+                    not floors
+                    and not deprio_misc
+                    and not prio_allow
+                    and res_floor <= 0
+                    and every_region_min <= 0
+                ):
                     break
                 continue
             _drop(weakest)
@@ -651,12 +738,76 @@ def select_nodes(
     """Select the export generation. Deterministic given (nodes, cfg, prev_names)."""
     prev = frozenset(prev_names)
     deprio_misc = bool(getattr(cfg, "deprioritize_misc", False))
-    eligible = [n for n in nodes if _eligible(n, cfg)]
-    ordered = sorted(
-        eligible,
-        key=lambda n: _selection_rank_key(n, deprioritize_misc=deprio_misc),
-    )
-    qualified = _dedupe(ordered, cfg, prev)
+    every_region_min = max(0, int(getattr(cfg, "every_region_min", 0) or 0))
+    max_lat = float(getattr(cfg, "max_latency_ms", 0.0) or 0.0)
+    res_max_lat = float(getattr(cfg, "residential_max_latency_ms", 0.0) or 0.0)
+
+    eligible_base = [n for n in nodes if _eligible(n, cfg)]
+    eligible_count = len(eligible_base)
+
+    if max_lat > 0 or res_max_lat > 0:
+        strict_eligible = [n for n in eligible_base if _passes_strict_latency(n, cfg)]
+        fallback_eligible = [n for n in eligible_base if not _passes_strict_latency(n, cfg)]
+        strict_ordered = sorted(
+            strict_eligible,
+            key=lambda n: _selection_rank_key(n, deprioritize_misc=deprio_misc),
+        )
+        strict_qualified = _dedupe(strict_ordered, cfg, prev)
+        qualified = list(strict_qualified)
+
+        if every_region_min > 0 and fallback_eligible:
+            covered: Counter = Counter(
+                canonical_region(n.region)
+                for n in strict_qualified
+                if not is_misc_region(n.region)
+            )
+            seen_endpoints = {(n.host, n.port) for n in strict_qualified}
+            seen_exit_ips = {
+                (n.exit_ip or "").strip()
+                for n in strict_qualified
+                if (n.exit_ip or "").strip()
+            }
+            fallback_by_reg: Dict[str, List[ProxyNode]] = {}
+            for node in fallback_eligible:
+                if is_misc_region(node.region):
+                    continue
+                rk = canonical_region(node.region)
+                if rk:
+                    fallback_by_reg.setdefault(rk, []).append(node)
+            added_fallback = False
+            for rk in sorted(fallback_by_reg):
+                if covered[rk] >= every_region_min:
+                    continue
+                fb_sorted = sorted(
+                    fallback_by_reg[rk],
+                    key=lambda n: _dedupe_rank_key(n, cfg, prev),
+                )
+                for node in fb_sorted:
+                    if covered[rk] >= every_region_min:
+                        break
+                    endpoint = (node.host, node.port)
+                    exit_ip = (node.exit_ip or "").strip()
+                    if cfg.dedupe_endpoints and endpoint in seen_endpoints:
+                        continue
+                    if cfg.dedupe_exit_ip and exit_ip and exit_ip in seen_exit_ips:
+                        continue
+                    seen_endpoints.add(endpoint)
+                    if exit_ip:
+                        seen_exit_ips.add(exit_ip)
+                    qualified.append(node)
+                    covered[rk] += 1
+                    added_fallback = True
+            if added_fallback:
+                qualified.sort(
+                    key=lambda n: _selection_rank_key(n, deprioritize_misc=deprio_misc),
+                )
+    else:
+        ordered = sorted(
+            eligible_base,
+            key=lambda n: _selection_rank_key(n, deprioritize_misc=deprio_misc),
+        )
+        qualified = _dedupe(ordered, cfg, prev)
+
     chosen, fd_max = _apply_caps(qualified, cfg, prev)
 
     names = [n.name for n in chosen]
@@ -665,7 +816,7 @@ def select_nodes(
 
     return Selection(
         nodes=chosen,
-        eligible=len(eligible),
+        eligible=eligible_count,
         qualified=len(qualified),
         truncated=len(qualified) > len(chosen),
         newcomers=newcomers,

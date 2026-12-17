@@ -7,7 +7,9 @@ No `api.server` import: `build_export_router(state)` reads `storage`,
 """
 
 import os
+import sys
 import urllib.parse
+from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
 from fastapi import APIRouter, Depends, Query, Response
@@ -26,6 +28,63 @@ from core.export_selector import (
 from core.models import ProxyNode
 from core.storage_base import canonical_region
 
+_REPO_SHARED = Path(__file__).resolve().parents[2] / "shared"
+_DEPLOY_ROOT = Path(__file__).resolve().parents[1]
+for _cand in (_REPO_SHARED, _DEPLOY_ROOT):
+    if _cand.is_dir() and str(_cand) not in sys.path:
+        sys.path.insert(0, str(_cand))
+
+try:
+    from mango_shared.region import REGION_ZH_NAMES, iso_to_flag, region_display_tag
+except ImportError:  # standalone fallback mirroring shared/mango_shared/region.py
+    REGION_ZH_NAMES: Dict[str, str] = {
+        "hk": "香港", "tw": "台湾", "mo": "澳门", "jp": "日本", "sg": "新加坡", "kr": "韩国",
+        "us": "美国", "us-west": "美国-美西", "us-east": "美国-美东", "us-central": "美国-美中",
+        "us-w": "美国-美西", "us-e": "美国-美东", "us-c": "美国-美中",
+        "de": "德国", "nl": "荷兰", "gb": "英国", "uk": "英国", "fr": "法国", "it": "意大利",
+        "es": "西班牙", "pt": "葡萄牙", "pl": "波兰", "ch": "瑞士", "se": "瑞典", "no": "挪威",
+        "fi": "芬兰", "dk": "丹麦", "ie": "爱尔兰", "at": "奥地利", "be": "比利时", "cz": "捷克",
+        "ro": "罗马尼亚", "hu": "匈牙利", "gr": "希腊", "bg": "保加利亚", "lt": "立陶宛",
+        "lv": "拉脱维亚", "ee": "爱沙尼亚", "sk": "斯洛伐克", "si": "斯洛文尼亚", "hr": "克罗地亚",
+        "al": "阿尔巴尼亚", "rs": "塞尔维亚", "ba": "波黑", "me": "黑山", "mk": "北马其顿",
+        "lu": "卢森堡", "is": "冰岛", "md": "摩尔多瓦", "ua": "乌克兰", "ru": "俄罗斯", "eu": "欧洲",
+        "id": "印尼", "th": "泰国", "vn": "越南", "my": "马来西亚", "ph": "菲律宾", "in": "印度",
+        "bd": "孟加拉", "pk": "巴基斯坦", "kh": "柬埔寨", "la": "老挝", "mm": "缅甸",
+        "lk": "斯里兰卡", "np": "尼泊尔",
+        "ca": "加拿大", "mx": "墨西哥", "br": "巴西", "ar": "阿根廷", "cl": "智利", "co": "哥伦比亚",
+        "pe": "秘鲁", "ve": "委内瑞拉", "ec": "厄瓜多尔", "gt": "危地马拉", "py": "巴拉圭",
+        "pa": "巴拿马", "cr": "哥斯达黎加", "uy": "乌拉圭",
+        "au": "澳大利亚", "nz": "新西兰", "tr": "土耳其", "il": "以色列", "ae": "阿联酋",
+        "sa": "沙特", "kz": "哈萨克斯坦", "za": "南非", "ke": "肯尼亚", "ly": "利比亚",
+        "eg": "埃及", "ng": "尼日利亚", "ma": "摩洛哥", "cm": "喀麦隆", "cn": "中国",
+        "global": "全球", "misc": "其他", "unknown": "其他",
+    }
+
+    def iso_to_flag(iso2: Optional[str]) -> str:
+        if not iso2 or not isinstance(iso2, str):
+            return ""
+        code = iso2.strip().upper()
+        if len(code) != 2 or not code.isascii() or not code.isalpha():
+            return ""
+        return "".join(chr(0x1F1E6 + (ord(ch) - ord("A"))) for ch in code)
+
+    def region_display_tag(region: Optional[str]) -> str:
+        canon = canonical_region(region) or "global"
+        if canon == "global":
+            return "🌐 全球"
+        if canon in ("misc", "unknown"):
+            return "🌐 其他"
+        if canon == "eu":
+            return "🇪🇺 欧洲"
+        iso2 = (
+            "us" if canon.startswith("us-")
+            else ("gb" if canon == "uk"
+                  else (canon if len(canon) == 2 and canon.isascii() and canon.isalpha() else ""))
+        )
+        flag = iso_to_flag(iso2) or "🌐"
+        zh = REGION_ZH_NAMES.get(canon) or canon.upper()
+        return f"{flag} {zh}"
+
 # Clash 客户端订阅导出 (2026-12-03, mihomo-suite ip-pool-import.py 消费):
 # 每次拉取都应得到同一批"最优节点"的稳定视图, 因此排序必须确定性 ——
 # score 降序为主键, name 升序做同分 tie-break。默认上限 _EXPORT_CLASH_DEFAULT_LIMIT
@@ -36,7 +95,7 @@ from core.storage_base import canonical_region
 # IPQualityEvaluator.export_score)。池内 quality_score (含 provenance) 仅供
 # 分池/绑定消费, 两套分数严禁混用。
 _EXPORT_CLASH_DEFAULT_LIMIT = SelectionConfig.limit
-_EXPORT_CLASH_MAX_LIMIT = 200
+_EXPORT_CLASH_MAX_LIMIT = 2000
 # 2026-12-10 §114 (用户口径): 70 -> 65。export_score 把延迟量化成档 —— <=700ms 得
 # 83, 700ms~5s 一律 67; 70 这个门槛正好卡在 83/67 档之间, 于是所有海外节点 (到
 # tebi 的 RTT 就 >700ms) 永远不可导出, 按 region 拉取 (region=us-east 等) 恒为
@@ -48,26 +107,8 @@ _EXPORT_CLASH_MAX_LIMIT = 200
 _EXPORT_CLASH_DEFAULT_MIN_SCORE = SelectionConfig.min_score
 
 
-_REGION_FLAGS = {
-    "hk": "🇭🇰 HK", "jp": "🇯🇵 JP", "sg": "🇸🇬 SG", "tw": "🇹🇼 TW",
-    "us": "🇺🇸 US", "us-west": "🇺🇸 US-W", "us-east": "🇺🇸 US-E", "us-central": "🇺🇸 US-C",
-    "de": "🇩🇪 DE", "gb": "🇬🇧 GB", "kr": "🇰🇷 KR", "nl": "🇳🇱 NL",
-    "fr": "🇫🇷 FR", "ca": "🇨🇦 CA", "au": "🇦🇺 AU", "in": "🇮🇳 IN",
-    "th": "🇹🇭 TH", "vn": "🇻🇳 VN", "id": "🇮🇩 ID", "ph": "🇵🇭 PH",
-    "my": "🇲🇾 MY", "tr": "🇹🇷 TR", "br": "🇧🇷 BR", "mx": "🇲🇽 MX",
-    "it": "🇮🇹 IT", "es": "🇪🇸 ES", "pl": "🇵🇱 PL", "se": "🇸🇪 SE",
-    "fi": "🇫🇮 FI", "no": "🇳🇴 NO", "ch": "🇨🇭 CH", "ru": "🇷🇺 RU",
-    "lt": "🇱🇹 LT", "ro": "🇷🇴 RO", "cz": "🇨🇿 CZ", "hu": "🇭🇺 HU",
-    "at": "🇦🇹 AT", "be": "🇧🇪 BE", "dk": "🇩🇰 DK", "ie": "🇮🇪 IE",
-    "pt": "🇵🇹 PT", "gr": "🇬🇷 GR", "ua": "🇺🇦 UA", "co": "🇨🇴 CO",
-    "ae": "🇦🇪 AE", "ar": "🇦🇷 AR", "cl": "🇨🇱 CL", "za": "🇿🇦 ZA",
-    "nz": "🇳🇿 NZ",
-}
-
-
 def _format_display_name(node: ProxyNode) -> str:
-    canon = canonical_region(node.region) or "global"
-    prefix = _REGION_FLAGS.get(canon, f"🌐 {canon.upper()}")
+    prefix = region_display_tag(node.region)
     if is_residential_node(node):
         return f"{prefix} · 🏠家宽 · {node.name}"
     return f"{prefix} · {node.name}"
@@ -202,8 +243,8 @@ def build_export_router(
     @router.get("/v1/export/clash")
     def export_clash(
         response: Response,
-        limit: int = Query(_EXPORT_CLASH_DEFAULT_LIMIT, ge=1, le=_EXPORT_CLASH_MAX_LIMIT,
-                           description="Max nodes returned (best-score first)"),
+        limit: int = Query(_EXPORT_CLASH_DEFAULT_LIMIT, ge=0, le=_EXPORT_CLASH_MAX_LIMIT,
+                           description="Max nodes returned (0 = all qualified up to 2000; best-score first)"),
         min_score: int = Query(_EXPORT_CLASH_DEFAULT_MIN_SCORE, ge=0, le=100,
                                description="Minimum export_score (provenance-free) to be exported"),
         region: Optional[str] = Query(None, max_length=64, description="Optional exact region filter"),
@@ -311,7 +352,7 @@ def build_export_router(
 
     @router.get("/v1/export/clash/share-summary", dependencies=share_summary_deps)
     def export_clash_share_summary(
-        limit: int = Query(_EXPORT_CLASH_DEFAULT_LIMIT, ge=1, le=_EXPORT_CLASH_MAX_LIMIT),
+        limit: int = Query(_EXPORT_CLASH_DEFAULT_LIMIT, ge=0, le=_EXPORT_CLASH_MAX_LIMIT),
         min_score: int = Query(_EXPORT_CLASH_DEFAULT_MIN_SCORE, ge=0, le=100),
     ):
         """Non-secret governance summary for mode=share export and override tags."""
@@ -334,8 +375,14 @@ def build_export_router(
                 "residential": is_residential_node(n),
             })
         all_nodes = state.storage.list_nodes()
-        share_allow_nodes = sorted(n.name for n in all_nodes if SHARE_ALLOW_TAG in (n.tags or []))
-        share_deny_nodes = sorted(n.name for n in all_nodes if SHARE_DENY_TAG in (n.tags or []))
+        share_allow_nodes = sorted(
+            n.name for n in all_nodes
+            if SHARE_ALLOW_TAG in {str(t).strip().lower() for t in (n.tags or []) if t}
+        )
+        share_deny_nodes = sorted(
+            n.name for n in all_nodes
+            if SHARE_DENY_TAG in {str(t).strip().lower() for t in (n.tags or []) if t}
+        )
         return {
             "count": len(members),
             "generation": snapshot.generation,

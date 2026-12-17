@@ -11,6 +11,7 @@ this module's state dynamically so runtime config reloads and test monkeypatches
 
 import asyncio
 import logging
+import math
 import os
 import sys
 import threading
@@ -155,6 +156,21 @@ _EXPORT_CLASH_SHARE_EXCLUDE_WARP = os.environ.get(
 _EXPORT_CLASH_SHARE_INCLUDE_RESIDENTIAL = os.environ.get(
     "IP_POOL_EXPORT_SHARE_INCLUDE_RESIDENTIAL", "0"
 ).strip().lower() in ("1", "true", "yes", "on")
+def _parse_latency_cap_env(name: str, default: float) -> float:
+    raw = os.environ.get(name)
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        val = float(str(raw).strip())
+        return val if math.isfinite(val) and val >= 0 else default
+    except (TypeError, ValueError):
+        return default
+
+
+_EXPORT_CLASH_SHARE_MAX_LATENCY_MS = _parse_latency_cap_env("IP_POOL_EXPORT_SHARE_MAX_LATENCY_MS", 2000.0)
+_EXPORT_CLASH_SHARE_RESIDENTIAL_MAX_LATENCY_MS = _parse_latency_cap_env(
+    "IP_POOL_EXPORT_SHARE_RESIDENTIAL_MAX_LATENCY_MS", 3500.0
+)
 _EXPORT_SECRET = os.environ.get("GATEWAY_EXPORT_SECRET", "").strip()
 # Generation cache for /v1/export/clash (single generation per probe sweep; refreshed
 # by lifecycle.scheduled_probe_sweep and lazily on cold start/TTL expiry).

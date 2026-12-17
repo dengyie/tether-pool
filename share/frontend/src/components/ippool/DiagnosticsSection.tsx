@@ -10,7 +10,7 @@ import type {
   QuarantineRecord,
   QuarantinesPayload,
 } from "../../types/ippool";
-import { statusTone, type PendingConfirm } from "./shared";
+import { labelRegion, statusTone, type PendingConfirm } from "./shared";
 
 export interface DiagnosticsSectionProps {
   overview: PoolAdminOverview;
@@ -222,7 +222,7 @@ export const DiagnosticsSection: React.FC<DiagnosticsSectionProps> = ({
                       </td>
                       <td className="px-3 py-2">
                         <div className="flex flex-wrap items-center gap-1">
-                          <Tag tone="neutral" size="sm" label={(entry.region || "global").toUpperCase()} />
+                          <Tag tone="neutral" size="sm" label={labelRegion(entry.region || "global")} />
                           {entry.protocol ? (
                             <Tag tone="accent" size="sm" label={entry.protocol} />
                           ) : null}
@@ -297,7 +297,7 @@ export const DiagnosticsSection: React.FC<DiagnosticsSectionProps> = ({
                           {typeof pair.loss_rate === "number"
                             ? `${(pair.loss_rate * 100).toFixed(1)}%`
                             : pair.region
-                              ? pair.region.toUpperCase()
+                              ? labelRegion(pair.region)
                               : "—"}
                         </td>
                         <td className="font-mono-code tabular px-4 py-2 text-right font-semibold text-[var(--ink)]">

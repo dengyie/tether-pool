@@ -1101,6 +1101,47 @@ class IpPoolConsoleTests(unittest.TestCase):
             seen_paths,
         )
 
+        # Default unset SHARE_POOL_LIMIT & explicit SHARE_POOL_LIMIT=0 forward share_limit=0
+        for env_patch in ({}, {"SHARE_POOL_LIMIT": "0"}):
+            seen_zero: list[str] = []
+
+            def _fake_zero(c, method, path, **kw):
+                seen_zero.append(path)
+                if path.startswith("/v1/observability/summary"):
+                    return 200, {"pool_health": {"total_nodes": 1, "by_status": {"healthy": 1}}}
+                return 200, {}
+
+            clean_env = {k: v for k, v in os.environ.items() if k != "SHARE_POOL_LIMIT"}
+            clean_env.update(env_patch)
+            pool_admin.clear_public_showcase_cache()
+            with (
+                mock.patch.dict(os.environ, clean_env, clear=True),
+                mock.patch.object(pool_admin, "_pool_request", side_effect=_fake_zero),
+            ):
+                ov_zero = pool_admin.fetch_overview(type("S", (), {"pool_feed_status": lambda s: {"limit": 0}})(), cfg)
+                sc_zero = pool_admin.fetch_public_pool_showcase(type("S", (), {"pool_feed_status": lambda s: {"limit": 0}})(), cfg)
+            self.assertTrue(ov_zero["ok"])
+            self.assertTrue(sc_zero["ok"])
+            self.assertEqual(sc_zero["share_export"]["limit"], 0)
+            self.assertTrue(any("share_limit=0&" in p for p in seen_zero), seen_zero)
+
+        # Explicit SHARE_POOL_LIMIT=2000 forwards share_limit=2000 (not clamped at 200)
+        seen_2000: list[str] = []
+        pool_admin.clear_public_showcase_cache()
+        with (
+            mock.patch.dict(os.environ, {"SHARE_POOL_LIMIT": "2000"}, clear=False),
+            mock.patch.object(
+                pool_admin,
+                "_pool_request",
+                side_effect=lambda c, m, path, **kw: (seen_2000.append(path) or (200, {"pool_health": {"total_nodes": 1}})),
+            ),
+        ):
+            ov_2k = pool_admin.fetch_overview(type("S", (), {"pool_feed_status": lambda s: {"limit": 2000}})(), cfg)
+            sc_2k = pool_admin.fetch_public_pool_showcase(type("S", (), {"pool_feed_status": lambda s: {"limit": 2000}})(), cfg)
+        self.assertTrue(ov_2k["ok"])
+        self.assertTrue(sc_2k["ok"])
+        self.assertTrue(any("share_limit=2000&" in p for p in seen_2000), seen_2000)
+
         # NaN/Inf/bad values never leak into normalized nodes or target probes
         norm = pool_admin._normalize_node_item({
             "name": "nan-node",
@@ -1569,6 +1610,43 @@ class IpPoolConsoleTests(unittest.TestCase):
             "sa": "沙特",
             "nz": "新西兰",
             "cm": "喀麦隆",
+            "bd": "孟加拉",
+            "kz": "哈萨克斯坦",
+            "gt": "危地马拉",
+            "py": "巴拉圭",
+            "ec": "厄瓜多尔",
+            "hr": "克罗地亚",
+            "ly": "利比亚",
+            "pk": "巴基斯坦",
+            "ke": "肯尼亚",
+            "ve": "委内瑞拉",
+            "lv": "拉脱维亚",
+            "lt": "立陶宛",
+            "sk": "斯洛伐克",
+            "al": "阿尔巴尼亚",
+            "bg": "保加利亚",
+            "ee": "爱沙尼亚",
+            "si": "斯洛文尼亚",
+            "rs": "塞尔维亚",
+            "ba": "波黑",
+            "me": "黑山",
+            "mk": "北马其顿",
+            "lu": "卢森堡",
+            "is": "冰岛",
+            "md": "摩尔多瓦",
+            "kh": "柬埔寨",
+            "la": "老挝",
+            "mm": "缅甸",
+            "lk": "斯里兰卡",
+            "np": "尼泊尔",
+            "pa": "巴拿马",
+            "cr": "哥斯达黎加",
+            "uy": "乌拉圭",
+            "eg": "埃及",
+            "ng": "尼日利亚",
+            "ma": "摩洛哥",
+            "co": "哥伦比亚",
+            "pe": "秘鲁",
             "misc": "其他地区",
         }
         for code, expected in expected_labels.items():

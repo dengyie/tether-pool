@@ -151,7 +151,7 @@ def test_api_export_clash_share_mode_and_scoped_passwords(monkeypatch):
     names = [p["name"] for p in data["proxies"]]
     assert names == ["skyward-hk-01"]
     p = data["proxies"][0]
-    assert p["display_name"] == "🇭🇰 HK · skyward-hk-01"
+    assert p["display_name"] == "🇭🇰 香港 · skyward-hk-01"
     assert p["type"] == "http"
     assert p["auth_scope"] == "pinned_export"
     assert p["password"] == derive_export_password(export_secret, "skyward-hk-01")
@@ -441,7 +441,9 @@ def test_api_export_clash_share_limit_150_and_observability_summary_100(tmp_path
         for excluded in ("api-warp-01", "api-nat-01", "api-res-01", "api-priv-01", "api-self-01", "api-cn-01"):
             assert excluded not in exported_names
 
-        assert client.get("/v1/export/clash", params={"mode": "share", "limit": 201}).status_code == 422
+        assert client.get("/v1/export/clash", params={"mode": "share", "limit": 2001}).status_code == 422
+        assert client.get("/v1/export/clash", params={"mode": "share", "limit": 0}).status_code == 200
+        assert client.get("/v1/export/clash", params={"mode": "share", "limit": 2000}).status_code == 200
 
         obs_100 = client.get(
             "/v1/observability/summary?share_limit=100",
@@ -455,7 +457,15 @@ def test_api_export_clash_share_limit_150_and_observability_summary_100(tmp_path
         assert sum(sh["sources"].values()) == 100
 
         assert client.get(
-            "/v1/observability/summary?share_limit=201",
+            "/v1/observability/summary?share_limit=0",
+            headers={"Authorization": "Bearer bb-tok-c"},
+        ).status_code == 200
+        assert client.get(
+            "/v1/observability/summary?share_limit=2000",
+            headers={"Authorization": "Bearer bb-tok-c"},
+        ).status_code == 200
+        assert client.get(
+            "/v1/observability/summary?share_limit=2001",
             headers={"Authorization": "Bearer bb-tok-c"},
         ).status_code == 422
     finally:
@@ -479,12 +489,13 @@ def test_source_diversity_upgrade_swap_and_share_env_overrides(tmp_path):
     assert gen2.composition["sources"] == {"sub:s8": 2, "sub:s28": 2}
 
     # State-level _EXPORT_CLASH_SHARE_SOURCE_CAP & _EXPORT_CLASH_SHARE_EXCLUDE_WARP overrides
+    # Put s8-2 in jp alongside s8-0 so every_region_min=1 (jp, hk, de) does not force 3 slots in sub:s8.
     st = Storage(str(tmp_path / "share_overrides.db"))
     try:
         st.upsert_nodes([
             _node("s8-0", region="jp", tags=["clash", "s8"], latency_ms=150.0),
             _node("s8-1", region="hk", tags=["clash", "s8"], latency_ms=160.0),
-            _node("s8-2", region="sg", tags=["clash", "s8"], latency_ms=170.0),
+            _node("s8-2", region="jp", tags=["clash", "s8"], latency_ms=170.0),
             _node("warp-0", region="de", egress_type="warp_ipv6", tags=["warp"], latency_ms=120.0),
         ])
         state = type(
@@ -502,5 +513,137 @@ def test_source_diversity_upgrade_swap_and_share_env_overrides(tmp_path):
         assert "warp-0" in names
         assert snap.composition["sources"]["sub:s8"] == 2
         assert len(snap.nodes) == 3
+    finally:
+        st.close()
+
+
+def test_share_mode_limit_zero_exports_all_qualified_and_policy_invalidates(tmp_path, monkeypatch):
+    st = Storage(str(tmp_path / "share_unbounded.db"))
+    try:
+        # 260 healthy clash_proxy nodes heavily skewed into 2 sources & 2 hot regions (jp/hk)
+        # plus 1 slow cold-region node (kz @ 2700ms) and 3 defective/slow hot nodes.
+        nodes = []
+        for i in range(260):
+            reg = "jp" if i < 180 else "hk"
+            src = "s8" if i < 200 else "s28"
+            nodes.append(
+                _node(
+                    f"hot-{i:03d}",
+                    region=reg,
+                    egress_type="clash_proxy",
+                    tags=["clash", src],
+                    fault_domain="bridge",
+                    latency_ms=120.0 + (i % 80),
+                    exit_ip=f"198.51.{i // 250 + 1}.{i % 250 + 1}",
+                )
+            )
+        # Bypass _node's `exit_ip or ...` fallback explicitly via ProxyNode for empty exit_ip
+        no_exit_node = ProxyNode(
+            name="bad-no-exit",
+            host="10.144.144.9",
+            port=39001,
+            region="sg",
+            egress_type="clash_proxy",
+            tags=["clash", "s8"],
+            status=HealthStatus.HEALTHY.value,
+            latency_ms=100.0,
+            fault_domain="bridge",
+            exit_ip="",
+        )
+        flapping_node = ProxyNode(
+            name="bad-flapping",
+            host="10.144.144.9",
+            port=39002,
+            region="sg",
+            egress_type="clash_proxy",
+            tags=["clash", "s8"],
+            status=HealthStatus.HEALTHY.value,
+            latency_ms=100.0,
+            fault_domain="bridge",
+            exit_ip="203.0.113.250",
+            consecutive_failures=1,
+        )
+        hot_slow = _node("hot-slow-jp", region="jp", tags=["clash", "s8"], latency_ms=2600.0)
+        cold_kz = _node("cold-kz", region="kz", tags=["clash", "s8"], latency_ms=2700.0)
+        st.upsert_nodes(nodes + [no_exit_node, flapping_node, hot_slow, cold_kz])
+
+        monkeypatch.setattr(api.server, "storage", st)
+        monkeypatch.setattr(api.server, "router", Router(st))
+        monkeypatch.setattr(api.server, "metrics_collector", MetricsCollector(st))
+        monkeypatch.setattr(api.server, "API_TOKEN", "")
+        monkeypatch.setattr(api.server, "_EXPORT_CLASH_SHARE_MAX_LATENCY_MS", 2000.0)
+        monkeypatch.setattr(api.server, "_EXPORT_CLASH_SHARE_RESIDENTIAL_MAX_LATENCY_MS", 3500.0)
+        monkeypatch.setattr(api.server, "_clash_export_cache", {}, raising=False)
+
+        client = TestClient(api.server.app)
+        res = client.get("/v1/export/clash", params={"mode": "share", "limit": 0})
+        assert res.status_code == 200
+        body = res.json()
+        assert body["limit"] == 0
+        # 260 hot nodes + 1 cold-kz fallback = 261 (no region/source cap truncation!)
+        assert body["count"] == 261
+        exported = {p["name"] for p in body["proxies"]}
+        assert "cold-kz" in exported
+        assert "bad-no-exit" not in exported
+        assert "bad-flapping" not in exported
+        assert "hot-slow-jp" not in exported
+
+        # Tightening _EXPORT_CLASH_SHARE_MAX_LATENCY_MS invalidates share cache automatically
+        monkeypatch.setattr(api.server, "_EXPORT_CLASH_SHARE_MAX_LATENCY_MS", 150.0)
+        res2 = client.get("/v1/export/clash", params={"mode": "share", "limit": 0})
+        assert res2.status_code == 200
+        body2 = res2.json()
+        assert body2["count"] < 261
+        assert "cold-kz" in {p["name"] for p in body2["proxies"]}
+    finally:
+        st.close()
+
+
+def test_parse_latency_cap_env_and_case_insensitive_share_tags(tmp_path, monkeypatch):
+    key = "_TEST_SHARE_LATENCY_CAP"
+    monkeypatch.delenv(key, raising=False)
+    assert api.server._parse_latency_cap_env(key, 2000.0) == 2000.0
+    for bad in ("", "   ", "invalid", "-10", "nan", "inf"):
+        monkeypatch.setenv(key, bad)
+        assert api.server._parse_latency_cap_env(key, 2000.0) == 2000.0, bad
+    monkeypatch.setenv(key, "0")
+    assert api.server._parse_latency_cap_env(key, 2000.0) == 0.0
+    monkeypatch.setenv(key, "1500")
+    assert api.server._parse_latency_cap_env(key, 2000.0) == 1500.0
+
+    st = Storage(str(tmp_path / "case_tags.db"))
+    try:
+        st.upsert_nodes([
+            _node("allow-upper", region="jp", tags=["clash", " SHARE_ALLOW "], latency_ms=250.0),
+            _node("deny-mixed", region="sg", tags=["clash", "Share_Deny"], latency_ms=120.0),
+            _node("plain-ok", region="hk", tags=["clash"], latency_ms=100.0),
+        ])
+        monkeypatch.setattr(api.server, "storage", st)
+        monkeypatch.setattr(api.server, "router", Router(st))
+        monkeypatch.setattr(api.server, "metrics_collector", MetricsCollector(st))
+        monkeypatch.setattr(api.server, "API_TOKEN", "")
+        monkeypatch.setattr(api.server, "ADMIN_TOKEN", "admin-tok-case")
+        monkeypatch.setattr(api.server, "SERVICE_TOKENS", {"backbone": "bb-tok-case"})
+        monkeypatch.setattr(api.server, "_clash_export_cache", {}, raising=False)
+
+        client = TestClient(api.server.app)
+        s_res = client.get(
+            "/v1/export/clash/share-summary",
+            params={"limit": 0},
+            headers={"Authorization": "Bearer bb-tok-case"},
+        )
+        assert s_res.status_code == 200
+        s_body = s_res.json()
+        assert s_body["share_allow_nodes"] == ["allow-upper"]
+        assert s_body["share_deny_nodes"] == ["deny-mixed"]
+
+        o_res = client.get(
+            "/v1/observability/summary?share_limit=0",
+            headers={"Authorization": "Bearer bb-tok-case"},
+        )
+        assert o_res.status_code == 200
+        o_sh = o_res.json()["share_export"]
+        assert o_sh["share_allow_nodes"] == ["allow-upper"]
+        assert o_sh["share_deny_nodes"] == ["deny-mixed"]
     finally:
         st.close()

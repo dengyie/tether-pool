@@ -2216,4 +2216,190 @@ describe("Isolated IP-Pool Console & Relative Clash Isolation", () => {
     });
     hashDeep.unmount();
   }, 15000);
+
+  it("renders ShareGovernance all-qualified mode (limit=0 & omitted fallback) without / 0 or 100 fallback, and maps all cold regions to Chinese", async () => {
+    const coldRegions: Array<[string, string]> = [
+      ["bd", "BD · 孟加拉"],
+      ["kz", "KZ · 哈萨克斯坦"],
+      ["gt", "GT · 危地马拉"],
+      ["py", "PY · 巴拉圭"],
+      ["ec", "EC · 厄瓜多尔"],
+      ["hr", "HR · 克罗地亚"],
+      ["ly", "LY · 利比亚"],
+      ["pk", "PK · 巴基斯坦"],
+      ["ke", "KE · 肯尼亚"],
+      ["ve", "VE · 委内瑞拉"],
+      ["lv", "LV · 拉脱维亚"],
+      ["sk", "SK · 斯洛伐克"],
+      ["al", "AL · 阿尔巴尼亚"],
+      ["lt", "LT · 立陶宛"],
+      ["bg", "BG · 保加利亚"],
+      ["ee", "EE · 爱沙尼亚"],
+      ["si", "SI · 斯洛文尼亚"],
+      ["rs", "RS · 塞尔维亚"],
+      ["lu", "LU · 卢森堡"],
+      ["is", "IS · 冰岛"],
+      ["md", "MD · 摩尔多瓦"],
+      ["kh", "KH · 柬埔寨"],
+      ["la", "LA · 老挝"],
+      ["mm", "MM · 缅甸"],
+      ["lk", "LK · 斯里兰卡"],
+      ["np", "NP · 尼泊尔"],
+      ["pa", "PA · 巴拿马"],
+      ["cr", "CR · 哥斯达黎加"],
+      ["uy", "UY · 乌拉圭"],
+      ["eg", "EG · 埃及"],
+      ["ng", "NG · 尼日利亚"],
+      ["ma", "MA · 摩洛哥"],
+      ["cm", "CM · 喀麦隆"],
+      ["sa", "SA · 沙特"],
+      ["nz", "NZ · 新西兰"],
+      ["ae", "AE · 阿联酋"],
+      ["il", "IL · 以色列"],
+      ["co", "CO · 哥伦比亚"],
+      ["ar", "AR · 阿根廷"],
+      ["cl", "CL · 智利"],
+      ["pe", "PE · 秘鲁"],
+      ["za", "ZA · 南非"],
+      ["us-w", "US-W · 美西"],
+      ["us-e", "US-E · 美东"],
+      ["us-c", "US-C · 美中"],
+      ["hk", "HK · 香港"],
+      ["tw", "TW · 台湾"],
+      ["mo", "MO · 中国澳门"],
+    ];
+    for (const [code, expected] of coldRegions) {
+      expect(labelRegion(code)).toBe(expected);
+      expect(labelRegion(code.toUpperCase())).toBe(expected);
+    }
+
+    const base = makeBootstrap();
+    const bootstrap = makeBootstrap({
+      overview: {
+        ...base.overview,
+        summary: {
+          ...base.overview.summary!,
+          regions: {
+            ...base.overview.summary!.regions,
+            kz: { total: 6, healthy: 5, avg_latency_ms: 91.2 },
+            bd: { total: 4, healthy: 3, avg_latency_ms: 118.4 },
+          },
+          share_export: {
+            ...base.overview.summary!.share_export,
+            count: 280,
+            qualified: 310,
+            limit: 0,
+            regions: { hk: 120, jp: 100, kz: 60 },
+          },
+        },
+        local: {
+          ...base.overview.local,
+          pool_feed: { status: "fresh", count: 280, limit: 0, contract: "clash-export.v1" },
+        },
+      },
+    });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.startsWith("/ippool/api/trends")) {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              labels: ["00:00", "12:00"],
+              probe_total: [10, 10],
+              probe_ok: [9, 10],
+              health_rate_pct: [90, 100],
+              avg_latency_ms: [45, 42],
+              circuit_transitions: [0, 0],
+              circuit_opens: [0, 0],
+            }),
+            { status: 200 }
+          );
+        }
+        if (url.startsWith("/ippool/api/nodes")) {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              total: 2,
+              page: 1,
+              page_size: 20,
+              total_pages: 1,
+              regions: ["kz", "bd"],
+              sources: ["s12"],
+              items: [
+                {
+                  name: "kz-node-01",
+                  region: "kz",
+                  status: "healthy",
+                  share_status: "alive",
+                  egress_type: "clash_proxy",
+                  tier: "standard",
+                  quality_score: 88,
+                  latency_ms: 91,
+                  consecutive_failures: 0,
+                  share_policy: "auto",
+                  source: "s12",
+                  exit_ip: "198.51.100.31",
+                  vendor_name: "KZ-01",
+                  tags: ["s12"],
+                },
+                {
+                  name: "bd-node-01",
+                  region: "bd",
+                  status: "healthy",
+                  share_status: "alive",
+                  egress_type: "clash_proxy",
+                  tier: "standard",
+                  quality_score: 84,
+                  latency_ms: 118,
+                  consecutive_failures: 0,
+                  share_policy: "auto",
+                  source: "s12",
+                  exit_ip: "198.51.100.32",
+                  vendor_name: "BD-01",
+                  tags: ["s12"],
+                },
+              ],
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response(JSON.stringify({}), { status: 200 });
+      })
+    );
+
+    window.history.replaceState(null, "", "/ippool#overview");
+    const first = render(<App bootstrap={bootstrap} />);
+
+    // Overview table shows cold-region Chinese labels
+    const regionsTable = document.querySelector("[data-regions-table]") as HTMLElement;
+    expect(regionsTable).toHaveTextContent("KZ · 哈萨克斯坦");
+    expect(regionsTable).toHaveTextContent("BD · 孟加拉");
+
+    // ShareGovernance preview renders 全量达标模式 (never / 0 or 上限 100) and Chinese region tags
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: /共享出口治理/ }));
+    const preview = document.querySelector("[data-share-export-preview]") as HTMLElement;
+    expect(preview).toHaveTextContent("当前共享导出预览 (共 280 条 · 全量达标模式)");
+    expect(preview).not.toHaveTextContent("/ 0");
+    expect(preview).not.toHaveTextContent("上限 100");
+    await waitFor(() => {
+      expect(screen.getAllByText("KZ · 哈萨克斯坦").length).toBeGreaterThanOrEqual(2);
+      expect(screen.getAllByText("BD · 孟加拉").length).toBeGreaterThanOrEqual(2);
+    });
+    first.unmount();
+
+    // Omitted limit in both summary.share_export and local.pool_feed falls back to 0 (never 100)
+    const omittedLimitBootstrap = makeBootstrap();
+    window.history.replaceState(null, "", "/ippool#share");
+    render(<App bootstrap={omittedLimitBootstrap} />);
+    const omittedPreview = document.querySelector("[data-share-export-preview]") as HTMLElement;
+    expect(omittedPreview).toHaveTextContent("当前共享导出预览 (共 30 条 · 全量达标模式)");
+    expect(omittedPreview).not.toHaveTextContent("上限 100");
+    await waitFor(() => {
+      expect(screen.getAllByText("KZ · 哈萨克斯坦").length).toBeGreaterThanOrEqual(2);
+    });
+  });
 });

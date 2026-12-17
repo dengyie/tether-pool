@@ -12,7 +12,15 @@ from starlette.testclient import TestClient
 
 import api.server
 from api import clash_export_cache
-from api.routes_export import _REGION_FLAGS, _format_display_name
+from api.routes_export import _format_display_name
+from mango_shared.region import (
+    REGION_ALIASES,
+    REGION_ZH_NAMES,
+    flag_to_iso,
+    iso_to_flag,
+    region_clash_group,
+    region_display_tag,
+)
 from core.auth_utils import derive_export_password
 from core.export_selector import (
     DEFAULT_EXCLUDED_TAGS,
@@ -325,22 +333,22 @@ def test_export_share_include_residential_helper_and_cache_config(monkeypatch, t
 
 
 def test_display_name_flags_and_export_api_fields(tmp_path, monkeypatch):
-    expected_new_flags = {
-        "lt": "🇱🇹 LT", "ro": "🇷🇴 RO", "cz": "🇨🇿 CZ", "hu": "🇭🇺 HU",
-        "at": "🇦🇹 AT", "be": "🇧🇪 BE", "dk": "🇩🇰 DK", "ie": "🇮🇪 IE",
-        "pt": "🇵🇹 PT", "gr": "🇬🇷 GR", "ua": "🇺🇦 UA", "co": "🇨🇴 CO",
-        "ae": "🇦🇪 AE", "ar": "🇦🇷 AR", "cl": "🇨🇱 CL", "za": "🇿🇦 ZA",
-        "nz": "🇳🇿 NZ",
+    expected_new_tags = {
+        "lt": "🇱🇹 立陶宛", "ro": "🇷🇴 罗马尼亚", "cz": "🇨🇿 捷克", "hu": "🇭🇺 匈牙利",
+        "at": "🇦🇹 奥地利", "be": "🇧🇪 比利时", "dk": "🇩🇰 丹麦", "ie": "🇮🇪 爱尔兰",
+        "pt": "🇵🇹 葡萄牙", "gr": "🇬🇷 希腊", "ua": "🇺🇦 乌克兰", "co": "🇨🇴 哥伦比亚",
+        "ae": "🇦🇪 阿联酋", "ar": "🇦🇷 阿根廷", "cl": "🇨🇱 智利", "za": "🇿🇦 南非",
+        "nz": "🇳🇿 新西兰",
     }
-    for code, flag in expected_new_flags.items():
-        assert _REGION_FLAGS[code] == flag
+    for code, tag in expected_new_tags.items():
+        assert region_display_tag(code) == tag
         isp_node = _node(f"isp-{code}", region=code, tags=["static-isp"])
-        assert _format_display_name(isp_node) == f"{flag} · 🏠家宽 · isp-{code}"
+        assert _format_display_name(isp_node) == f"{tag} · 🏠家宽 · isp-{code}"
 
     normal_jp = _node("jp-normal", region="jp", tags=["clash"])
-    assert _format_display_name(normal_jp) == "🇯🇵 JP · jp-normal"
+    assert _format_display_name(normal_jp) == "🇯🇵 日本 · jp-normal"
     egress_res_ro = _node("ro-home", region="ro", egress_type="residential", tags=[])
-    assert _format_display_name(egress_res_ro) == "🇷🇴 RO · 🏠家宽 · ro-home"
+    assert _format_display_name(egress_res_ro) == "🇷🇴 罗马尼亚 · 🏠家宽 · ro-home"
 
     st = Storage(str(tmp_path / "api_res.db"))
     try:
@@ -383,9 +391,9 @@ def test_display_name_flags_and_export_api_fields(tmp_path, monkeypatch):
         assert edata["composition"]["residential_count"] == 1
         by_name = {p["name"]: p for p in edata["proxies"]}
         assert set(by_name) == {"jp-dc-01", "lt-isp-01"}
-        assert by_name["lt-isp-01"]["display_name"] == "🇱🇹 LT · 🏠家宽 · lt-isp-01"
+        assert by_name["lt-isp-01"]["display_name"] == "🇱🇹 立陶宛 · 🏠家宽 · lt-isp-01"
         assert by_name["lt-isp-01"]["residential"] is True
-        assert by_name["jp-dc-01"]["display_name"] == "🇯🇵 JP · jp-dc-01"
+        assert by_name["jp-dc-01"]["display_name"] == "🇯🇵 日本 · jp-dc-01"
         assert by_name["jp-dc-01"]["residential"] is False
 
         summary = client.get(
@@ -395,7 +403,7 @@ def test_display_name_flags_and_export_api_fields(tmp_path, monkeypatch):
         assert summary.status_code == 200
         s_by_name = {m["name"]: m for m in summary.json()["members"]}
         assert s_by_name["lt-isp-01"]["residential"] is True
-        assert s_by_name["lt-isp-01"]["display_name"] == "🇱🇹 LT · 🏠家宽 · lt-isp-01"
+        assert s_by_name["lt-isp-01"]["display_name"] == "🇱🇹 立陶宛 · 🏠家宽 · lt-isp-01"
         assert s_by_name["jp-dc-01"]["residential"] is False
     finally:
         st.close()
@@ -484,3 +492,142 @@ async def test_gateway_scoped_export_residential_flag_respects_hard_blocks(tmp_p
         server.close()
         await server.wait_closed()
         storage.close()
+
+
+def test_shared_region_converters_display_tags_and_clash_groups():
+    assert iso_to_flag("jp") == "🇯🇵"
+    assert iso_to_flag(" US ") == "🇺🇸"
+    assert iso_to_flag("us-west") == ""
+    assert iso_to_flag("1a") == ""
+    assert iso_to_flag(None) == ""
+
+    assert flag_to_iso("🇯🇵") == "JP"
+    assert flag_to_iso(" 🇺🇸 ") == "US"
+    assert flag_to_iso("🇪🇺") == "EU"
+    assert flag_to_iso("🌐") == ""
+    assert flag_to_iso("🇯🇵🇺🇸") == ""
+    assert flag_to_iso("JP") == ""
+    assert flag_to_iso(None) == ""
+
+    # Every alias resolves and produces a Chinese display tag + Clash group
+    for alias, canon in REGION_ALIASES.items():
+        tag = region_display_tag(alias)
+        assert tag == region_display_tag(canon)
+        assert " " in tag
+        assert region_clash_group(alias) == region_clash_group(canon)
+
+    # All 58+ live regions & global codes have Chinese labels and expected Clash groups
+    expected_groups = {
+        "hk": "🇭🇰 香港",
+        "jp": "🇯🇵 日本",
+        "sg": "🇸🇬 新加坡",
+        "us": "🇺🇸 美国",
+        "us-west": "🇺🇸 美国",
+        "us-east": "🇺🇸 美国",
+        "us-central": "🇺🇸 美国",
+        "us-w": "🇺🇸 美国",
+        "us-e": "🇺🇸 美国",
+        "us-c": "🇺🇸 美国",
+        "tw": "🇹🇼 台湾",
+        "kr": "🇰🇷 韩国",
+        "eu": "🇪🇺 欧洲",
+        "eu-west": "🇪🇺 欧洲",
+        "de": "🇪🇺 欧洲",
+        "nl": "🇪🇺 欧洲",
+        "gb": "🇪🇺 欧洲",
+        "uk": "🇪🇺 欧洲",
+        "fr": "🇪🇺 欧洲",
+        "it": "🇪🇺 欧洲",
+        "es": "🇪🇺 欧洲",
+        "pt": "🇪🇺 欧洲",
+        "pl": "🇪🇺 欧洲",
+        "ch": "🇪🇺 欧洲",
+        "se": "🇪🇺 欧洲",
+        "no": "🇪🇺 欧洲",
+        "fi": "🇪🇺 欧洲",
+        "dk": "🇪🇺 欧洲",
+        "ie": "🇪🇺 欧洲",
+        "at": "🇪🇺 欧洲",
+        "be": "🇪🇺 欧洲",
+        "cz": "🇪🇺 欧洲",
+        "ro": "🇪🇺 欧洲",
+        "hu": "🇪🇺 欧洲",
+        "gr": "🇪🇺 欧洲",
+        "bg": "🇪🇺 欧洲",
+        "lt": "🇪🇺 欧洲",
+        "lv": "🇪🇺 欧洲",
+        "ee": "🇪🇺 欧洲",
+        "sk": "🇪🇺 欧洲",
+        "si": "🇪🇺 欧洲",
+        "hr": "🇪🇺 欧洲",
+        "al": "🇪🇺 欧洲",
+        "rs": "🇪🇺 欧洲",
+        "ba": "🇪🇺 欧洲",
+        "me": "🇪🇺 欧洲",
+        "mk": "🇪🇺 欧洲",
+        "lu": "🇪🇺 欧洲",
+        "is": "🇪🇺 欧洲",
+        "md": "🇪🇺 欧洲",
+        "ua": "🇪🇺 欧洲",
+        "ru": "🇪🇺 欧洲",
+        "id": "🌏 东南亚/南亚",
+        "th": "🌏 东南亚/南亚",
+        "vn": "🌏 东南亚/南亚",
+        "my": "🌏 东南亚/南亚",
+        "ph": "🌏 东南亚/南亚",
+        "in": "🌏 东南亚/南亚",
+        "bd": "🌏 东南亚/南亚",
+        "pk": "🌏 东南亚/南亚",
+        "kh": "🌏 东南亚/南亚",
+        "la": "🌏 东南亚/南亚",
+        "mm": "🌏 东南亚/南亚",
+        "lk": "🌏 东南亚/南亚",
+        "np": "🌏 东南亚/南亚",
+        "ca": "🌎 美洲",
+        "mx": "🌎 美洲",
+        "br": "🌎 美洲",
+        "ar": "🌎 美洲",
+        "cl": "🌎 美洲",
+        "co": "🌎 美洲",
+        "pe": "🌎 美洲",
+        "ve": "🌎 美洲",
+        "ec": "🌎 美洲",
+        "gt": "🌎 美洲",
+        "py": "🌎 美洲",
+        "pa": "🌎 美洲",
+        "cr": "🌎 美洲",
+        "uy": "🌎 美洲",
+        "au": "🌍 其他地区",
+        "nz": "🌍 其他地区",
+        "tr": "🌍 其他地区",
+        "il": "🌍 其他地区",
+        "ae": "🌍 其他地区",
+        "sa": "🌍 其他地区",
+        "kz": "🌍 其他地区",
+        "za": "🌍 其他地区",
+        "ke": "🌍 其他地区",
+        "ly": "🌍 其他地区",
+        "eg": "🌍 其他地区",
+        "ng": "🌍 其他地区",
+        "ma": "🌍 其他地区",
+        "cm": "🌍 其他地区",
+        "mo": "🌍 其他地区",
+        "cn": "🌍 其他地区",
+        "global": "🌍 其他地区",
+        "misc": "🌍 其他地区",
+        "unknown": "🌍 其他地区",
+    }
+    assert set(REGION_ZH_NAMES).issubset(set(expected_groups))
+    for code, expected_group in expected_groups.items():
+        assert region_clash_group(code) == expected_group, code
+        if code != "eu-west":
+            zh = REGION_ZH_NAMES[code]
+            tag = region_display_tag(code)
+            assert tag.endswith(zh), (code, tag, zh)
+    assert region_display_tag(None) == "🌐 全球"
+    assert region_display_tag("") == "🌐 全球"
+    assert region_display_tag("misc") == "🌐 其他"
+    assert region_display_tag("unknown") == "🌐 其他"
+    assert region_display_tag("eu") == "🇪🇺 欧洲"
+    assert region_display_tag("us-west") == "🇺🇸 美国-美西"
+    assert region_display_tag("kazakhstan") == "🇰🇿 哈萨克斯坦"

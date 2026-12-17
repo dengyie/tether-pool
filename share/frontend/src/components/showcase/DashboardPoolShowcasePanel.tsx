@@ -28,7 +28,7 @@ const REGION_TONES: NonNullable<SegmentBreakdownItem["tone"]>[] = [
 
 const CORE_STRENGTHS = [
   { icon: "activity" as const, text: "千级全局双栈出口底池与 24/7 自动探活自愈" },
-  { icon: "sliders" as const, text: "百条 Clash 精选出口 + 地区 url-test 自动测速分组" },
+  { icon: "sliders" as const, text: "全量达标 Clash 精选出口 + 全球地区 url-test 自动测速分组" },
   { icon: "code" as const, text: "五格式统一订阅 ?fmt= (Clash / Sing-Box / Surge / QX / URI)" },
   { icon: "shield" as const, text: "零凭据隔离与 3x-ui 逐字节流量校准" },
 ] as const;
@@ -53,8 +53,14 @@ export const DashboardPoolShowcasePanel: React.FC<DashboardPoolShowcasePanelProp
       },
       {
         label: "Clash 精选出口",
-        value: `${showcase.share_export.count} / ${showcase.share_export.limit}`,
-        deltaLabel: `合格 ${showcase.share_export.qualified}`,
+        value:
+          showcase.share_export.limit > 0
+            ? `${showcase.share_export.count} / ${showcase.share_export.limit}`
+            : `${showcase.share_export.count} 条`,
+        deltaLabel:
+          showcase.share_export.limit > 0
+            ? `合格 ${showcase.share_export.qualified}`
+            : `合格 ${showcase.share_export.qualified} · 全量达标`,
         icon: "layers",
       },
       {
@@ -170,7 +176,9 @@ export const DashboardPoolShowcasePanel: React.FC<DashboardPoolShowcasePanelProp
 
                 <div className="flex items-center justify-between border-t border-[var(--line)] pt-3 text-xs">
                   <span className="text-[var(--ink-3)]">
-                    本地共享同步：{showcase.local_sync.count} / {showcase.local_sync.limit}
+                    {showcase.local_sync.limit > 0
+                      ? `本地共享同步：${showcase.local_sync.count} / ${showcase.local_sync.limit}`
+                      : `本地共享同步：${showcase.local_sync.count} 条（全量达标）`}
                   </span>
                   <a
                     href={showcaseHref}

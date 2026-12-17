@@ -595,3 +595,112 @@ def test_deprioritize_misc_precedence_and_backfill():
     stay = select_nodes(known + more_jp + extra_misc, SelectionConfig(limit=5, max_new=2, deprioritize_misc=True), prev_names=warm.names)
     assert all(n.region == "jp" for n in stay.nodes)
     assert "misc-ultra" not in _names(stay)
+
+
+def test_share_strict_quality_bar_and_share_allow_exemption():
+    good = _n("good", region="jp", egress_type="clash_proxy", latency=1800, exit_ip="198.51.100.1")
+    too_slow = _n("too-slow", region="jp", egress_type="clash_proxy", latency=2200, exit_ip="198.51.100.2")
+    res_ok = _n("res-ok", region="de", egress_type="clash_proxy", tags=["residential"], latency=3200, exit_ip="198.51.100.3")
+    res_slow = _n("res-slow", region="de", egress_type="clash_proxy", tags=["residential"], latency=3800, exit_ip="198.51.100.4")
+    no_exit = _n("no-exit", region="sg", egress_type="clash_proxy", latency=150, exit_ip="")
+    flapping = _n("flapping", region="hk", egress_type="clash_proxy", latency=150, consecutive_failures=1, exit_ip="198.51.100.5")
+    unprobed_lat = _n("no-lat", region="hk", egress_type="clash_proxy", latency=None, exit_ip="198.51.100.6")
+    allow_slow = _n("allow-slow", region="tw", egress_type="clash_proxy", tags=[SHARE_ALLOW_TAG], latency=4200, exit_ip="198.51.100.7")
+    allow_unprobed = _n("allow-nolan", region="kr", egress_type="clash_proxy", tags=[SHARE_ALLOW_TAG], latency=None, exit_ip="198.51.100.8")
+
+    cfg = SelectionConfig(
+        limit=20,
+        min_score=50,
+        exclude_residential=False,
+        exclude_native=True,
+        max_latency_ms=2000.0,
+        residential_max_latency_ms=3500.0,
+        require_exit_ip=True,
+        max_consecutive_failures=0,
+        every_region_min=0,
+    )
+    sel = select_nodes(
+        [good, too_slow, res_ok, res_slow, no_exit, flapping, unprobed_lat, allow_slow, allow_unprobed],
+        cfg,
+    )
+    assert set(_names(sel)) == {"good", "res-ok", "allow-slow", "allow-nolan"}
+    # eligible counts base-eligible nodes (before strict latency split)
+    assert sel.eligible == 7  # excludes no_exit and flapping
+
+
+def test_cold_region_fallback_and_incumbent_hysteresis():
+    jp_fast = _n("jp-fast", region="jp", egress_type="clash_proxy", latency=200)
+    jp_slow = _n("jp-slow", region="jp", egress_type="clash_proxy", latency=2600)
+    kz_slow_1 = _n("kz-slow-1", region="kz", egress_type="clash_proxy", latency=2800)
+    kz_slow_2 = _n("kz-slow-2", region="kz", egress_type="clash_proxy", latency=2400)
+    lv_slow = _n("lv-slow", region="lv", egress_type="clash_proxy", latency=3100)
+    misc_slow = _n("misc-slow", region="misc", egress_type="clash_proxy", latency=2500)
+
+    cfg = SelectionConfig(
+        limit=20,
+        min_score=65,
+        exclude_native=True,
+        every_region_min=1,
+        max_latency_ms=2000.0,
+        residential_max_latency_ms=3500.0,
+        require_exit_ip=True,
+        max_consecutive_failures=0,
+    )
+    # Cold start: jp covered by jp_fast (so jp_slow excluded); kz picks fastest (kz_slow_2);
+    # lv picks lv_slow; misc_slow is NOT rescued because misc is excluded from region floors.
+    gen1 = select_nodes(
+        [jp_fast, jp_slow, kz_slow_1, kz_slow_2, lv_slow, misc_slow],
+        cfg,
+    )
+    assert set(_names(gen1)) == {"jp-fast", "kz-slow-2", "lv-slow"}
+
+    # Warm sweep: kz-slow-3 is slightly faster (2200ms) in same score-67 band -> incumbent kz-slow-2 stays!
+    kz_slow_3 = _n("kz-slow-3", region="kz", egress_type="clash_proxy", latency=2200)
+    gen2 = select_nodes(
+        [jp_fast, kz_slow_1, kz_slow_2, kz_slow_3, lv_slow],
+        cfg,
+        prev_names=gen1.names,
+    )
+    assert set(_names(gen2)) == {"jp-fast", "kz-slow-2", "lv-slow"}
+
+
+def test_rarest_first_pass08_and_pass4_every_region_protection():
+    # Crowded s1 source hits fault_domain_cap=2 in jp, while cold 1-node kz also uses s1!
+    # Pass 0.8 rarest-first must still reserve kz even though s1 reaches cap=2.
+    jp_nodes = [
+        _n(f"jp-{i}", region="jp", egress_type="clash_proxy", tags=["s1"], latency=100 + i)
+        for i in range(4)
+    ]
+    sg_nodes = [
+        _n(f"sg-{i}", region="sg", egress_type="clash_proxy", tags=[f"s{i + 2}"], latency=110 + i)
+        for i in range(4)
+    ]
+    kz_only = _n("kz-only", region="kz", egress_type="clash_proxy", tags=["s1"], latency=1800)  # score 67
+
+    cfg = SelectionConfig(
+        limit=5,
+        min_score=65,
+        exclude_native=True,
+        fault_domain_cap=2,
+        use_source_diversity=True,
+        every_region_min=1,
+        max_new=2,
+    )
+    gen1 = select_nodes(jp_nodes + sg_nodes + [kz_only], cfg)
+    assert len(gen1.nodes) == 5
+    # All 3 regions present (kz was not starved by fault_domain_cap=2 on s1!)
+    assert {n.region for n in gen1.nodes} == {"jp", "sg", "kz"}
+    assert "kz-only" in _names(gen1)
+
+    # Pass 4 protects kz-only (score 67) from a score-100 challenger in another region (tw),
+    # displacing a redundant sg member instead — unless limit makes protection impossible.
+    hk_ultra = _n("hk-ultra", region="hk", egress_type="clash_proxy", tags=["s9"], latency=50)
+    gen2 = select_nodes(jp_nodes + sg_nodes + [kz_only, hk_ultra], cfg, prev_names=gen1.names)
+    assert "kz-only" in _names(gen2)
+    assert "hk-ultra" in _names(gen2)
+
+    # Same-region superior upgrade CAN displace kz-only (67 -> 92)
+    kz_fast = _n("kz-fast", region="kz", egress_type="clash_proxy", tags=["s10"], latency=100)
+    gen3 = select_nodes(jp_nodes + sg_nodes + [kz_only, kz_fast], cfg, prev_names=gen1.names)
+    assert "kz-fast" in _names(gen3)
+    assert "kz-only" not in _names(gen3)

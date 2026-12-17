@@ -9,7 +9,7 @@ import type {
   NodeSortOption,
   PoolManageNode,
 } from "../../types/ippool";
-import { statusTone } from "./shared";
+import { labelRegion, statusTone } from "./shared";
 
 export interface ShareGovernanceSectionProps {
   generation: number;
@@ -137,8 +137,9 @@ export const ShareGovernanceSection: React.FC<ShareGovernanceSectionProps> = ({
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <h3 className="text-sm font-semibold text-[var(--ink)]">
-              当前共享导出预览 (共 {exportCount ?? selectedExportNodes.length} / 上限{" "}
-              {exportLimit || Math.max(selectedExportNodes.length, 100)} 条)
+              {typeof exportLimit === "number" && exportLimit > 0
+                ? `当前共享导出预览 (共 ${exportCount ?? selectedExportNodes.length} / 上限 ${exportLimit} 条)`
+                : `当前共享导出预览 (共 ${exportCount ?? selectedExportNodes.length} 条 · 全量达标模式)`}
             </h3>
             <p className="mt-0.5 text-[11px] text-[var(--ink-2)]">
               Generation #{generation || 0} · 指纹{" "}
@@ -222,7 +223,7 @@ export const ShareGovernanceSection: React.FC<ShareGovernanceSectionProps> = ({
                       </button>
                     </div>
                     <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-[var(--ink-3)]">
-                      <Tag tone="neutral" size="sm" label={(exp.region || "global").toUpperCase()} />
+                      <Tag tone="neutral" size="sm" label={labelRegion(exp.region || "global")} />
                       <span className="tabular">{exp.quality_score}分</span>
                       <span>{exp.latency_ms != null ? `${Math.round(exp.latency_ms)}ms` : "—"}</span>
                       {exp.egress_type ? <span>{exp.egress_type}</span> : null}
@@ -305,7 +306,7 @@ export const ShareGovernanceSection: React.FC<ShareGovernanceSectionProps> = ({
           <option value="">全部地区</option>
           {availableNodeRegions.map((r) => (
             <option key={r} value={r}>
-              {r.toUpperCase()}
+              {labelRegion(r)}
             </option>
           ))}
         </select>
@@ -547,7 +548,7 @@ export const ShareGovernanceSection: React.FC<ShareGovernanceSectionProps> = ({
                       </td>
                       <td className="px-3 py-2.5">
                         <div className="flex flex-wrap items-center gap-1.5">
-                          <Tag tone="neutral" label={node.region.toUpperCase()} />
+                          <Tag tone="neutral" label={labelRegion(node.region)} />
                           <Tag tone="accent" label={node.source} />
                           {node.egress_type === "residential" ? (
                             <Tag tone="emerald" label="家宽" />

@@ -22,18 +22,18 @@
       "_chunk-app-shared-619650e0.js"
     ]
   },
-  "_chunk-page-dashboard-270e7392.js": {
-    "file": "chunk-page-dashboard-270e7392.js",
+  "_chunk-page-dashboard-a617911f.js": {
+    "file": "chunk-page-dashboard-a617911f.js",
     "name": "page-dashboard",
     "isDynamicEntry": true,
     "imports": [
       "_chunk-vendor-react-38b0f8ae.js",
       "_chunk-app-shared-619650e0.js",
-      "_chunk-pool-showcase-1ab6d0bc.js"
+      "_chunk-pool-showcase-3d419f0c.js"
     ]
   },
-  "_chunk-page-ippool-441ca2db.js": {
-    "file": "chunk-page-ippool-441ca2db.js",
+  "_chunk-page-ippool-f56cb93c.js": {
+    "file": "chunk-page-ippool-f56cb93c.js",
     "name": "page-ippool",
     "isDynamicEntry": true,
     "imports": [
@@ -41,8 +41,8 @@
       "_chunk-app-shared-619650e0.js"
     ]
   },
-  "_chunk-pool-showcase-1ab6d0bc.js": {
-    "file": "chunk-pool-showcase-1ab6d0bc.js",
+  "_chunk-pool-showcase-3d419f0c.js": {
+    "file": "chunk-pool-showcase-3d419f0c.js",
     "name": "pool-showcase",
     "imports": [
       "_chunk-vendor-react-38b0f8ae.js",
@@ -66,7 +66,7 @@
     "dynamicImports": [
       "src/pages/LandingPage.tsx",
       "src/pages/LoginPage.tsx",
-      "_chunk-page-dashboard-270e7392.js",
+      "_chunk-page-dashboard-a617911f.js",
       "src/pages/RevealPage.tsx",
       "src/pages/UsagePage.tsx",
       "src/pages/NodesPage.tsx",
@@ -74,23 +74,23 @@
       "src/pages/DocsPage.tsx",
       "src/pages/AdminPage.tsx",
       "src/pages/AuditPage.tsx",
-      "_chunk-page-ippool-441ca2db.js",
+      "_chunk-page-ippool-f56cb93c.js",
       "src/pages/IpPoolPublicPage.tsx"
     ]
   },
   "src/pages/AdminPage.tsx": {
-    "file": "chunk-page-admin-fcf76c6e.js",
+    "file": "chunk-page-admin-67d856d2.js",
     "name": "page-admin",
     "src": "src/pages/AdminPage.tsx",
     "isDynamicEntry": true,
     "imports": [
       "_chunk-app-shared-619650e0.js",
       "_chunk-vendor-react-38b0f8ae.js",
-      "_chunk-pool-showcase-1ab6d0bc.js",
+      "_chunk-pool-showcase-3d419f0c.js",
       "_chunk-ambient-backdrop-1f48b45a.js"
     ],
     "dynamicImports": [
-      "_chunk-page-ippool-441ca2db.js"
+      "_chunk-page-ippool-f56cb93c.js"
     ]
   },
   "src/pages/AuditPage.tsx": {
@@ -127,19 +127,19 @@
     ]
   },
   "src/pages/IpPoolPublicPage.tsx": {
-    "file": "chunk-page-ippool-public-93fc4230.js",
+    "file": "chunk-page-ippool-public-98263d41.js",
     "name": "page-ippool-public",
     "src": "src/pages/IpPoolPublicPage.tsx",
     "isDynamicEntry": true,
     "imports": [
       "_chunk-vendor-react-38b0f8ae.js",
       "_chunk-app-shared-619650e0.js",
-      "_chunk-pool-showcase-1ab6d0bc.js",
+      "_chunk-pool-showcase-3d419f0c.js",
       "_chunk-ambient-backdrop-1f48b45a.js"
     ]
   },
   "src/pages/LandingPage.tsx": {
-    "file": "chunk-page-landing-cbab2945.js",
+    "file": "chunk-page-landing-1bd360c1.js",
     "name": "page-landing",
     "src": "src/pages/LandingPage.tsx",
     "isDynamicEntry": true,
@@ -173,16 +173,16 @@
     ]
   },
   "src/pages/RevealPage.tsx": {
-    "file": "chunk-page-reveal-4209ef4f.js",
+    "file": "chunk-page-reveal-b8bcfec0.js",
     "name": "page-reveal",
     "src": "src/pages/RevealPage.tsx",
     "isDynamicEntry": true,
     "imports": [
       "_chunk-vendor-react-38b0f8ae.js",
       "_chunk-app-shared-619650e0.js",
-      "_chunk-page-dashboard-270e7392.js",
+      "_chunk-page-dashboard-a617911f.js",
       "_chunk-ambient-backdrop-1f48b45a.js",
-      "_chunk-pool-showcase-1ab6d0bc.js"
+      "_chunk-pool-showcase-3d419f0c.js"
     ]
   },
   "src/pages/UsagePage.tsx": {

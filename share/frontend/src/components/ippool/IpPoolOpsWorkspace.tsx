@@ -490,7 +490,7 @@ export const IpPoolOpsWorkspace: React.FC<IpPoolOpsWorkspaceProps> = ({
                 exportCount={summary?.share_export.count || 0}
                 exportQualified={summary?.share_export.qualified || 0}
                 exportLimit={
-                  summary?.share_export?.limit ?? overview.local?.pool_feed?.limit ?? 100
+                  summary?.share_export?.limit ?? overview.local?.pool_feed?.limit ?? 0
                 }
                 exportRegions={summary?.share_export?.regions ?? {}}
                 exportP50LatencyMs={summary?.share_export?.p50_latency_ms}

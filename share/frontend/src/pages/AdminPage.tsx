@@ -703,8 +703,14 @@ export const AdminPage: React.FC<AdminPageProps> = ({ data }) => {
                       },
                       {
                         label: "Clash 精选共享",
-                        value: `${poolShowcase.share_export.count} / ${poolShowcase.share_export.limit}`,
-                        deltaLabel: `合格 ${poolShowcase.share_export.qualified}`,
+                        value:
+                          poolShowcase.share_export.limit > 0
+                            ? `${poolShowcase.share_export.count} / ${poolShowcase.share_export.limit}`
+                            : `${poolShowcase.share_export.count} 条`,
+                        deltaLabel:
+                          poolShowcase.share_export.limit > 0
+                            ? `合格 ${poolShowcase.share_export.qualified}`
+                            : `合格 ${poolShowcase.share_export.qualified} · 全量达标`,
                         icon: "layers",
                       },
                       {
@@ -734,7 +740,10 @@ export const AdminPage: React.FC<AdminPageProps> = ({ data }) => {
                       },
                       {
                         label: "本地同步缓存",
-                        value: `${poolShowcase.local_sync.count} / ${poolShowcase.local_sync.limit}`,
+                        value:
+                          poolShowcase.local_sync.limit > 0
+                            ? `${poolShowcase.local_sync.count} / ${poolShowcase.local_sync.limit}`
+                            : `${poolShowcase.local_sync.count} 条`,
                         icon: "refresh",
                       },
                     ]
