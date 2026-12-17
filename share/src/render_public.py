@@ -618,6 +618,10 @@ def _assemble_groups_and_rules_stage(
         tuple(relay_hops | set(owner_feed_names)))
     if has_user_creds:
         final_rules = with_server_direct_rules(final_rules or [], picked)
+    for g in final_groups or []:
+        if (isinstance(g, dict) and g.get('name') == 'AUTO'
+                and g.get('type') == 'url-test' and g.get('lazy') is None):
+            g['lazy'] = True
     return final_groups, final_rules
 
 

@@ -1457,6 +1457,48 @@ class PoolFeedRegressionGuardTests(unittest.TestCase):
         self.assertIn(second, surge_txt)
         self.assertIn(second, qx_txt)
 
+    def test_full_scope_defaults_auto_url_test_lazy_true_preserving_fallback(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "mango-clash.yaml"
+            wl = root / "share-nodes.json"
+            excl = root / "exclude.json"
+            out_yaml = root / "user-full.yaml"
+            src.write_text(
+                yaml.safe_dump({
+                    "proxies": [
+                        {
+                            "name": "[自建] 🇭🇰 HK-Base",
+                            "type": "trojan",
+                            "server": "hk-base.example.com",
+                            "port": 443,
+                            "password": "base-trojan-password",
+                            "sni": "hk-base.example.com",
+                        },
+                    ],
+                    "proxy-groups": [
+                        {"name": "PROXY", "type": "select", "proxies": ["AUTO", "🎯Google", "[自建] 🇭🇰 HK-Base", "DIRECT"]},
+                        {"name": "AUTO", "type": "url-test", "proxies": ["[自建] 🇭🇰 HK-Base"]},
+                        {"name": "🎯Google", "type": "fallback", "lazy": False, "proxies": ["[自建] 🇭🇰 HK-Base"]},
+                    ],
+                    "rules": ["MATCH,PROXY"],
+                }, allow_unicode=True),
+                encoding="utf-8",
+            )
+            wl.write_text(json.dumps([]), encoding="utf-8")
+            excl.write_text(json.dumps([]), encoding="utf-8")
+
+            user = {"id": "u-full", "username": "bob", "role": "member", "credentials": {}}
+            rp.render_user(
+                src, wl, excl, out_yaml, None,
+                user=user, cred_map=[], other_secrets=[],
+                config=rp.RenderConfig(scope="full", subscriber_relay=False),
+            )
+            doc = yaml.safe_load(out_yaml.read_text(encoding="utf-8"))
+            grps = {g["name"]: g for g in doc["proxy-groups"]}
+            self.assertIs(grps["AUTO"]["lazy"], True)
+            self.assertIs(grps["🎯Google"]["lazy"], False)
+
 
 if __name__ == "__main__":
     unittest.main()
