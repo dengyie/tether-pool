@@ -162,10 +162,12 @@ paths:
                   probed: {type: integer}
                   ok_count: {type: integer}
                   failed_count: {type: integer}
+                  device_limited_slots: {type: array, items: {type: integer}}
                   expired_slots: {type: array, items: {type: integer}}
                   dead_slots: {type: array, items: {type: integer}}
                   auto_disabled_slots: {type: array, items: {type: integer}}
                   results: {type: array, items: {type: object}}
+                  checked_at: {type: string}
         '401': {description: Unauthorized}
   /v1/subscriptions/{slot}/probe:
     post:
@@ -279,6 +281,8 @@ components:
         regions: {type: object, additionalProperties: {type: integer}}
         sample_names: {type: array, items: {type: string}}
         userinfo: {type: [object, 'null']}
+        device_limited: {type: boolean}
+        device_limit_reason: {type: [string, 'null']}
         error: {type: [string, 'null']}
         checked_at: {type: string}
     SubscriptionSource:
@@ -299,6 +303,9 @@ components:
         fail_streak: {type: integer}
         zero_healthy_streak: {type: integer}
         last_healthy_at: {type: [string, 'null']}
+        device_limited: {type: boolean}
+        device_limit_reason: {type: [string, 'null']}
+        last_device_limit_at: {type: [string, 'null']}
         slot_count: {type: integer}
         live_nodes: {type: object}
         last_probe: {type: [object, 'null']}
@@ -398,6 +405,9 @@ components:
           type: array
           items: {type: integer}
         skipped_too_new:
+          type: array
+          items: {type: integer}
+        skipped_device_limited:
           type: array
           items: {type: integer}
         skipped_guardrail:

@@ -29,6 +29,12 @@ _B64_CHARS = set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789
 _INFO_ENTRY_RE = re.compile(
     r"剩余流量|套餐到期|官网|放丢失|建议|到期|重置剩余|重置流量"
     r"|订阅地址|订阅链接|流量：|过期|刷新订阅|每次连接"
+    r"|在线设备(?:数量)?超过|设备(?:数|数量)?超限|设备已满|超过(?:套餐)?允许(?:设备|值)|超出设备|限制设备"
+)
+_DEVICE_LIMIT_RE = re.compile(
+    r"在线设备(?:数量)?超过|设备(?:数|数量)?超限|设备已满|超过(?:套餐)?允许(?:设备|值)"
+    r"|超出设备|限制设备|device\s*limit|too\s+many\s+devices|max(?:imum)?\s+devices",
+    re.IGNORECASE,
 )
 
 
@@ -42,6 +48,10 @@ class RateLimitedSubError(Exception):
     def __init__(self, code: int, retry_after: Optional[int] = None) -> None:
         self.retry_after = retry_after
         super().__init__(f"HTTP {code}" + (f" (Retry-After {retry_after}s)" if retry_after else ""))
+
+
+class DeviceLimitedSubError(Exception):
+    """Upstream temporarily withheld nodes due to online device limit."""
 
 
 def _mask_url(match: re.Match) -> str:
@@ -93,7 +103,111 @@ def _raise_on_subscription_error(raw: str) -> None:
     status = str(payload.get("status") or "").lower()
     message = str(payload.get("message") or payload.get("error") or "")
     if status in {"fail", "error", "failed"} and message:
+        if _DEVICE_LIMIT_RE.search(message):
+            raise DeviceLimitedSubError(redact_secrets(message)[:200])
         raise PermanentSubError(redact_secrets(message[:240]))
+
+
+def is_info_or_notice_proxy_name(name: str) -> bool:
+    """Return True if a proxy name is an upstream info/ad or device-limit notice entry."""
+    text = str(name or "")
+    return bool(_INFO_ENTRY_RE.search(text) or _DEVICE_LIMIT_RE.search(text))
+
+
+def _has_usable_proxy(proxies: List[Dict[str, Any]]) -> bool:
+    for proxy in proxies:
+        name = str(proxy.get("name") or "").strip()
+        if not name or is_info_or_notice_proxy_name(name):
+            continue
+        server = str(proxy.get("server") or "").strip()
+        try:
+            port = int(proxy.get("port") or 0)
+        except (TypeError, ValueError):
+            port = 0
+        if server and port > 1 and server not in JUNK_SERVERS:
+            return True
+    return False
+
+
+def _decode_base64_uri_entries(raw: str) -> Tuple[List[Dict[str, Any]], int, Optional[str]]:
+    """Decode base64 URI lines, filtering info/notice entries and returning first device-limit match."""
+    decoded = _b64_decode_loose(raw).decode("utf-8", "replace")
+    filtered_info = 0
+    matched_reason: Optional[str] = None
+    proxies: List[Dict[str, Any]] = []
+    for line in decoded.splitlines():
+        line = line.strip()
+        if not line or "://" not in line:
+            continue
+        name_part = urllib.parse.unquote(line.split("#", 1)[1]).strip() if "#" in line else ""
+        if name_part and _DEVICE_LIMIT_RE.search(name_part) and matched_reason is None:
+            matched_reason = name_part
+        if is_info_or_notice_proxy_name(name_part):
+            filtered_info += 1
+            continue
+        proxy = _parse_uri_to_clash(line)
+        if proxy:
+            proxies.append(proxy)
+    return proxies, filtered_info, matched_reason
+
+
+def inspect_device_limit_payload(raw: str) -> Optional[str]:
+    """Detect device-limit errors in YAML, Base64 URI lists, JSON, or compact error text."""
+    text = str(raw or "")
+    compact = re.sub(r"\s+", " ", text).strip()
+    if not compact:
+        return None
+
+    def _clean_reason(msg: str) -> str:
+        return redact_secrets(re.sub(r"\s+", " ", str(msg or "")).strip())[:200]
+
+    if compact.startswith("{"):
+        try:
+            payload = json.loads(compact)
+        except (TypeError, ValueError):
+            payload = None
+        if isinstance(payload, dict) and "proxies" not in payload:
+            for key in ("message", "error", "msg", "detail", "reason"):
+                val = str(payload.get(key) or "").strip()
+                if val and _DEVICE_LIMIT_RE.search(val):
+                    return _clean_reason(val)
+            if len(compact) <= 1024 and _DEVICE_LIMIT_RE.search(compact):
+                return _clean_reason(compact)
+            return None
+
+    if _looks_like_base64_uri_list(text):
+        parsed_uris, _, matched_reason = _decode_base64_uri_entries(text)
+        if not _has_usable_proxy(parsed_uris) and matched_reason:
+            return _clean_reason(matched_reason)
+        return None
+
+    try:
+        doc = yaml_safe_load(text)
+    except Exception:
+        doc = None
+    if isinstance(doc, dict) and "proxies" in doc:
+        raw_proxies = [p for p in (doc.get("proxies") or []) if isinstance(p, dict)]
+        if _has_usable_proxy(raw_proxies):
+            return None
+        for proxy in raw_proxies:
+            name = str(proxy.get("name") or "").strip()
+            if name and _DEVICE_LIMIT_RE.search(name):
+                return _clean_reason(name)
+        for key in ("message", "error", "msg", "detail", "reason"):
+            val = str(doc.get(key) or "").strip()
+            if val and _DEVICE_LIMIT_RE.search(val):
+                return _clean_reason(val)
+        return None
+
+    lower = compact.lower()
+    is_uri_feed = bool(
+        re.search(r"^\s*(?:ss|ssr|vmess|vless|trojan|hysteria2?|hy2|tuic)://", text, re.I | re.M)
+    )
+    if len(compact) <= 2048 and "proxies:" not in lower and not is_uri_feed:
+        if _DEVICE_LIMIT_RE.search(compact):
+            return _clean_reason(compact)
+
+    return None
 
 
 def _b64_decode_loose(raw: str) -> bytes:
@@ -314,39 +428,15 @@ def _parse_uri_to_clash(uri: str) -> Optional[Dict[str, Any]]:
 
 def _decode_base64_uri_subscription(raw: str) -> List[Dict[str, Any]]:
     """Decode a base64 URI subscription body into Clash proxy dicts."""
-    decoded = _b64_decode_loose(raw).decode("utf-8", "replace")
-    out: List[Dict[str, Any]] = []
-    for line in decoded.splitlines():
-        line = line.strip()
-        if not line or "://" not in line:
-            continue
-        name_part = urllib.parse.unquote(line.split("#", 1)[1]) if "#" in line else ""
-        if _INFO_ENTRY_RE.search(name_part):
-            continue
-        proxy = _parse_uri_to_clash(line)
-        if proxy:
-            out.append(proxy)
-    return out
+    proxies, _, _ = _decode_base64_uri_entries(raw)
+    return proxies
 
 
 def parse_subscription_payload(raw: str) -> Tuple[List[Dict[str, Any]], str, int]:
     """Parse Clash YAML or Base64 URI list payload into `(proxies, fmt, filtered_info_count)`."""
     _raise_on_subscription_error(raw)
     if _looks_like_base64_uri_list(raw):
-        decoded = _b64_decode_loose(raw).decode("utf-8", "replace")
-        filtered_info = 0
-        proxies: List[Dict[str, Any]] = []
-        for line in decoded.splitlines():
-            line = line.strip()
-            if not line or "://" not in line:
-                continue
-            name_part = urllib.parse.unquote(line.split("#", 1)[1]) if "#" in line else ""
-            if _INFO_ENTRY_RE.search(name_part):
-                filtered_info += 1
-                continue
-            proxy = _parse_uri_to_clash(line)
-            if proxy:
-                proxies.append(proxy)
+        proxies, filtered_info, _ = _decode_base64_uri_entries(raw)
         return unbool_proxies(proxies), "base64_uri", filtered_info
 
     doc = yaml_safe_load(raw) or {}
@@ -356,7 +446,7 @@ def parse_subscription_payload(raw: str) -> Tuple[List[Dict[str, Any]], str, int
     filtered_info = 0
     kept: List[Dict[str, Any]] = []
     for proxy in raw_proxies:
-        if _INFO_ENTRY_RE.search(str(proxy.get("name") or "")):
+        if is_info_or_notice_proxy_name(str(proxy.get("name") or "")):
             filtered_info += 1
             continue
         kept.append(proxy)

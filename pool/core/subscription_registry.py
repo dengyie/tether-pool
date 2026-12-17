@@ -39,8 +39,9 @@ from core.subscription_parser import (
     JUNK_SERVERS,
     PERMANENT_HTTP,
     RATE_LIMITED_HTTP,
+    DeviceLimitedSubError,
     PermanentSubError,
-    RateLimitedSubError,
+    inspect_device_limit_payload,
     parse_subscription_payload,
     redact_secrets,
     region_of,
@@ -269,6 +270,84 @@ def _default_http_fetch(
         return int(exc.code), hdrs, snippet
 
 
+_PROBE_SUMMARY_KEYS = (
+    "ok",
+    "http_status",
+    "format",
+    "raw_count",
+    "valid_count",
+    "filtered_info_count",
+    "filtered_junk_count",
+    "protocols",
+    "regions",
+    "userinfo",
+    "device_limited",
+    "device_limit_reason",
+    "error",
+    "checked_at",
+)
+
+
+def _probe_summary_from_result(result: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Extract persisted `last_probe` summary fields from a preflight result dict."""
+    if not isinstance(result, dict):
+        return None
+    summary = {k: result.get(k) for k in _PROBE_SUMMARY_KEYS}
+    summary["device_limited"] = bool(result.get("device_limited"))
+    summary["device_limit_reason"] = result.get("device_limit_reason")
+    return summary
+
+
+def _classify_probe_failure(
+    probe_data: Dict[str, Any], *, now_ts: Optional[float] = None
+) -> Tuple[bool, bool]:
+    """Return ``(is_permanent_err, is_expired)`` for a probe result or summary dict."""
+    uinfo = probe_data.get("userinfo") if isinstance(probe_data.get("userinfo"), dict) else None
+    expire_ts = int((uinfo or {}).get("expire_ts") or 0)
+    check_now = float(now_ts if now_ts is not None else time.time())
+    is_expired = expire_ts > 0 and expire_ts < check_now
+    http_code = probe_data.get("http_status")
+    is_device_limited = bool(probe_data.get("device_limited"))
+    err_lower = str(probe_data.get("error") or "").lower()
+    is_permanent_err = (
+        (not probe_data.get("ok"))
+        and (not is_device_limited)
+        and (
+            http_code in PERMANENT_HTTP
+            or any(
+                tok in err_lower
+                for tok in ("token is error", "token error", "invalid token", "token expired")
+            )
+        )
+    )
+    return is_permanent_err, is_expired
+
+
+def _apply_probe_device_limit_meta(
+    rec_meta: Dict[str, Any],
+    probe_data: Optional[Dict[str, Any]],
+    *,
+    fallback_ts: Optional[str] = None,
+    now_ts: Optional[float] = None,
+) -> None:
+    """Persist or clear device-limit telemetry fields on a source metadata record."""
+    if not isinstance(probe_data, dict):
+        return
+    is_dl = bool(probe_data.get("device_limited"))
+    is_permanent_err, is_expired = _classify_probe_failure(probe_data, now_ts=now_ts)
+    if is_dl:
+        rec_meta["device_limited"] = True
+        rec_meta["device_limit_reason"] = str(probe_data.get("device_limit_reason") or "")[:200]
+        rec_meta["last_device_limit_at"] = (
+            probe_data.get("checked_at") or fallback_ts or _utc_now_iso()
+        )
+    elif (probe_data.get("ok") and int(probe_data.get("valid_count") or 0) > 0) or (
+        is_permanent_err or is_expired
+    ):
+        rec_meta["device_limited"] = False
+        rec_meta["device_limit_reason"] = ""
+
+
 def preflight_subscription(
     url: str,
     *,
@@ -303,6 +382,8 @@ def preflight_subscription(
         "regions": {},
         "sample_names": [],
         "userinfo": None,
+        "device_limited": False,
+        "device_limit_reason": None,
         "error": None,
         "checked_at": _utc_now_iso(),
     }
@@ -325,7 +406,14 @@ def preflight_subscription(
     base_result["userinfo"] = parse_subscription_userinfo(norm_headers.get("subscription-userinfo"))
 
     if status in PERMANENT_HTTP or status >= 400:
+        raw_err_text = (raw_bytes or b"").decode("utf-8", "replace")
         detail = redact_secrets((raw_bytes or b"")[:180].decode("utf-8", "replace").strip())
+        notice = inspect_device_limit_payload(raw_err_text) or inspect_device_limit_payload(detail)
+        if notice:
+            base_result["device_limited"] = True
+            base_result["device_limit_reason"] = notice
+            base_result["error"] = f"Device limit exceeded (retained for scheduled retry): {notice}"
+            return base_result
         if status in RATE_LIMITED_HTTP:
             base_result["error"] = f"Upstream rate limited (HTTP {status})"
         else:
@@ -339,7 +427,19 @@ def preflight_subscription(
 
     try:
         proxies, fmt, filtered_info = parse_subscription_payload(text)
+    except DeviceLimitedSubError as exc:
+        notice = redact_secrets(str(exc))[:200]
+        base_result["device_limited"] = True
+        base_result["device_limit_reason"] = notice
+        base_result["error"] = f"Device limit exceeded (retained for scheduled retry): {notice}"
+        return base_result
     except PermanentSubError as exc:
+        notice = inspect_device_limit_payload(text)
+        if notice:
+            base_result["device_limited"] = True
+            base_result["device_limit_reason"] = notice
+            base_result["error"] = f"Device limit exceeded (retained for scheduled retry): {notice}"
+            return base_result
         base_result["error"] = redact_secrets(str(exc))
         return base_result
     except Exception as exc:
@@ -370,6 +470,18 @@ def preflight_subscription(
         if len(samples) < 8:
             samples.append(name)
 
+    device_limited = False
+    device_limit_reason: Optional[str] = None
+    error_msg: Optional[str] = None
+    if valid_count == 0:
+        notice = inspect_device_limit_payload(text)
+        if notice:
+            device_limited = True
+            device_limit_reason = notice
+            error_msg = f"Device limit exceeded (retained for scheduled retry): {notice}"
+        else:
+            error_msg = "No usable proxy nodes parsed from payload"
+
     base_result.update({
         "ok": valid_count > 0,
         "format": fmt,
@@ -380,7 +492,9 @@ def preflight_subscription(
         "protocols": dict(sorted(protocols.items())),
         "regions": dict(sorted(regions.items(), key=lambda kv: (-kv[1], kv[0]))),
         "sample_names": samples,
-        "error": None if valid_count > 0 else "No usable proxy nodes parsed from payload",
+        "device_limited": device_limited,
+        "device_limit_reason": device_limit_reason,
+        "error": error_msg,
     })
     return base_result
 
@@ -726,11 +840,31 @@ class SubscriptionRegistry:
             avg_lat = round(live["lat_sum"] / live["lat_cnt"], 1) if live["lat_cnt"] > 0 else None
             last_probe = m_rec.get("last_probe") if isinstance(m_rec.get("last_probe"), dict) else None
 
+            if "device_limited" in m_rec:
+                device_limited = bool(m_rec.get("device_limited"))
+            else:
+                device_limited = bool(last_probe and last_probe.get("device_limited"))
+            if device_limited:
+                raw_reason = m_rec.get("device_limit_reason")
+                if not raw_reason and last_probe:
+                    raw_reason = last_probe.get("device_limit_reason")
+                device_limit_reason = str(raw_reason)[:200] if raw_reason else None
+            else:
+                device_limit_reason = None
+            last_device_limit_at = m_rec.get("last_device_limit_at")
+            if last_device_limit_at is None and last_probe and last_probe.get("device_limited"):
+                last_device_limit_at = last_probe.get("checked_at")
+
             zero_healthy_streak = int(m_rec.get("zero_healthy_streak") or 0)
             enabled = bool(env_rec.get("enabled", True))
             if enabled:
                 enabled_count += 1
-                if fail_streak > 0 or zero_healthy_streak >= 3 or (last_probe and last_probe.get("ok") is False):
+                if (
+                    fail_streak > 0
+                    or zero_healthy_streak >= 3
+                    or device_limited
+                    or (last_probe and last_probe.get("ok") is False)
+                ):
                     warning_count += 1
             else:
                 disabled_count += 1
@@ -750,6 +884,9 @@ class SubscriptionRegistry:
                 "fail_streak": fail_streak,
                 "zero_healthy_streak": zero_healthy_streak,
                 "last_healthy_at": m_rec.get("last_healthy_at"),
+                "device_limited": device_limited,
+                "device_limit_reason": device_limit_reason,
+                "last_device_limit_at": last_device_limit_at,
                 "slot_count": int(slot_counts.get(slot, 0)),
                 "live_nodes": {
                     "total": live["total"],
@@ -860,24 +997,20 @@ class SubscriptionRegistry:
                 enabled=bool(enabled),
             )
             now_iso = _utc_now_iso()
-            probe_summary = None
-            if isinstance(preflight_result, dict):
-                probe_summary = {
-                    k: preflight_result.get(k)
-                    for k in (
-                        "ok", "http_status", "format", "raw_count", "valid_count",
-                        "filtered_info_count", "filtered_junk_count",
-                        "protocols", "regions", "userinfo", "error", "checked_at",
-                    )
-                }
-            sources_meta[str(next_slot)] = {
+            probe_summary = _probe_summary_from_result(preflight_result)
+            rec_meta = {
                 "label": cleaned_label or f"SUB{next_slot}",
                 "notes": cleaned_notes,
                 "region_override": cleaned_region,
+                "device_limited": False,
+                "device_limit_reason": "",
+                "last_device_limit_at": None,
                 "last_probe": probe_summary,
                 "created_at": now_iso,
                 "updated_at": now_iso,
             }
+            _apply_probe_device_limit_meta(rec_meta, probe_summary, fallback_ts=now_iso)
+            sources_meta[str(next_slot)] = rec_meta
             self._write_meta(meta)
 
         listed = self.list_sources(storage)
@@ -928,6 +1061,10 @@ class SubscriptionRegistry:
             if url_rotated:
                 self._clear_fail_count(int(slot))
                 rec_meta["zero_healthy_streak"] = 0
+                rec_meta["device_limited"] = False
+                rec_meta["device_limit_reason"] = ""
+                rec_meta.pop("last_probe", None)
+                rec_meta.pop("last_device_limit_at", None)
                 rec_meta["created_at"] = _utc_now_iso()
             if label is not None:
                 rec_meta["label"] = str(label).strip()[:64] or f"SUB{slot}"
@@ -939,6 +1076,7 @@ class SubscriptionRegistry:
                 rec_meta["region_override"] = self._sanitize_region_override(region_override)
             if last_probe is not None:
                 rec_meta["last_probe"] = last_probe
+                _apply_probe_device_limit_meta(rec_meta, last_probe)
             rec_meta["updated_at"] = _utc_now_iso()
             sources_meta[str(slot)] = rec_meta
             self._write_meta(meta)
@@ -967,14 +1105,7 @@ class SubscriptionRegistry:
         result = preflight_subscription(raw_url, resolve_dns=resolve_dns, fetcher=fetcher)
         # Never treat own slot as duplicate.
         result["duplicate_of"] = None
-        probe_summary = {
-            k: result.get(k)
-            for k in (
-                "ok", "http_status", "format", "raw_count", "valid_count",
-                "filtered_info_count", "filtered_junk_count",
-                "protocols", "regions", "userinfo", "error", "checked_at",
-            )
-        }
+        probe_summary = _probe_summary_from_result(result)
         updated = self.update_source(storage, int(slot), last_probe=probe_summary)
         return updated, result
 
@@ -1066,6 +1197,8 @@ class SubscriptionRegistry:
                     "regions": {},
                     "sample_names": [],
                     "userinfo": None,
+                    "device_limited": False,
+                    "device_limit_reason": None,
                     "error": redact_secrets(str(exc)),
                     "checked_at": _utc_now_iso(),
                 }
@@ -1080,6 +1213,7 @@ class SubscriptionRegistry:
         check_now = float(now_ts if now_ts is not None else time.time())
         expired_slots: List[int] = []
         dead_slots: List[int] = []
+        device_limited_slots: List[int] = []
         auto_disabled_slots: List[int] = []
         results: List[Dict[str, Any]] = []
         ok_count = 0
@@ -1091,15 +1225,11 @@ class SubscriptionRegistry:
             _, latest_entries = self._parse_env_state()
 
             for slot_id, rec_entry, slot_label, res in probed_items:
-                uinfo = res.get("userinfo") if isinstance(res.get("userinfo"), dict) else None
-                expire_ts = int((uinfo or {}).get("expire_ts") or 0)
-                is_expired = expire_ts > 0 and expire_ts < check_now
                 http_code = res.get("http_status")
-                err_lower = str(res.get("error") or "").lower()
-                is_permanent_err = (not res.get("ok")) and (
-                    http_code in PERMANENT_HTTP
-                    or any(tok in err_lower for tok in ("token is error", "token error", "invalid token", "token expired"))
-                )
+                is_device_limited = bool(res.get("device_limited"))
+                is_permanent_err, is_expired = _classify_probe_failure(res, now_ts=check_now)
+                if is_device_limited:
+                    device_limited_slots.append(slot_id)
                 if is_expired:
                     expired_slots.append(slot_id)
                 if is_permanent_err:
@@ -1110,14 +1240,7 @@ class SubscriptionRegistry:
                 else:
                     failed_count += 1
 
-                probe_summary = {
-                    k: res.get(k)
-                    for k in (
-                        "ok", "http_status", "format", "raw_count", "valid_count",
-                        "filtered_info_count", "filtered_junk_count",
-                        "protocols", "regions", "userinfo", "error", "checked_at",
-                    )
-                }
+                probe_summary = _probe_summary_from_result(res) or {}
                 if is_expired and not probe_summary.get("error"):
                     probe_summary["error"] = "Subscription plan expired"
                     probe_summary["ok"] = False
@@ -1126,6 +1249,12 @@ class SubscriptionRegistry:
                 rec_meta.setdefault("label", slot_label)
                 rec_meta["updated_at"] = _utc_now_iso()
                 rec_meta["last_probe"] = probe_summary
+                _apply_probe_device_limit_meta(
+                    rec_meta,
+                    probe_summary,
+                    fallback_ts=rec_meta["updated_at"],
+                    now_ts=check_now,
+                )
                 sources_meta[str(slot_id)] = rec_meta
 
                 auto_disabled = False
@@ -1149,6 +1278,8 @@ class SubscriptionRegistry:
                     "ok": bool(res.get("ok")) and not is_expired,
                     "http_status": http_code,
                     "valid_count": int(res.get("valid_count") or 0),
+                    "device_limited": is_device_limited,
+                    "device_limit_reason": res.get("device_limit_reason"),
                     "expired": is_expired,
                     "permanent_dead": is_permanent_err,
                     "auto_disabled": auto_disabled,
@@ -1163,6 +1294,7 @@ class SubscriptionRegistry:
             "probed": len(probed_items),
             "ok_count": ok_count,
             "failed_count": failed_count,
+            "device_limited_slots": sorted(set(device_limited_slots)),
             "expired_slots": sorted(set(expired_slots)),
             "dead_slots": sorted(set(dead_slots)),
             "auto_disabled_slots": sorted(set(auto_disabled_slots)),
@@ -1238,6 +1370,7 @@ class SubscriptionRegistry:
 
             qualifying: List[Tuple[Tuple[bool, int, int, bool, int], Dict[str, Any]]] = []
             skipped_too_new: List[int] = []
+            skipped_device_limited: List[int] = []
 
             for src in enabled_sources:
                 slot = int(src["slot"])
@@ -1247,6 +1380,7 @@ class SubscriptionRegistry:
                 live_total = int(live_nodes.get("total") or 0)
                 healthy_nodes = int(live_nodes.get("healthy") or 0)
                 last_probe = src.get("last_probe") if isinstance(src.get("last_probe"), dict) else None
+                is_device_limited = bool(src.get("device_limited"))
 
                 reasons: List[str] = []
                 is_permanent_dead = False
@@ -1262,7 +1396,7 @@ class SubscriptionRegistry:
 
                 if include_permanent_dead and last_probe is not None:
                     http_status = last_probe.get("http_status")
-                    if http_status in PERMANENT_HTTP:
+                    if http_status in PERMANENT_HTTP and not is_device_limited:
                         is_permanent_dead = True
                         reasons.append(f"permanent_http_{http_status}")
 
@@ -1274,6 +1408,10 @@ class SubscriptionRegistry:
                         reasons.append("plan_expired")
 
                 if not reasons:
+                    continue
+
+                if is_device_limited and not is_permanent_dead and not is_expired:
+                    skipped_device_limited.append(slot)
                     continue
 
                 if int(min_age_hours) > 0:
@@ -1374,6 +1512,7 @@ class SubscriptionRegistry:
             "disabled_slots": disabled_slots,
             "would_disable_slots": would_disable_slots,
             "skipped_too_new": skipped_too_new,
+            "skipped_device_limited": skipped_device_limited,
             "skipped_guardrail": skipped_guardrail,
             "candidates": candidates,
             "remaining_enabled": remaining_enabled,

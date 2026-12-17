@@ -53,6 +53,7 @@ from core.subscription_parser import (
     JUNK_SERVERS,
     PERMANENT_HTTP,
     RATE_LIMITED_HTTP,
+    DeviceLimitedSubError,
     PermanentSubError,
     RateLimitedSubError,
     _CN_REGION,
@@ -67,6 +68,8 @@ from core.subscription_parser import (
     _parse_ss_uri,
     _parse_uri_to_clash,
     _raise_on_subscription_error,
+    inspect_device_limit_payload,
+    parse_subscription_payload,
     redact_secrets,
     region_of,
 )
@@ -276,10 +279,16 @@ def _atomic_write_json_0600(target, payload):
         raise
 
 
-def update_meta_after_refresh(alive_counts, *, meta_path=None, now_iso=None):
-    """Persist per-slot alive counts and zero_healthy_streak under .sub_registry.lock."""
+def update_meta_after_refresh(
+    alive_counts, *, device_limited_slots=None, meta_path=None, now_iso=None
+):
+    """Persist per-slot alive counts, device-limit state, and zero_healthy_streak under .sub_registry.lock."""
     target = _resolve_meta_path(meta_path)
     ts = now_iso or datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    dl_slots = {
+        int(k): redact_secrets(str(v or ""))[:200]
+        for k, v in (device_limited_slots or {}).items()
+    }
     with _sub_registry_lock(meta_path):
         try:
             raw = json.loads(target.read_text(encoding="utf-8"))
@@ -296,17 +305,29 @@ def update_meta_after_refresh(alive_counts, *, meta_path=None, now_iso=None):
             meta = {"version": 1, "sources": {}}
 
         sources_meta = meta["sources"]
-        for slot, count in sorted(alive_counts.items()):
-            key = str(int(slot))
+        all_slots = sorted({int(s) for s in alive_counts} | set(dl_slots))
+        for slot in all_slots:
+            key = str(slot)
             rec = dict(sources_meta.get(key) or {})
-            rec.setdefault("label", f"SUB{int(slot)}")
-            alive_n = max(0, int(count))
+            rec.setdefault("label", f"SUB{slot}")
+            alive_n = max(0, int(alive_counts.get(slot, 0)))
             rec["last_alive_count"] = alive_n
-            if alive_n == 0:
+            if slot in dl_slots:
+                rec["device_limited"] = True
+                rec["device_limit_reason"] = dl_slots[slot]
+                rec["last_device_limit_at"] = ts
+            elif alive_n == 0:
                 rec["zero_healthy_streak"] = int(rec.get("zero_healthy_streak") or 0) + 1
             else:
                 rec["zero_healthy_streak"] = 0
                 rec["last_healthy_at"] = ts
+                rec["device_limited"] = False
+                rec["device_limit_reason"] = ""
+                if isinstance(rec.get("last_probe"), dict) and rec["last_probe"].get("device_limited"):
+                    lp = dict(rec["last_probe"])
+                    lp["device_limited"] = False
+                    lp["device_limit_reason"] = None
+                    rec["last_probe"] = lp
             rec["updated_at"] = ts
             sources_meta[key] = rec
 
@@ -314,9 +335,9 @@ def update_meta_after_refresh(alive_counts, *, meta_path=None, now_iso=None):
         return meta
 
 
-def _best_effort_update_meta(alive_counts):
+def _best_effort_update_meta(alive_counts, *, device_limited_slots=None):
     try:
-        update_meta_after_refresh(alive_counts)
+        update_meta_after_refresh(alive_counts, device_limited_slots=device_limited_slots)
     except Exception as meta_err:
         print(f"[SUB_META_WARN] failed updating sub_sources_meta: {redact_secrets(meta_err)}", file=sys.stderr)
 
@@ -630,13 +651,26 @@ def _unbool_proxies(proxies):
     return unbool_proxies(proxies)
 
 
+def _safe_port(val):
+    try:
+        return int(val or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 def _classify_http_error(e):
     """HTTPError -> (异常实例, 剩余重试次数)。分类是唯一的, fetch 只按它循环。"""
+    raw_detail = ""
     detail = ""
     try:
-        detail = redact_secrets(e.read()[:200].decode("utf-8", "replace").strip())
+        raw_detail = e.read()[:512].decode("utf-8", "replace")
+        detail = redact_secrets(raw_detail[:200].strip())
     except Exception:
         pass
+    notice = inspect_device_limit_payload(raw_detail) or inspect_device_limit_payload(detail)
+    if notice:
+        msg_part = detail or notice
+        return DeviceLimitedSubError(f"HTTP {e.code} {msg_part}".strip()), 0
     if e.code in PERMANENT_HTTP:
         return PermanentSubError(f"HTTP {e.code} {detail}".strip()), 0
     if e.code in RATE_LIMITED_HTTP:
@@ -664,27 +698,27 @@ def fetch_and_parse(url):
         try:
             req = urllib.request.Request(url, headers=clash_subscription_headers())
             raw = urllib.request.urlopen(req, timeout=30).read().decode("utf-8", "replace")
-            _raise_on_subscription_error(raw)
-            # 2026-11-23 SUB11/12: 机场按 UA 也可能返回 Base64 URI 列表 (实测
-            # clash-verge UA 仍给 base64) —— yaml 解析前先嗅探, URI 格式走专用
-            # 解析器 (trojan/hysteria2/vless -> Clash proxies)。
-            if _looks_like_base64_uri_list(raw):
-                return _unbool_proxies(_decode_base64_uri_subscription(raw))
-            d = yaml_safe_load(raw) or {}
-            # 2026-12-09 SUB35 实证: YAML 订阅同样会塞信息行 (剩余流量/套餐到期/
-            # 重置剩余/每次连接先刷新…), 且常伪装成真实 server:port 节点 —— 此前
-            # 只有 base64 URI 路径过滤 (_INFO_ENTRY_RE), YAML 路径漏网, 会入池成
-            # sN-剩余流量：… 这类垃圾节点。与 base64 路径对齐, 按名字剔除。
-            return _unbool_proxies([
-                p for p in (d.get("proxies") or [])
-                if isinstance(p, dict)
-                and not _INFO_ENTRY_RE.search(str(p.get("name") or ""))])
+            # 2026-11-23 SUB11/12 & 2026-12-09 SUB35: 统一复用 parse_subscription_payload
+            # (包含 JSON/文本错误校验、Base64 URI 嗅探解码、YAML 解析及 info/notice 名称过滤)
+            parsed, _, _ = parse_subscription_payload(raw)
+            has_usable = any(
+                str(p.get("name") or "").strip()
+                and str(p.get("server") or "").strip()
+                and str(p.get("server") or "").strip() not in JUNK_SERVERS
+                and _safe_port(p.get("port")) > 1
+                for p in parsed
+            )
+            if not has_usable:
+                notice = inspect_device_limit_payload(raw)
+                if notice:
+                    raise DeviceLimitedSubError(notice)
+            return parsed
         except urllib.error.HTTPError as e:
             err, retries = _classify_http_error(e)
             if retries == 0:
                 raise err from e
             remaining = min(remaining, retries)
-        except PermanentSubError:
+        except (PermanentSubError, DeviceLimitedSubError):
             raise
         except Exception as e:
             err = e
@@ -950,6 +984,8 @@ def main(argv=None):
         proxies, seen_names, seen_up, ok_any, dropped = [], set(), set(), False, 0
         fail_ops = {}
         candidate_disabled_slots = set()
+        device_limited_slots = {}
+        non_device_limit_failures = set()
         for src_idx, url in sources:
             try:
                 got = fetch_and_parse(url)
@@ -959,7 +995,20 @@ def main(argv=None):
                     print(f"[SUB_SOURCE_REVIVED] SUB{src_idx}: 重新可用, 失效计数清零",
                           file=sys.stderr)
                 print(f"SUB{src_idx}: fetched {len(got)} proxies")
+            except DeviceLimitedSubError as e:
+                reason = redact_secrets(str(e))[:200]
+                carried = [dict(p) for p in old_sub if str(p.get("name", "")).startswith(f"s{src_idx}-")]
+                got = carried
+                fail_ops[str(src_idx)] = ("clear", url)
+                src_fails.pop(str(src_idx), None)
+                device_limited_slots[src_idx] = reason
+                print(
+                    f"[SUB_SOURCE_DEVICE_LIMIT] SUB{src_idx}: {reason}; "
+                    f"retained for scheduled retry (carrying {len(carried)} previous nodes)",
+                    file=sys.stderr,
+                )
             except (PermanentSubError, RateLimitedSubError) as e:
+                non_device_limit_failures.add(src_idx)
                 carried = [dict(p) for p in old_sub if str(p.get("name", "")).startswith(f"s{src_idx}-")]
                 got, msg = apply_source_failure(src_fails, src_idx, e, carried, DEATH_AFTER)
                 print(msg, file=sys.stderr)
@@ -968,6 +1017,7 @@ def main(argv=None):
                     if int(src_fails.get(str(src_idx), 0)) >= DEATH_AFTER:
                         candidate_disabled_slots.add(src_idx)
             except Exception as e:
+                non_device_limit_failures.add(src_idx)
                 # 单源失败不中止: 沿用该源上一轮条目, 其余源照常刷新
                 got = [dict(p) for p in old_sub if str(p.get("name", "")).startswith(f"s{src_idx}-")]
                 print(f"[SUB_SOURCE_FAIL] SUB{src_idx}: {redact_secrets(e)}; "
@@ -1020,6 +1070,27 @@ def main(argv=None):
 
         run_summary["proxies_merged"] = len(proxies)
         targeted_slot_ids = {s for s, _ in sources} if target_slots is not None else set()
+        targeted_device_limit_only = bool(
+            target_slots is not None
+            and device_limited_slots
+            and set(device_limited_slots.keys()) == targeted_slot_ids
+            and not non_device_limit_failures
+            and (not proxies or not ok_any)
+        )
+        if targeted_device_limit_only:
+            _best_effort_update_meta(
+                {s: 0 for s in device_limited_slots},
+                device_limited_slots=device_limited_slots,
+            )
+            run_summary["zero_alive_slots"] = sorted(device_limited_slots)
+            run_rc = 0
+            print(
+                "[SUB_REFRESH_DEVICE_LIMIT_WAIT] targeted slot(s) %s retained due to device limit"
+                % ",".join(str(s) for s in sorted(device_limited_slots)),
+                file=sys.stderr,
+            )
+            return 0
+
         retire_disabled_only = bool(
             target_slots is not None
             and disabled_slots_now
@@ -1032,12 +1103,18 @@ def main(argv=None):
         else:
             if not ok_any:
                 if target_slots is not None:
-                    _best_effort_update_meta({s: 0 for s, _ in sources})
+                    _best_effort_update_meta(
+                        {s: 0 for s, _ in sources},
+                        device_limited_slots=device_limited_slots,
+                    )
                 print("[SUB_REFRESH_FAIL] all sources failed, keep current state", file=sys.stderr)
                 return 1
             if not proxies:
                 if target_slots is not None:
-                    _best_effort_update_meta({s: 0 for s, _ in sources})
+                    _best_effort_update_meta(
+                        {s: 0 for s, _ in sources},
+                        device_limited_slots=device_limited_slots,
+                    )
                 print("[SUB_REFRESH_FAIL] no usable proxies from any source, keep current state",
                       file=sys.stderr)
                 return 1
@@ -1050,7 +1127,10 @@ def main(argv=None):
             # 主探活 0 活 = 探活机制本身故障, 本轮立即放弃, 保持现状。
             if not alive:
                 if target_slots is not None:
-                    _best_effort_update_meta({s: 0 for s, _ in sources})
+                    _best_effort_update_meta(
+                        {s: 0 for s, _ in sources},
+                        device_limited_slots=device_limited_slots,
+                    )
                 print("[SUB_REFRESH_FAIL] probe_via_listeners returned empty "
                       "(probe config invalid or all dead), keep current state", file=sys.stderr)
                 return 1
@@ -1087,7 +1167,10 @@ def main(argv=None):
             min_alive = 1 if target_slots is not None else 5
             if len(alive) < min_alive:
                 if target_slots is not None:
-                    _best_effort_update_meta({s: 0 for s, _ in sources})
+                    _best_effort_update_meta(
+                        {s: 0 for s, _ in sources},
+                        device_limited_slots=device_limited_slots,
+                    )
                 print("[SUB_REFRESH_FAIL] alive too few, keep current state", file=sys.stderr)
                 return 1
         import time as _t_lock        # 2026-12-05 临界区收缩: 抓取 + 探活(1300+ listener, 单轮 10~20min)已在
@@ -1192,7 +1275,10 @@ def main(argv=None):
                 or len(preserved_slot_entries) != len(slot_state["slots"])
             )
             if not had_stale:
-                _best_effort_update_meta({s: 0 for s, _ in sources})
+                _best_effort_update_meta(
+                    {s: 0 for s, _ in sources},
+                    device_limited_slots=device_limited_slots,
+                )
                 print(
                     "[SUB_REFRESH_FAIL] targeted slot(s) permanently disabled and no stale nodes remain",
                     file=sys.stderr,
@@ -1383,7 +1469,7 @@ def main(argv=None):
             sid = _proxy_slot_id(p.get("name"))
             if sid is not None and sid in alive_counts:
                 alive_counts[sid] += 1
-        _best_effort_update_meta(alive_counts)
+        _best_effort_update_meta(alive_counts, device_limited_slots=device_limited_slots)
 
         # 到这里 CFG/NODES/runtime/slots 与 dangling DB 清理均已提交；后续只做
         # best-effort 日志/临时文件清理，不能因清理失败把已提交部署误判成可回滚事务。
