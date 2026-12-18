@@ -104,7 +104,7 @@ DB = Path("/opt/ip-pool/data/ip_pool.db")
 LOCK = Path("/tmp/sub_pool_refresh.lock")
 BACKUP_DIR = Path("/opt/ip-pool/config/backups")
 BASE_PORT = 25947
-MAX_PORT = 26999          # 25947-27000 为 huawei-bridge 空闲连续段 (2026-11-22 扩容 499→1053 slots);
+MAX_PORT = 28999          # 25947-28999 = 3053 slots; leaves 29000-29700 buffer before teleapisub 29701-30699;
                           # 25501-25946 被本桥 skyward(35)/teleapisub(246) listener 占用, sub 段必须跳过
 PROBE_POOL = 61001
 KEEP_BACKUPS = 7
@@ -815,6 +815,16 @@ def deploy_region(name):
     return override or region_of(name)
 
 
+def classify_node_kind(name: str) -> str:
+    """Classify vendor proxy display name into residential / datacenter / ''."""
+    s = str(name or "")
+    if "商宽" in s or "家宽" in s:
+        return "residential"
+    if "机房" in s:
+        return "datacenter"
+    return ""
+
+
 def override_cc_disagrees(src, ccs, min_agree=OVERRIDE_CC_MIN_AGREE):
     """源级重标的实测校验: 实测 cc 与白名单吻合率 < min_agree 时返回 True。
 
@@ -1325,7 +1335,7 @@ def main(argv=None):
                                   "port": slot["port"], "listen": "127.0.0.1", "proxy": p["name"], "udp": False})
             src_tag = p["name"].split("-", 1)[0]
             reg = track_override(p["name"], _cc, p.get("type", "http"), geo_fixed, cc_by_src)
-            kind = "residential" if "商宽" in p["name"] else ("datacenter" if "机房" in p["name"] else "")
+            kind = classify_node_kind(p["name"])
             tags = ["clash", "bridge", "sub", src_tag, str(p.get("type", "http"))]
             if kind: tags.append(kind)
             if reg == "us-west" and kind == "residential": tags.append("us-residential")

@@ -584,5 +584,22 @@ def test_load_slot_state_tolerates_corruption(tmp_path):
 
 def test_slot_ledger_saved_only_after_verified_deploy():
     """台账先落盘会让失败回滚轮把端口/序号写歪 —— 必须排在 listeners 验证之后。"""
-    src = (Path(__file__).resolve().parent.parent / "scripts" / "sub_pool_refresh.py").read_text()
+    src = (Path(__file__).resolve().parent.parent / "scripts" / "sub_pool_refresh.py").read_text(encoding="utf-8")
     assert src.index("wait_for_listeners(_ports") < src.index("save_slot_state({\"version\": 1")
+
+
+def test_sub_slot_capacity_expanded_to_3053_and_leaves_buffer():
+    assert spr.BASE_PORT == 25947
+    assert spr.MAX_PORT == 28999
+    assert spr.MAX_PORT - spr.BASE_PORT + 1 == 3053
+
+
+@pytest.mark.parametrize("name,expected", [
+    ("s1-HK_11【商宽】", "residential"),
+    ("s52-台湾-03【家宽】", "residential"),
+    ("s1-US_01【机房】", "datacenter"),
+    ("s52-🇮🇹 025", ""),
+    ("", ""),
+])
+def test_classify_node_kind(name, expected):
+    assert spr.classify_node_kind(name) == expected
