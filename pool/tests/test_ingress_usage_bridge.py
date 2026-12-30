@@ -76,10 +76,11 @@ def test_api_auth_backbone_nodes_read_only_least_privilege(monkeypatch, storage)
     r_scoped = client.get("/v1/nodes?service=backbone", headers=h_bb)
     assert r_scoped.status_code == 200
 
-    # Auth middleware permits HEAD for backbone (FastAPI route only implements GET -> 405, not 401)
+    # Auth middleware permits HEAD for backbone (older FastAPI returns 405;
+    # Starlette 1.11+/FastAPI 0.170+ auto-serves HEAD on GET routes -> 200).
     r_head = client.head("/v1/nodes", headers=h_bb)
     assert r_head.status_code != 401
-    assert r_head.status_code == 405
+    assert r_head.status_code in (200, 405)
     assert client.head("/v1/nodes", headers=h_other).status_code == 401
 
     # backbone token: writes, subpaths, conflicting service scope, and admin routes denied

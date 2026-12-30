@@ -90,6 +90,7 @@ def test_refresh_common_restart_services_supervisor_and_systemd(monkeypatch):
     ]
 
     monkeypatch.setattr(os.path, "isdir", lambda p: True)
+    monkeypatch.setattr(os.path, "exists", lambda p: True)
     refresh_common.restart_services()
     assert calls[-1] == [
         "systemctl",
