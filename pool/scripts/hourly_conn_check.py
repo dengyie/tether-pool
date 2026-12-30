@@ -30,9 +30,16 @@ RESTART_LOCK = "/tmp/hourly_conn_restart.lock"
 LISTENER_LEVEL = ("connectionrefused", "timeout", "handshake", "oserror", "connectionreset")
 POOL_SERVICE = {}  # Phase 2: 动态池统一收归 ip-pool-dynamic-sub-bridge
 # 2026-11-28: tebi 容器 (PID1 非 systemd) 无 systemctl/ss —— 统一走
-# refresh_common.restart_services (supervisorctl), 且容器内无独立 pigeonw-bridge
-# 进程 (slots 由 huawei-bridge 承载), pigeonw 重启同样落在三程序组。
-_IN_CONTAINER = not os.path.isdir("/run/systemd/system")
+# supervisorctl; 2026-12-30: systemd 宿主机若未安装对应 .service 文件
+# (如 qclaw2-lh 上由 supervisor 托管) 同样走 supervisorctl。
+def _is_systemd_unit(unit: str) -> bool:
+    return (
+        os.path.isdir("/run/systemd/system")
+        and os.path.exists(f"/etc/systemd/system/{unit}.service")
+    )
+
+
+_IN_CONTAINER = not _is_systemd_unit("ip-pool-core")
 DEFAULT_BRIDGE = "ip-pool-dynamic-sub-bridge"
 SAMPLES_PER_POOL = 5        # 每池抽样数; api 内部探活已 4min 全覆盖, 这里求独立验证
 GATEWAY_N = 3
@@ -366,7 +373,7 @@ def main():
                     # 容器无独立 pigeonw-bridge 程序 (slots 由 huawei-bridge 承载),
                     # 归一到承载程序。
                     unit = service
-                    if _IN_CONTAINER:
+                    if _IN_CONTAINER or not _is_systemd_unit(unit):
                         if unit in ("pigeonw-bridge", "ip-pool-huawei-bridge"):
                             unit = DEFAULT_BRIDGE
                         subprocess.run(["supervisorctl", "restart", unit],

@@ -6,7 +6,13 @@ set -u
 
 SECRETS_FILE="${IP_POOL_SECRETS_FILE:-/etc/ip-pool-secrets.env}"
 REPO_DIR="${IP_POOL_DIR:-/opt/ip-pool}"
-PYTHON_BIN="${IP_POOL_PYTHON:-/usr/bin/python3}"
+if [ -n "${IP_POOL_PYTHON:-}" ]; then
+  PYTHON_BIN="$IP_POOL_PYTHON"
+elif [ -x "${REPO_DIR}/.venv/bin/python3" ]; then
+  PYTHON_BIN="${REPO_DIR}/.venv/bin/python3"
+else
+  PYTHON_BIN="/usr/bin/python3"
+fi
 LOG_DIR="${IP_POOL_REFRESH_LOG_DIR:-/var/log}"
 
 cd "$REPO_DIR" || exit 1

@@ -82,3 +82,41 @@ def test_sub_url_reads_env_or_exits(capsys, monkeypatch):
         pass
     err = capsys.readouterr().err
     assert "[TAG]" in err and "/etc/ip-pool-secrets.env" in err
+
+
+def test_is_systemd_unit_requires_both_systemd_and_unit_file(monkeypatch):
+    import scripts.refresh_common as rc
+
+    # 1. Container (no /run/systemd/system) -> supervisor
+    monkeypatch.setattr(rc.os.path, "isdir", lambda p: False)
+    monkeypatch.setattr(rc.os.path, "exists", lambda p: True)
+    assert rc._is_systemd_unit("ip-pool-core") is False
+
+    # 2. systemd VM where ip-pool-* is managed by supervisor (no .service file) -> supervisor
+    monkeypatch.setattr(rc.os.path, "isdir", lambda p: p == "/run/systemd/system")
+    monkeypatch.setattr(rc.os.path, "exists", lambda p: False)
+    assert rc._is_systemd_unit("ip-pool-core") is False
+
+    # 3. Real systemd host with installed unit -> systemctl
+    monkeypatch.setattr(rc.os.path, "exists", lambda p: p == "/etc/systemd/system/ip-pool-core.service")
+    assert rc._is_systemd_unit("ip-pool-core") is True
+    assert rc._is_systemd_unit("ip-pool-dynamic-sub-bridge") is False
+
+
+def test_restart_services_uses_supervisor_when_unit_missing(monkeypatch):
+    import subprocess
+    import scripts.refresh_common as rc
+
+    calls = []
+    monkeypatch.setattr(rc, "_is_systemd_unit", lambda unit: False)
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: calls.append(cmd))
+
+    rc.restart_services()
+    rc.restart_bridge_only()
+    rc._restart_core_only()
+
+    assert calls == [
+        ["supervisorctl", "restart", rc.DYNAMIC_BRIDGE_UNIT, rc.CORE_UNIT],
+        ["supervisorctl", "restart", rc.DYNAMIC_BRIDGE_UNIT],
+        ["supervisorctl", "restart", rc.CORE_UNIT],
+    ]

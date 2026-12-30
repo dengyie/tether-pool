@@ -116,12 +116,25 @@ STATIC_BRIDGE_UNIT = "ip-pool-static-standalone-bridge"
 CORE_UNIT = "ip-pool-core"
 
 
+def _is_systemd_unit(unit: str) -> bool:
+    """Return True only when host uses systemd AND the unit file is installed.
+
+    Prevents systemd-booted VMs whose ip-pool-* units are managed by supervisor
+    (e.g. qclaw2-lh) from invoking `systemctl restart <missing>.service`.
+    """
+    return (
+        os.path.isdir("/run/systemd/system")
+        and os.path.exists(f"/etc/systemd/system/{unit}.service")
+    )
+
+
 def restart_services():
     """2026-11-28 P0: 容器 (tebi, PID1 非 systemd) 无 systemctl/ss —— 硬编码
-    调用让 04:30 刷新链自迁移起每轮 FAIL 在部署验证段。容器走 supervisorctl,
-    有 systemd 的主机走 systemctl。Phase 2 收敛为 dynamic-sub-bridge + core。"""
+    调用让 04:30 刷新链自迁移起每轮 FAIL 在部署验证段。容器及 supervisor
+    托管的 VM 走 supervisorctl, 仅安装 systemd unit 的主机走 systemctl。
+    Phase 2 收敛为 dynamic-sub-bridge + core。"""
     import subprocess
-    if os.path.isdir("/run/systemd/system"):
+    if _is_systemd_unit(DYNAMIC_BRIDGE_UNIT) and _is_systemd_unit(CORE_UNIT):
         subprocess.run(["systemctl", "restart",
                         f"{DYNAMIC_BRIDGE_UNIT}.service", f"{CORE_UNIT}.service"],
                        check=True, timeout=120)
@@ -134,7 +147,7 @@ def restart_services():
 def restart_bridge_only():
     """Restart only the dynamic-sub mihomo bridge (keeps ip-pool-core running)."""
     import subprocess
-    if os.path.isdir("/run/systemd/system"):
+    if _is_systemd_unit(DYNAMIC_BRIDGE_UNIT):
         subprocess.run(["systemctl", "restart", f"{DYNAMIC_BRIDGE_UNIT}.service"],
                        check=True, timeout=120)
     else:
@@ -144,7 +157,7 @@ def restart_bridge_only():
 
 def _restart_core_only():
     import subprocess
-    if os.path.isdir("/run/systemd/system"):
+    if _is_systemd_unit(CORE_UNIT):
         subprocess.run(["systemctl", "restart", f"{CORE_UNIT}.service"],
                        check=True, timeout=120)
     else:
