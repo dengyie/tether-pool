@@ -815,13 +815,20 @@ def deploy_region(name):
     return override or region_of(name)
 
 
-def classify_node_kind(name: str) -> str:
-    """Classify vendor proxy display name into residential / datacenter / ''."""
+_RESIDENTIAL_ISP_GATEWAY_HOSTS = ("brd.superproxy.io", "disp.oxylabs.io", "isp.oxylabs.io")
+_RESIDENTIAL_ISP_GATEWAY_SUFFIXES = (".brd.superproxy.io", ".oxylabs.io")
+
+
+def classify_node_kind(name: str, server: str = "") -> str:
+    """Classify vendor proxy display name / known ISP gateway into residential / datacenter / ''."""
     s = str(name or "")
     if "商宽" in s or "家宽" in s:
         return "residential"
     if "机房" in s:
         return "datacenter"
+    srv = str(server or "").strip().lower()
+    if srv and (srv in _RESIDENTIAL_ISP_GATEWAY_HOSTS or srv.endswith(_RESIDENTIAL_ISP_GATEWAY_SUFFIXES)):
+        return "residential"
     return ""
 
 
@@ -1335,7 +1342,7 @@ def main(argv=None):
                                   "port": slot["port"], "listen": "127.0.0.1", "proxy": p["name"], "udp": False})
             src_tag = p["name"].split("-", 1)[0]
             reg = track_override(p["name"], _cc, p.get("type", "http"), geo_fixed, cc_by_src)
-            kind = classify_node_kind(p["name"])
+            kind = classify_node_kind(p["name"], p.get("server", ""))
             tags = ["clash", "bridge", "sub", src_tag, str(p.get("type", "http"))]
             if kind: tags.append(kind)
             if reg == "us-west" and kind == "residential": tags.append("us-residential")

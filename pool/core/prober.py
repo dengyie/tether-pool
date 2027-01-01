@@ -7,6 +7,7 @@ import collections
 from contextlib import asynccontextmanager
 import ipaddress
 import os
+import re
 import datetime
 import ssl
 import time
@@ -28,6 +29,27 @@ DEFAULT_TIMEOUT = 12.0
 # exportscore edit (based on a stale copy) dropped it a second time.
 _MESH_NETWORK = ipaddress.ip_network(os.environ.get("IP_POOL_MESH_NETWORK", "10.144.144.0/24"))
 _MESH_CHAIN_PROXY = os.environ.get("IP_POOL_MESH_CHAIN_PROXY", "127.0.0.1:11081")
+_SUB_SLOT_TAG_RE = re.compile(r"^s\d+$", re.IGNORECASE)
+
+
+def _sub_slot_tag(node: ProxyNode) -> Optional[str]:
+    """Return normalized subscription slot tag (e.g. 's16') if present on the node."""
+    for tag in (getattr(node, "tags", None) or ()):
+        t = str(tag or "").strip().lower()
+        if _SUB_SLOT_TAG_RE.fullmatch(t):
+            return t
+    return None
+
+
+def _parse_sub_slot_probe_concurrency(default: int = 8) -> int:
+    raw = str(os.environ.get("IP_POOL_SUB_SLOT_PROBE_CONCURRENCY", "") or "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+    except ValueError:
+        return default
+    return val if val >= 1 else default
 
 
 def _is_mesh_node(node) -> bool:
@@ -456,6 +478,8 @@ class Prober:
         # through the same chain succeeded). Cap mesh concurrency so a
         # sick mesh segment cannot keep itself sick via overload.
         mesh_sem = asyncio.Semaphore(int(os.environ.get("IP_POOL_MESH_PROBE_CONCURRENCY", "6")))
+        slot_conc = _parse_sub_slot_probe_concurrency(8)
+        slot_sems: dict[str, asyncio.Semaphore] = {}
 
         async def _probe_guarded(node: ProxyNode) -> ProbeResult:
             try:
@@ -471,6 +495,14 @@ class Prober:
             async with sem:
                 if _is_mesh_node(node):
                     async with mesh_sem:
+                        return await _probe_guarded(node)
+                slot_tag = _sub_slot_tag(node)
+                if slot_tag is not None:
+                    slot_sem = slot_sems.get(slot_tag)
+                    if slot_sem is None:
+                        slot_sem = asyncio.Semaphore(slot_conc)
+                        slot_sems[slot_tag] = slot_sem
+                    async with slot_sem:
                         return await _probe_guarded(node)
                 return await _probe_guarded(node)
 

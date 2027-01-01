@@ -603,3 +603,17 @@ def test_sub_slot_capacity_expanded_to_3053_and_leaves_buffer():
 ])
 def test_classify_node_kind(name, expected):
     assert spr.classify_node_kind(name) == expected
+
+
+@pytest.mark.parametrize("name,server,expected", [
+    ("s16-US-静态01🇺🇸「紐約」 158.46.209.79", "brd.superproxy.io", "residential"),
+    ("s16-US-静态02", "z123.brd.superproxy.io", "residential"),
+    ("s16-动态-静态101🌐「Oxylabs动态出口」 disp.oxylabs.io", "disp.oxylabs.io", "residential"),
+    ("s16-动态-静态102🌐「Oxylabs动态出口」 isp.oxylabs.io", "ISP.OXYLABS.IO", "residential"),
+    ("s16-US-机房01【机房】", "brd.superproxy.io", "datacenter"),
+    ("s16-🆓无敌前置-前置-17", "144.225.47.8", ""),
+    ("s16-🆓公益-FR_speednode_0021", "node.fr.oshuawei.com", ""),
+    ("s16-plain", "", ""),
+])
+def test_classify_node_kind_with_server_gateway(name, server, expected):
+    assert spr.classify_node_kind(name, server) == expected
