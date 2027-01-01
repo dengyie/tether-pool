@@ -1351,7 +1351,7 @@ def main(argv=None):
             new_nodes.append({"name": f"clash-{slot['port']}-sub-{slot['seq']:03d}", "host": "127.0.0.1",
                               "port": slot["port"], "protocol": "socks5h", "region": reg,
                               "egress_type": "clash_proxy", "tags": tags, "tier": "standard",
-                              "relay_mode": "direct_only", "fault_domain": "huawei-sub-bridge",
+                              "relay_mode": "direct_only", "fault_domain": f"sub-{src_tag}",
                               "exit_ip": ip, "vendor_name": p["name"]})
         all_sub_listeners = preserved_sub_listeners + new_listeners
         if target_slots is not None:

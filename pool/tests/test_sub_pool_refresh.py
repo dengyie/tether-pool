@@ -617,3 +617,9 @@ def test_classify_node_kind(name, expected):
 ])
 def test_classify_node_kind_with_server_gateway(name, server, expected):
     assert spr.classify_node_kind(name, server) == expected
+
+
+def test_sub_pool_refresh_uses_per_slot_fault_domain():
+    src = (Path(__file__).resolve().parent.parent / "scripts" / "sub_pool_refresh.py").read_text(encoding="utf-8")
+    assert '"fault_domain": f"sub-{src_tag}"' in src
+    assert '"fault_domain": "huawei-sub-bridge"' not in src

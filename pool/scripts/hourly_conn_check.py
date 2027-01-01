@@ -238,15 +238,30 @@ def main():
         streaks = json.load(open(STREAK))
     except Exception:
         streaks = {}
+    opt_pools = frozenset(
+        s.strip().lower()
+        for s in os.environ.get("HOURLY_CONN_OPTIONAL_POOLS", "skyward,pigeonw").split(",")
+        if s.strip()
+    )
+    checked_pools = 0
     for pool, where in POOLS:
         rows = cur.execute(
             f"SELECT name, port, region, exit_ip FROM nodes "
             f"WHERE status='healthy' AND host='127.0.0.1' AND {where} "
             f"ORDER BY RANDOM() LIMIT {SAMPLES_PER_POOL}").fetchall()
         if not rows:
+            total_cfg = cur.execute(
+                f"SELECT COUNT(*) FROM nodes WHERE host='127.0.0.1' AND status != 'disabled' AND {where}"
+            ).fetchone()[0]
+            if total_cfg == 0 and pool.lower() in opt_pools:
+                report.append(f"{pool}: SKIP(0-configured)")
+                streaks.pop(pool, None)
+                continue
+            checked_pools += 1
             report.append(f"{pool}: NO-HEALTHY-NODES")
             alarms.append(f"{pool}:0-healthy")
             continue
+        checked_pools += 1
         oks, details = 0, []
         for name, port, region, _ in rows:
             check = pool not in NO_REGION_CHECK
@@ -312,7 +327,7 @@ def main():
         # 2026-12-06 分级返回码: 六链 (len(POOLS)+1, gen 下线后 5 池+网关) 全灭
         # rc=2 / 多数链降级 (>=半数) rc=1 / 个别链降级 rc=1。cron 不看 rc, 纯人工
         # grep 便利: `echo $?` 一眼分辨事故量级。
-        total_chains = len(POOLS) + 1
+        total_chains = max(1, checked_pools + 1)
         non_ok = len(curr)
         if non_ok >= total_chains:
             severity, rc = f"ALL_DOWN({non_ok}/{total_chains})", 2

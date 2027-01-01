@@ -52,6 +52,17 @@ def _parse_sub_slot_probe_concurrency(default: int = 8) -> int:
     return val if val >= 1 else default
 
 
+def _parse_sub_slot_probe_delay_ms(default: int = 0) -> int:
+    raw = str(os.environ.get("IP_POOL_SUB_SLOT_PROBE_DELAY_MS", "") or "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+    except ValueError:
+        return default
+    return val if val >= 0 else default
+
+
 def _is_mesh_node(node) -> bool:
     try:
         return ipaddress.ip_address(node.host) in _MESH_NETWORK
@@ -479,6 +490,7 @@ class Prober:
         # sick mesh segment cannot keep itself sick via overload.
         mesh_sem = asyncio.Semaphore(int(os.environ.get("IP_POOL_MESH_PROBE_CONCURRENCY", "6")))
         slot_conc = _parse_sub_slot_probe_concurrency(8)
+        slot_delay_s = _parse_sub_slot_probe_delay_ms(0) / 1000.0
         slot_sems: dict[str, asyncio.Semaphore] = {}
 
         async def _probe_guarded(node: ProxyNode) -> ProbeResult:
@@ -492,18 +504,24 @@ class Prober:
                 )
 
         async def _worker(node: ProxyNode) -> ProbeResult:
+            if _is_mesh_node(node):
+                async with mesh_sem:
+                    async with sem:
+                        return await _probe_guarded(node)
+            slot_tag = _sub_slot_tag(node)
+            if slot_tag is not None:
+                slot_sem = slot_sems.get(slot_tag)
+                if slot_sem is None:
+                    slot_sem = asyncio.Semaphore(slot_conc)
+                    slot_sems[slot_tag] = slot_sem
+                async with slot_sem:
+                    try:
+                        async with sem:
+                            return await _probe_guarded(node)
+                    finally:
+                        if slot_delay_s > 0:
+                            await asyncio.sleep(slot_delay_s)
             async with sem:
-                if _is_mesh_node(node):
-                    async with mesh_sem:
-                        return await _probe_guarded(node)
-                slot_tag = _sub_slot_tag(node)
-                if slot_tag is not None:
-                    slot_sem = slot_sems.get(slot_tag)
-                    if slot_sem is None:
-                        slot_sem = asyncio.Semaphore(slot_conc)
-                        slot_sems[slot_tag] = slot_sem
-                    async with slot_sem:
-                        return await _probe_guarded(node)
                 return await _probe_guarded(node)
 
         tasks = [_worker(node) for node in nodes]

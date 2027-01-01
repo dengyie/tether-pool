@@ -355,6 +355,12 @@ class NodeStore:
                 new_fails = 0 if res.success else (node.consecutive_failures + 1)
                 new_succs = (node.consecutive_successes + 1) if res.success else 0
 
+                guard_blocked = False
+                guard_reason = ""
+                if not res.success and old_state == HealthStatus.DEGRADED.value:
+                    allowed, guard_reason = CircuitBreaker.allow_trip(node, conn)
+                    guard_blocked = not allowed
+
                 new_state, reason, next_allowed = CircuitBreaker.evaluate(
                     node=node,
                     success=res.success,
@@ -362,9 +368,13 @@ class NodeStore:
                     error=res.error,
                     consecutive_successes=new_succs,
                     conn=conn,
+                    allow_flap_trip=not guard_blocked,
                 )
 
-                if (not res.success and new_state == HealthStatus.DEAD.value
+                if guard_blocked and new_state == HealthStatus.DEAD.value:
+                    new_state = HealthStatus.DEGRADED.value
+                    reason = f"{guard_reason}: {reason[:40]}"
+                elif (not res.success and new_state == HealthStatus.DEAD.value
                         and old_state not in (HealthStatus.DEAD.value, HealthStatus.HALF_OPEN.value)):
                     allowed, guard_reason = CircuitBreaker.allow_trip(node, conn)
                     if not allowed:

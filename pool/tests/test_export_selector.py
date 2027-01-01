@@ -704,3 +704,29 @@ def test_rarest_first_pass08_and_pass4_every_region_protection():
     gen3 = select_nodes(jp_nodes + sg_nodes + [kz_only, kz_fast], cfg, prev_names=gen1.names)
     assert "kz-fast" in _names(gen3)
     assert "kz-only" not in _names(gen3)
+
+
+def test_cold_region_fallback_respects_5000ms_ceiling_and_exempts_share_allow():
+    jp_fast = _n("jp-fast", region="jp", egress_type="clash_proxy", latency=200)
+    lv_ok = _n("lv-ok", region="lv", egress_type="clash_proxy", latency=3100)
+    za_too_slow = _n("za-slow", region="za", egress_type="clash_proxy", latency=6200)
+    lt_allow_slow = _n(
+        "lt-allow-slow",
+        region="lt",
+        egress_type="clash_proxy",
+        tags=["share_allow"],
+        latency=6200,
+    )
+    cfg = SelectionConfig(
+        limit=20,
+        min_score=45,
+        exclude_native=True,
+        every_region_min=1,
+        max_latency_ms=2000.0,
+        residential_max_latency_ms=3500.0,
+        fallback_max_latency_ms=5000.0,
+        require_exit_ip=True,
+        max_consecutive_failures=0,
+    )
+    sel = select_nodes([jp_fast, lv_ok, za_too_slow, lt_allow_slow], cfg)
+    assert set(_names(sel)) == {"jp-fast", "lv-ok", "lt-allow-slow"}

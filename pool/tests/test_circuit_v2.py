@@ -177,6 +177,32 @@ def test_mass_guard_blocked_node_keeps_backoff_anchor(temp_env):
     assert datetime.fromisoformat(n.next_probe_allowed_at) > datetime.now()
 
 
+def test_mass_guard_blocked_degraded_does_not_poison_flap_trips_or_hit_6h_cooldown(temp_env):
+    """被 mass-guard 拦截留在 DEGRADED 的节点不得污染 _flap_trips 或吃进 21600s 冷却。"""
+    from datetime import datetime
+
+    storage, _ = temp_env
+    CircuitBreaker.reset_flap_tracker()
+    for i in range(3):
+        _mk(storage, f"nf-a{i}", fault_domain="dom-nf", port=24000 + i)
+    storage.update_node("nf-a0", {"status": HealthStatus.DEAD.value})
+    storage.update_node("nf-a1", {"status": HealthStatus.DEAD.value})
+    for i in range(17):
+        _mk(storage, f"nf-pad-{i}", port=24100 + i, fault_domain="dom-nfpad")
+
+    # 1st failure enters DEGRADED; next 12 failures are blocked by domain cap (2/3 dead).
+    storage.update_probe_result(ProbeResult(node_name="nf-a2", success=False, error="timeout"))
+    for _ in range(12):
+        storage.update_probe_result(ProbeResult(node_name="nf-a2", success=False, error="conn_refused"))
+
+    n = storage.get_node("nf-a2")
+    assert n.status == HealthStatus.DEGRADED.value
+    assert "nf-a2" not in CircuitBreaker._flap_trips
+    assert n.next_probe_allowed_at is not None
+    delta = (datetime.fromisoformat(n.next_probe_allowed_at) - datetime.now()).total_seconds()
+    assert 0 < delta <= 1820.0
+
+
 def test_degraded_with_backoff_anchor_skipped_by_probe_node(temp_env):
     """probe_node 早退: DEGRADED + 未到期退避锚点 (guard 拦截产物) 本轮不重探。
 

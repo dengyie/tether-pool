@@ -89,8 +89,16 @@ if [ "$SUB_OVERNIGHT_HYGIENE" = "dry_run" ] || [ "$SUB_OVERNIGHT_HYGIENE" = "app
   fi
 fi
 
-run_step "pigeonw" "pigeonw_pool_refresh.py" "$LOG_DIR/pigeonw_pool_refresh.log" || rc_pigeonw=$?
-run_step "skyward" "skyward_pool_refresh.py" "$LOG_DIR/skyward_pool_refresh.log" || rc_skyward=$?
+if [ "${IP_POOL_SKIP_PIGEONW:-0}" = "1" ]; then
+  printf '[%s] [overnight] skipping pigeonw (IP_POOL_SKIP_PIGEONW=1)\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$LOG_DIR/pigeonw_pool_refresh.log"
+else
+  run_step "pigeonw" "pigeonw_pool_refresh.py" "$LOG_DIR/pigeonw_pool_refresh.log" || rc_pigeonw=$?
+fi
+if [ "${IP_POOL_SKIP_SKYWARD:-0}" = "1" ]; then
+  printf '[%s] [overnight] skipping skyward (IP_POOL_SKIP_SKYWARD=1)\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$LOG_DIR/skyward_pool_refresh.log"
+else
+  run_step "skyward" "skyward_pool_refresh.py" "$LOG_DIR/skyward_pool_refresh.log" || rc_skyward=$?
+fi
 run_step "teleapi" "teleapi_pool_refresh.py" "$LOG_DIR/teleapisub_pool_refresh.log" || rc_teleapi=$?
 
 echo "[overnight] summary: sub=$rc_sub pigeonw=$rc_pigeonw skyward=$rc_skyward teleapi=$rc_teleapi"

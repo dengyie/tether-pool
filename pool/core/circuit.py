@@ -180,6 +180,7 @@ class CircuitBreaker:
         error: Optional[str] = None,
         consecutive_successes: int = 0,
         conn=None,
+        allow_flap_trip: bool = True,
     ) -> Tuple[str, str, Optional[datetime]]:
         """
         Evaluates a probe result and determines the next circuit state,
@@ -239,15 +240,21 @@ class CircuitBreaker:
                 )
             elif current_state == HealthStatus.DEGRADED.value:
                 # 2nd failure -> Tripped into DEAD (Open)
-                window_trips = cls.record_trip_and_count(node.name)
-                if window_trips >= FLAP_WINDOW_THRESHOLD:
-                    cooldown_sec = cls.compute_flap_window_cooldown(window_trips)
-                    trip_reason = f"flapping_{window_trips}x_6h: circuit_tripped_open: {err_summary}"
-                else:
+                if not allow_flap_trip:
                     cooldown_sec = cls.compute_cooldown(new_failures)
                     if conn is not None:
                         cooldown_sec = cls.host_dampen_cooldown(cooldown_sec, conn, node.host)
                     trip_reason = f"circuit_tripped_open_after_{new_failures}_failures: {err_summary}"
+                else:
+                    window_trips = cls.record_trip_and_count(node.name)
+                    if window_trips >= FLAP_WINDOW_THRESHOLD:
+                        cooldown_sec = cls.compute_flap_window_cooldown(window_trips)
+                        trip_reason = f"flapping_{window_trips}x_6h: circuit_tripped_open: {err_summary}"
+                    else:
+                        cooldown_sec = cls.compute_cooldown(new_failures)
+                        if conn is not None:
+                            cooldown_sec = cls.host_dampen_cooldown(cooldown_sec, conn, node.host)
+                        trip_reason = f"circuit_tripped_open_after_{new_failures}_failures: {err_summary}"
                 next_allowed = now + timedelta(seconds=cooldown_sec)
                 return (
                     HealthStatus.DEAD.value,

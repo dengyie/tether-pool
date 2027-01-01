@@ -90,6 +90,7 @@ GATEWAY_RETRY_BACKOFF_MS = max(0, int(os.environ.get("GATEWAY_RETRY_BACKOFF_MS",
 # 四轮 review G2: 预算在 direct/relay 腿间对半分片 —— direct 挂起时 relay 级联
 # 仍保有半个预算可达, 而不是被 direct 吃满后永远轮不到。
 GATEWAY_ATTEMPT_TIMEOUT = float(os.environ.get("GATEWAY_ATTEMPT_TIMEOUT", "2.0"))
+PINNED_FAIL_DEBOUNCE_SECONDS = max(0.0, float(os.environ.get("IP_POOL_PINNED_FAIL_DEBOUNCE_SECONDS", "5.0")))
 
 # 2026-11-27 mesh 网关链修法 (2026-12-03 恢复, 11-28 optimize 重构时被误删;
 # 2026-12-05 再次合并恢复: 12-04 23:51 的 server.py 部署基于旧副本整文件覆盖,
@@ -222,6 +223,8 @@ class ForwardProxyGateway:
         # 上游站自身断流同样计入, 故阈值取多事件而非单发, 写入后清零重新累积 ——
         # 单渠道偶发上游抖动不会踢掉对其他消费方正常的节点。
         self._midstream_eof: dict = {}
+        self._pinned_fail_feedback_ts: Dict[str, float] = {}
+        self._pinned_fail_debounce: float = PINNED_FAIL_DEBOUNCE_SECONDS
         # fire-and-forget 后台任务持有集 (2026-11-19 review P3: 无引用的 task
         # 可能被 GC 中途回收; done 回调负责记日志)
         self._bg_tasks: set = set()
@@ -729,18 +732,19 @@ class ForwardProxyGateway:
                 f"Pinned node {node.name} connect failed; no failover (pinned semantics)",
             )
         except Exception as exc:
-            # 可观测性: 失败喂断路器 (与常规路径同规), 但绝不换节点。
-            try:
-                await _to_thread_lock_safe(
-                    self.storage.update_probe_result, ProbeResult(
-                        node_name=node.name,
-                        success=False,
-                        error=f"pinned_connect_failed: {fmt_exc(exc)}"[:120],
+            # 可观测性: 失败喂断路器 (与常规路径同规, 但按节点去抖防并发风暴), 绝不换节点。
+            if self._should_record_pinned_failure(node.name):
+                try:
+                    await _to_thread_lock_safe(
+                        self.storage.update_probe_result, ProbeResult(
+                            node_name=node.name,
+                            success=False,
+                            error=f"pinned_connect_failed: {fmt_exc(exc)}"[:120],
+                        )
                     )
-                )
-            except Exception as probe_err:
-                logger.error("[-] Probe-result write failed for pinned %s: %s",
-                             node.name, probe_err)
+                except Exception as probe_err:
+                    logger.error("[-] Probe-result write failed for pinned %s: %s",
+                                 node.name, probe_err)
             self._record_attempts(1)
             await self._record_pinned_refusal("connect_failed")
             # 2026-11-23 G2 同口径: 内部细节只落日志, 不进客户端响应体。
@@ -759,6 +763,30 @@ class ForwardProxyGateway:
             logger.error("[-] Isolator note_success failed for %s: %s", node.name, note_err)
         self._record_relay(f"pinned:{node.name}", node.name, f"{target_host}:{target_port}")
         return node, streams[0], streams[1]
+
+    def _should_record_pinned_failure(self, node_name: str) -> bool:
+        """Debounce concurrent pinned connect-failed writes per node."""
+        debounce = float(getattr(self, "_pinned_fail_debounce", PINNED_FAIL_DEBOUNCE_SECONDS))
+        if debounce <= 0:
+            return True
+        ts_map = getattr(self, "_pinned_fail_feedback_ts", None)
+        if ts_map is None:
+            ts_map = {}
+            self._pinned_fail_feedback_ts = ts_map
+        now_m = time.monotonic()
+        if now_m - ts_map.get(node_name, -1e9) < debounce:
+            return False
+        if len(ts_map) >= 2048:
+            cutoff = now_m - (debounce * 2.0)
+            stale = [k for k, v in ts_map.items() if v < cutoff]
+            for k in stale:
+                ts_map.pop(k, None)
+            if len(ts_map) >= 2048:
+                oldest = sorted(ts_map.items(), key=lambda kv: kv[1])[: len(ts_map) // 2]
+                for k, _ in oldest:
+                    ts_map.pop(k, None)
+        ts_map[node_name] = now_m
+        return True
 
     async def _steer_node_universe(self) -> set:
         """steering 收紧用的节点全集 (60s 缓存, 全表读走线程避免卡事件环)。

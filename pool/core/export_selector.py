@@ -205,6 +205,7 @@ class SelectionConfig:
     every_region_min: int = 0
     max_latency_ms: float = 0.0
     residential_max_latency_ms: float = 0.0
+    fallback_max_latency_ms: float = 5000.0
     require_exit_ip: bool = False
     max_consecutive_failures: int = -1
 
@@ -768,9 +769,14 @@ def select_nodes(
                 if (n.exit_ip or "").strip()
             }
             fallback_by_reg: Dict[str, List[ProxyNode]] = {}
+            fb_cap = float(getattr(cfg, "fallback_max_latency_ms", 0.0) or 0.0)
             for node in fallback_eligible:
                 if is_misc_region(node.region):
                     continue
+                if fb_cap > 0 and SHARE_ALLOW_TAG not in _normalized_tags(node):
+                    lat = effective_latency(node)
+                    if lat is None or not math.isfinite(lat) or lat > fb_cap:
+                        continue
                 rk = canonical_region(node.region)
                 if rk:
                     fallback_by_reg.setdefault(rk, []).append(node)

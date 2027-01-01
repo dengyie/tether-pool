@@ -210,3 +210,36 @@ def test_list_service_allocations_blank_service_422(monkeypatch):
         assert resp.status_code == 422, (raw, resp.status_code, resp.text)
     resp = client.get("/v1/allocation/accounts?service=zcode-hub")
     assert resp.status_code == 200
+
+
+def test_optional_retired_pool_zero_configured_skips_without_alarm(script_env, monkeypatch, capsys):
+    """Optional retired pools (skyward/pigeonw) with 0 non-disabled nodes skip cleanly without alarm."""
+    mod, tmp_path = script_env
+    monkeypatch.setattr(
+        mod,
+        "POOLS",
+        [("pa", "tags LIKE '%pa%'"), ("skyward", "tags LIKE '%skyward%'"), ("pigeonw", "tags LIKE '%pigeonw%'")],
+    )
+    monkeypatch.setattr(mod, "socks5_probe", _probe_ok)
+    monkeypatch.setattr(mod, "gateway_probe", lambda: 3)
+    (tmp_path / "streaks").write_text(json.dumps({"skyward": 20, "pigeonw": 20}))
+
+    rc = mod.main()
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "[HOURLY_CONN_OK]" in out
+    assert "skyward: SKIP(0-configured)" in out
+    assert "pigeonw: SKIP(0-configured)" in out
+    assert json.loads((tmp_path / "streaks").read_text()) == {}
+
+    # Core pool with 0 configured nodes still alarms.
+    monkeypatch.setattr(mod, "POOLS", [("pa", "tags LIKE '%missing%'"), ("pb", "tags LIKE '%pb%'")])
+    rc1 = mod.main()
+    err1 = capsys.readouterr().err
+    assert rc1 == 0
+    assert "pa: NO-HEALTHY-NODES" in err1
+    rc2 = mod.main()
+    err2 = capsys.readouterr().err
+    assert rc2 == 1
+    assert "SEVERITY=MAJORITY_DEGRADED(1/3)" not in err2
+    assert "SEVERITY=PARTIAL(1/3)" in err2
