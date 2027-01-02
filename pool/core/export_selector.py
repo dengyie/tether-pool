@@ -44,7 +44,7 @@ import os
 import re
 from collections import Counter
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple
 
 from core.models import ProxyNode
 from core.quality import IPQualityEvaluator
@@ -208,6 +208,8 @@ class SelectionConfig:
     fallback_max_latency_ms: float = 5000.0
     require_exit_ip: bool = False
     max_consecutive_failures: int = -1
+    exclude_fault_domains: Tuple[str, ...] = ()
+    exclude_node_names: FrozenSet[str] = frozenset()
 
 
 @dataclass
@@ -362,6 +364,14 @@ def _eligible(node: ProxyNode, cfg: SelectionConfig) -> bool:
         exclude_native=bool(getattr(cfg, "exclude_native", False)),
         exclude_warp=bool(getattr(cfg, "exclude_warp", False)),
     ):
+        return False
+    excl_fds = getattr(cfg, "exclude_fault_domains", ()) or ()
+    if excl_fds and SHARE_ALLOW_TAG not in _normalized_tags(node):
+        excl_fd_set = {str(x).strip().lower() for x in excl_fds if str(x).strip()}
+        if fault_domain_of(node).strip().lower() in excl_fd_set:
+            return False
+    excl_names = getattr(cfg, "exclude_node_names", frozenset()) or frozenset()
+    if excl_names and node.name in excl_names:
         return False
     return export_score(node) >= cfg.min_score
 

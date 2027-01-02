@@ -647,3 +647,54 @@ def test_parse_latency_cap_env_and_case_insensitive_share_tags(tmp_path, monkeyp
         assert o_sh["share_deny_nodes"] == ["deny-mixed"]
     finally:
         st.close()
+
+
+def test_share_mode_target_health_and_fault_domain_gate_invalidates_cache(tmp_path, monkeypatch):
+    st = Storage(str(tmp_path / "share_cf_gate.db"))
+    try:
+        st.upsert_nodes([
+            _node("clean-us", region="us-west", fault_domain="huawei-teleapisub-bridge", latency_ms=900.0),
+            _node("bad-google", region="jp", fault_domain="huawei-teleapisub-bridge", latency_ms=800.0),
+            _node("brd-s16", region="de", fault_domain="sub-s16", latency_ms=600.0),
+            _node("brd-allow", region="gb", fault_domain="sub-s16", tags=["clash", "share_allow"], latency_ms=700.0),
+        ])
+
+        class _FakeTargetHealth:
+            def __init__(self, bad_map):
+                self._bad = bad_map
+
+            def cached_bad_nodes(self, cls):
+                return set(self._bad.get(cls, ()))
+
+        fake_th = _FakeTargetHealth({"google": {"bad-google"}, "openai": set(), "claude": set()})
+        fake_gw = type("_GW", (), {"target_health": fake_th})()
+        state = type(
+            "_S",
+            (),
+            {
+                "storage": st,
+                "PROBE_INTERVAL_SECONDS": 300,
+                "embedded_gateway": fake_gw,
+                "_EXPORT_CLASH_SHARE_EXCLUDE_FAULT_DOMAINS": ("sub-s16",),
+                "_EXPORT_CLASH_SHARE_TARGET_HEALTH_CLASSES": ("google", "openai", "claude"),
+                "_EXPORT_CLASH_SHARE_MAX_LATENCY_MS": 1500.0,
+                "_EXPORT_CLASH_SHARE_RESIDENTIAL_MAX_LATENCY_MS": 2000.0,
+            },
+        )()
+
+        snap1 = clash_export_cache.get_export(state, limit=0, min_score=65, region=None, mode="share")
+        assert {n.name for n in snap1.nodes} == {"clean-us", "brd-allow"}
+        assert snap1.served_from_cache is False
+
+        # Second call with same bad set serves from cache
+        snap2 = clash_export_cache.get_export(state, limit=0, min_score=65, region=None, mode="share")
+        assert snap2.served_from_cache is True
+
+        # Transitioning TargetHealth bad set automatically invalidates cache via policy_sig
+        fake_th._bad["claude"] = {"clean-us"}
+        fake_th._bad["google"] = set()
+        snap3 = clash_export_cache.get_export(state, limit=0, min_score=65, region=None, mode="share")
+        assert snap3.served_from_cache is False
+        assert {n.name for n in snap3.nodes} == {"bad-google", "brd-allow"}
+    finally:
+        st.close()

@@ -525,7 +525,10 @@ def apply_subscriber_relay(picked: List[Dict[str, Any]], *, relay: bool = True) 
             dropped += 1
             continue
         if _strip_prefix(name).startswith('[自建]'):
-            p.pop('dialer-proxy', None)
+            dp = str(p.get('dialer-proxy') or '')
+            if not (dp and dp in by_name and dp not in unreachable
+                    and _strip_prefix(dp).startswith('[自建]')):
+                p.pop('dialer-proxy', None)
         elif relay:
             p['dialer-proxy'] = SUBSCRIBER_RELAY_MESH_GROUP
         elif str(p.get('dialer-proxy') or '') in unreachable:

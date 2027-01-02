@@ -730,3 +730,26 @@ def test_cold_region_fallback_respects_5000ms_ceiling_and_exempts_share_allow():
     )
     sel = select_nodes([jp_fast, lv_ok, za_too_slow, lt_allow_slow], cfg)
     assert set(_names(sel)) == {"jp-fast", "lv-ok", "lt-allow-slow"}
+
+
+def test_exclude_fault_domains_and_exclude_node_names():
+    good = _n("good-isp", region="us-west", egress_type="clash_proxy", fault_domain="huawei-teleapisub-bridge", latency=900)
+    brd_only_region = _n("brd-kz", region="kz", egress_type="clash_proxy", fault_domain="sub-s16", latency=400)
+    brd_allowed = _n("brd-allow", region="jp", egress_type="clash_proxy", fault_domain="sub-s16", tags=[SHARE_ALLOW_TAG], latency=500)
+    cf_bad = _n("cf-bad", region="sg", egress_type="clash_proxy", fault_domain="huawei-teleapisub-bridge", latency=300)
+
+    cfg = SelectionConfig(
+        limit=20,
+        min_score=65,
+        exclude_native=True,
+        every_region_min=1,
+        max_latency_ms=1500.0,
+        require_exit_ip=True,
+        max_consecutive_failures=0,
+        exclude_fault_domains=("sub-s16",),
+        exclude_node_names=frozenset({"cf-bad"}),
+    )
+    sel = select_nodes([good, brd_only_region, brd_allowed, cf_bad], cfg)
+    # brd-kz excluded even under every_region_min=1 fallback; share_allow overrides domain exclusion;
+    # cf-bad excluded by TargetHealth bad set.
+    assert set(_names(sel)) == {"good-isp", "brd-allow"}

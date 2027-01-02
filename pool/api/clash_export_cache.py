@@ -24,12 +24,13 @@ import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Tuple
 
 from core.export_selector import (
     Selection,
     SelectionConfig,
     export_share_include_residential,
+    membership_hash,
     select_nodes,
     summarize_selection,
 )
@@ -169,6 +170,55 @@ def _share_latency_policy(state: Any) -> Tuple[float, float]:
     return max_lat, res_lat
 
 
+def _normalize_csv_tuple(raw: Any) -> Tuple[str, ...]:
+    if not raw:
+        return ()
+    if isinstance(raw, str):
+        items = raw.split(",")
+    else:
+        items = raw
+    return tuple(sorted({str(x).strip().lower() for x in items if str(x).strip()}))
+
+
+def _share_exclude_fault_domains(state: Any) -> Tuple[str, ...]:
+    if state is None:
+        return ()
+    return _normalize_csv_tuple(getattr(state, "_EXPORT_CLASH_SHARE_EXCLUDE_FAULT_DOMAINS", ()))
+
+
+def _share_target_health_classes(state: Any) -> Tuple[str, ...]:
+    if state is None:
+        return ()
+    return _normalize_csv_tuple(getattr(state, "_EXPORT_CLASH_SHARE_TARGET_HEALTH_CLASSES", ()))
+
+
+def _share_target_bad_nodes(state: Any, classes: Tuple[str, ...]) -> FrozenSet[str]:
+    if not classes or state is None:
+        return frozenset()
+    gw = getattr(state, "embedded_gateway", None)
+    th = getattr(gw, "target_health", None)
+    if th is None:
+        return frozenset()
+    bad: set = set()
+    for cls in classes:
+        bad.update(th.cached_bad_nodes(cls))
+    return frozenset(bad)
+
+
+def _share_policy_sig(state: Any) -> Tuple[Any, ...]:
+    excl_fds = _share_exclude_fault_domains(state)
+    th_classes = _share_target_health_classes(state)
+    bad_nodes = _share_target_bad_nodes(state, th_classes)
+    bad_hash = membership_hash(sorted(bad_nodes)) if bad_nodes else ""
+    return (
+        export_share_include_residential(state),
+        *_share_latency_policy(state),
+        excl_fds,
+        th_classes,
+        bad_hash,
+    )
+
+
 def _config(state: Any, key: Tuple[Any, ...]) -> SelectionConfig:
     limit, min_score, region = key[0], key[1], key[2]
     is_share = len(key) > 3 and key[3] == "share"
@@ -207,6 +257,9 @@ def _config(state: Any, key: Tuple[Any, ...]) -> SelectionConfig:
             else _scale_share_region_floors(eff_limit, reserved=res_floor)
         )
         max_lat_ms, res_max_lat_ms = _share_latency_policy(state)
+        excl_fds = _share_exclude_fault_domains(state)
+        th_classes = _share_target_health_classes(state)
+        bad_nodes = _share_target_bad_nodes(state, th_classes)
         return SelectionConfig(
             limit=eff_limit,
             min_score=min_score,
@@ -228,6 +281,8 @@ def _config(state: Any, key: Tuple[Any, ...]) -> SelectionConfig:
             residential_max_latency_ms=res_max_lat_ms,
             require_exit_ip=True,
             max_consecutive_failures=0,
+            exclude_fault_domains=excl_fds,
+            exclude_node_names=bad_nodes,
         )
     eff_limit = SHARE_MAX_LIMIT if int(limit) == 0 else int(limit)
     eff_region_cap = 0 if region else state_region_cap
@@ -324,11 +379,7 @@ def _rebuild(
         else (prev_entry.last_used_mono or prev_entry.created_mono)
     )
     is_share = len(key) > 3 and key[3] == "share"
-    policy_sig = (
-        (export_share_include_residential(state), *_share_latency_policy(state))
-        if is_share
-        else None
-    )
+    policy_sig = _share_policy_sig(state) if is_share else None
     entry = _Entry(
         selection=selection,
         generation=generation,
@@ -424,11 +475,7 @@ def get_export(
     """Serve the current generation, rebuilding on miss/expiry/all-members-gone."""
     key = _key_tuple(limit, min_score, region, mode=mode)
     is_share = len(key) > 3 and key[3] == "share"
-    current_policy_sig = (
-        (export_share_include_residential(state), *_share_latency_policy(state))
-        if is_share
-        else None
-    )
+    current_policy_sig = _share_policy_sig(state) if is_share else None
     ttl = _ttl(state)
     with _lock(state):
         cache = _cache_map(state)

@@ -16,7 +16,7 @@ import os
 import sys
 import threading
 from contextlib import asynccontextmanager
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -170,6 +170,23 @@ def _parse_latency_cap_env(name: str, default: float) -> float:
 _EXPORT_CLASH_SHARE_MAX_LATENCY_MS = _parse_latency_cap_env("IP_POOL_EXPORT_SHARE_MAX_LATENCY_MS", 2000.0)
 _EXPORT_CLASH_SHARE_RESIDENTIAL_MAX_LATENCY_MS = _parse_latency_cap_env(
     "IP_POOL_EXPORT_SHARE_RESIDENTIAL_MAX_LATENCY_MS", 3500.0
+)
+
+
+def _parse_csv_tuple_env(name: str, default: Tuple[str, ...] = ()) -> Tuple[str, ...]:
+    raw = os.environ.get(name)
+    if raw is None or not str(raw).strip():
+        return default
+    return tuple(dict.fromkeys(
+        part.strip().lower() for part in str(raw).split(",") if part.strip()
+    ))
+
+
+_EXPORT_CLASH_SHARE_EXCLUDE_FAULT_DOMAINS = _parse_csv_tuple_env(
+    "IP_POOL_EXPORT_SHARE_EXCLUDE_FAULT_DOMAINS", ()
+)
+_EXPORT_CLASH_SHARE_TARGET_HEALTH_CLASSES = _parse_csv_tuple_env(
+    "IP_POOL_EXPORT_SHARE_TARGET_HEALTH_CLASSES", ()
 )
 _EXPORT_SECRET = os.environ.get("GATEWAY_EXPORT_SECRET", "").strip()
 # Generation cache for /v1/export/clash (single generation per probe sweep; refreshed

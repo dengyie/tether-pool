@@ -4592,6 +4592,32 @@ class SubscriberRelayRenderTests(unittest.TestCase):
         self.assertFalse(_user_has_relay({'credentials': {}}))
         self.assertFalse(_user_has_relay({}))
 
+    def test_self_built_public_dialer_proxy_preserved_for_subscribers(self):
+        # Public [自建] HTTP/SOCKS5 nodes that dial through another public,
+        # reachable [自建] node (e.g. PIGEONW-家宽 -> GCP-Oregon) must keep
+        # their dialer-proxy for subscribers; unknown or non-[自建] dialers
+        # are still stripped.
+        extra = [
+            node('[自建] 🇺🇸VLESS-GCP-Oregon-Reality', uuid='gcp-uuid', server='34.4.222.203', port=443),
+            node('[自建] 🇺🇸PIGEONW-家宽-10', ntype='http', server='23.230.200.136', port=62000,
+                 **{'dialer-proxy': '[自建] 🇺🇸VLESS-GCP-Oregon-Reality'}),
+            node('[自建] bad-missing-dialer', ntype='http', server='bad1.example.com', port=8080,
+                 **{'dialer-proxy': '[自建] does-not-exist'}),
+            node('[自建] bad-airport-dialer', ntype='http', server='bad2.example.com', port=8080,
+                 **{'dialer-proxy': '[share] US-Vmess1'}),
+        ]
+        _, doc = self._render_with(extra, [], ['AUTO'])
+        by_name = {p['name']: p for p in doc['proxies']}
+        self.assertEqual(
+            by_name['[自建] 🇺🇸PIGEONW-家宽-10'].get('dialer-proxy'),
+            '[自建] 🇺🇸VLESS-GCP-Oregon-Reality',
+        )
+        self.assertNotIn('dialer-proxy', by_name['[自建] bad-missing-dialer'])
+        self.assertNotIn('dialer-proxy', by_name['[自建] bad-airport-dialer'])
+        rules = doc['rules']
+        self.assertIn('IP-CIDR,34.4.222.203/32,DIRECT,no-resolve', rules)
+        self.assertFalse(any('23.230.200.136' in r for r in rules))
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
