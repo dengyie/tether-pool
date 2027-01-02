@@ -20,6 +20,7 @@ export interface UserSummary {
   id: string;
   username: string;
   role: UserRole | string;
+  plan?: "free" | "paid" | string;
   status: string;
   quotaBytes: number;
   usedBytes: number;
@@ -151,6 +152,7 @@ export interface AdminUserRow {
   id: string;
   username: string;
   role: UserRole | string;
+  plan?: "free" | "paid" | string;
   status: string;
   email: string;
   notes: string;

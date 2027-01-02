@@ -22,8 +22,8 @@
       "_chunk-app-shared-619650e0.js"
     ]
   },
-  "_chunk-page-dashboard-a617911f.js": {
-    "file": "chunk-page-dashboard-a617911f.js",
+  "_chunk-page-dashboard-12d0bd48.js": {
+    "file": "chunk-page-dashboard-12d0bd48.js",
     "name": "page-dashboard",
     "isDynamicEntry": true,
     "imports": [
@@ -66,7 +66,7 @@
     "dynamicImports": [
       "src/pages/LandingPage.tsx",
       "src/pages/LoginPage.tsx",
-      "_chunk-page-dashboard-a617911f.js",
+      "_chunk-page-dashboard-12d0bd48.js",
       "src/pages/RevealPage.tsx",
       "src/pages/UsagePage.tsx",
       "src/pages/NodesPage.tsx",
@@ -79,7 +79,7 @@
     ]
   },
   "src/pages/AdminPage.tsx": {
-    "file": "chunk-page-admin-67d856d2.js",
+    "file": "chunk-page-admin-862ef481.js",
     "name": "page-admin",
     "src": "src/pages/AdminPage.tsx",
     "isDynamicEntry": true,
@@ -173,14 +173,14 @@
     ]
   },
   "src/pages/RevealPage.tsx": {
-    "file": "chunk-page-reveal-b8bcfec0.js",
+    "file": "chunk-page-reveal-6a5d92c8.js",
     "name": "page-reveal",
     "src": "src/pages/RevealPage.tsx",
     "isDynamicEntry": true,
     "imports": [
       "_chunk-vendor-react-38b0f8ae.js",
       "_chunk-app-shared-619650e0.js",
-      "_chunk-page-dashboard-a617911f.js",
+      "_chunk-page-dashboard-12d0bd48.js",
       "_chunk-ambient-backdrop-1f48b45a.js",
       "_chunk-pool-showcase-3d419f0c.js"
     ]

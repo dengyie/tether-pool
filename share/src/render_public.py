@@ -25,6 +25,7 @@ import pool_feed as _pool_feed
 import render_rules as _rules
 import share_constants as _sh
 import store_io
+import users as _users
 
 from render_rules import (  # noqa: F401 - re-exported for callers/tests
     DEFAULT_EXCLUDE_FILTER,
@@ -40,11 +41,14 @@ from render_rules import (  # noqa: F401 - re-exported for callers/tests
     SUBSCRIBER_RELAY_MESH_GROUP,
     SUBSCRIBER_RELAY_MESH_NAME,
     SUBSCRIBER_RELAY_MESH_SERVER,
+    TierPolicy,
     _match_target,
     _server_direct_rule,
     _unreachable_for_subscribers,
+    apply_free_tier_policy,
     apply_subscriber_relay,
     build_clash_document,
+    load_tier_policy,
     node_regions,
     plan_drop,
     prune_groups,
@@ -55,6 +59,7 @@ from render_rules import (  # noqa: F401 - re-exported for callers/tests
     sanitize_node,
     select_nodes,
     select_nodes_full,
+    strip_owner_only_groups_and_rules,
     subscriber_unreachable,
     with_server_direct_rules,
 )
@@ -110,6 +115,7 @@ def default_paths(env: Optional[Dict[str, str]] = None) -> Dict[str, Path]:
         'source': clash_dir / 'airports/mango-clash.yaml',
         'share_nodes': share_dir / 'share-nodes.json',
         'exclude': share_dir / 'exclude.json',
+        'tier_policy': share_dir / 'tier-policy.json',
         'pool': share_dir / 'node-pool.json',
         'pool_dead': share_dir / 'pool-dead.json',
         'out': share_dir / 'public/mango-share.yaml',
@@ -152,10 +158,13 @@ def _publish_output(out_path: Path, meta_path: Optional[Path],
 def render(source_path: Path, share_nodes_path: Path, exclude_path: Path,
            out_path: Path, meta_path: Path,
            pool_dead_path: Optional[Path] = None,
-           *, config: Optional[RenderConfig] = None) -> Dict[str, Any]:
+           *, tier_policy_path: Optional[Path] = None,
+           config: Optional[RenderConfig] = None) -> Dict[str, Any]:
     cfg = config or current_config()
+    eff_tp = tier_policy_path if tier_policy_path is not None else (share_nodes_path.parent / 'tier-policy.json')
     return _render(source_path, share_nodes_path, exclude_path, out_path, meta_path,
-                   pool_dead_path=pool_dead_path, scope=cfg.scope, config=cfg)
+                   pool_dead_path=pool_dead_path, tier_policy_path=eff_tp,
+                   scope=cfg.scope, config=cfg)
 
 
 def render_user(source_path: Path, share_nodes_path: Path, exclude_path: Path,
@@ -163,6 +172,7 @@ def render_user(source_path: Path, share_nodes_path: Path, exclude_path: Path,
                 user: Dict[str, Any], cred_map: List[Dict[str, Any]],
                 other_secrets: List[str],
                 pool_dead_path: Optional[Path] = None,
+                tier_policy_path: Optional[Path] = None,
                 ingress_entries: Optional[List[Dict[str, Any]]] = None,
                 owner_feed_proxies: Optional[List[Dict[str, Any]]] = None,
                 owner_feed_config: Optional[_owner_feed.OwnerFeedConfig] = None,
@@ -173,15 +183,19 @@ def render_user(source_path: Path, share_nodes_path: Path, exclude_path: Path,
     """Per-user render: substitute user credentials and enforce per-user leak gate."""
     cfg = config or current_config()
     include_owner_only = (user.get('role') == 'admin')
+    user_plan = _users.effective_plan(user)
+    eff_tp = tier_policy_path if tier_policy_path is not None else (share_nodes_path.parent / 'tier-policy.json')
     return _render(source_path, share_nodes_path, exclude_path, out_path,
                    meta_path,
                    user_credentials=user.get('credentials') or {},
                    cred_map=cred_map,
                    other_secrets=other_secrets,
                    pool_dead_path=pool_dead_path,
+                   tier_policy_path=eff_tp,
                    user_name=str(user.get('username') or ''),
                    user_id=str(user.get('id') or ''),
                    include_owner_only=include_owner_only,
+                   user_plan=user_plan,
                    scope=cfg.scope,
                    ingress_entries=ingress_entries,
                    owner_feed_proxies=(owner_feed_proxies if include_owner_only else None),
@@ -226,11 +240,14 @@ def _render_full_mirror(source_path: Path, out_path: Path,
                         exclude: Optional[List[str]] = None,
                         pool_dead: Optional[List[str]] = None,
                         include_owner_only: bool = False,
-                        *, config: Optional[RenderConfig] = None) -> Dict[str, Any]:
+                        *, tier_policy_path: Optional[Path] = None,
+                        config: Optional[RenderConfig] = None) -> Dict[str, Any]:
     """Full scope = mirror of the gateway's own client export."""
     import yaml as _yaml
 
     cfg = config or current_config(scope='full')
+    eff_tp = tier_policy_path if tier_policy_path is not None else (out_path.parent.parent / 'tier-policy.json')
+    policy = load_tier_policy(eff_tp)
     source_bytes = source_path.read_bytes()
     source_sha = hashlib.sha256(source_bytes).hexdigest()
     doc = None
@@ -256,38 +273,59 @@ def _render_full_mirror(source_path: Path, out_path: Path,
             and _rules._strip_prefix(str(p.get('name') or '')).startswith(_pool_feed.POOL_PREFIX)
         )
     eff_prefixes = _effective_owner_prefixes(cfg.owner_only_prefixes)
-    if not include_owner_only and eff_prefixes:
+    if not include_owner_only and (eff_prefixes or policy.owner_only_nodes or policy.owner_only_groups):
         if not isinstance(doc, dict):
             raise ValueError(f'{source_path}: unparseable; refusing a verbatim '
                              'mirror that may carry owner-only nodes')
-        exclude += _rules.owner_only_names(doc.get('proxies') or [], eff_prefixes)
+        if eff_prefixes:
+            exclude += _rules.owner_only_names(doc.get('proxies') or [], eff_prefixes)
+        if policy.owner_only_nodes:
+            exclude.extend(
+                str(p.get('name') or '')
+                for p in (doc.get('proxies') or [])
+                if isinstance(p, dict) and policy.is_owner_only_node(str(p.get('name') or ''))
+            )
     if isinstance(doc, dict):
         proxies = doc.get('proxies') or []
-        drop: set = set()
-        if exclude or pool_dead:
-            drop, pool_dropped, floor_hit = plan_drop(
-                proxies, doc.get('rules') or [], exclude, pool_dead or [])
-            _rules.assert_no_owner_only(
-                [p for p in proxies if isinstance(p, dict) and p.get('name') not in drop],
-                include_owner_only,
-                eff_prefixes)
-        kept = [p for p in proxies if not (isinstance(p, dict) and p.get('name') in drop)]
+        rules_src = list(doc.get('rules') or [])
         groups_src = doc.get('proxy-groups') or []
         groups = [dict(g, proxies=list(g['proxies']))
                   if isinstance(g, dict) and isinstance(g.get('proxies'), list)
                   else (dict(g) if isinstance(g, dict) else g)
                   for g in groups_src]
+        rules = list(rules_src)
+        owner_stripped = False
+        if not include_owner_only and policy.owner_only_groups:
+            next_groups, next_rules = strip_owner_only_groups_and_rules(
+                groups, rules, policy.owner_only_groups)
+            if len(next_groups) != len(groups) or len(next_rules) != len(rules):
+                owner_stripped = True
+            groups, rules = next_groups, next_rules
+        drop: set = set()
+        if exclude or pool_dead:
+            drop, pool_dropped, floor_hit = plan_drop(
+                proxies, rules, exclude, pool_dead or [])
+            _rules.assert_no_owner_only(
+                [p for p in proxies if isinstance(p, dict) and p.get('name') not in drop],
+                include_owner_only,
+                eff_prefixes)
+        kept = [p for p in proxies if not (isinstance(p, dict) and p.get('name') in drop)]
+        if not include_owner_only and policy.owner_only_nodes:
+            for p in kept:
+                if isinstance(p, dict) and policy.is_owner_only_node(str(p.get('name') or '')):
+                    raise ValueError('owner-only node survived full mirror render')
         if drop:
             groups = prune_groups(groups, drop)
         kept_names = [p['name'] for p in kept
                       if isinstance(p, dict) and p.get('name')]
         completed = ensure_all_nodes_in_match_target(
-            groups, doc.get('rules') or [], kept_names,
+            groups, rules, kept_names,
             (SUBSCRIBER_RELAY_GROUP, SUBSCRIBER_RELAY_MESH_NAME))
-        if drop or completed:
+        if drop or completed or owner_stripped:
             pruned = dict(doc)
             pruned['proxies'] = kept
             pruned['proxy-groups'] = groups
+            pruned['rules'] = rules
             out_bytes = _yaml.safe_dump(pruned, allow_unicode=True, sort_keys=False,
                                         default_flow_style=False).encode('utf-8')
             node_count = len(kept)
@@ -325,22 +363,39 @@ def _select_and_prune_stage(
     scope: str,
     include_owner_only: bool,
     prefixes: Tuple[str, ...],
+    tier_policy: Optional[TierPolicy] = None,
 ) -> Tuple[List[Dict[str, Any]], Optional[List[Any]], Optional[List[Any]]]:
     eff_exclude = list(exclude)
     if not include_owner_only and prefixes:
         eff_exclude.extend(_rules.owner_only_names(proxies, prefixes))
+    if not include_owner_only and tier_policy is not None and tier_policy.owner_only_nodes:
+        eff_exclude.extend(
+            str(p['name'])
+            for p in proxies
+            if isinstance(p, dict) and p.get('name') and tier_policy.is_owner_only_node(str(p['name']))
+        )
     if scope == 'full':
         public_rules: Optional[List[Any]] = list(doc.get('rules') or [])
+        public_groups_src: List[Any] = list(doc.get('proxy-groups') or [])
+        if not include_owner_only and tier_policy is not None and tier_policy.owner_only_groups:
+            public_groups_src, public_rules = strip_owner_only_groups_and_rules(
+                public_groups_src, public_rules, tier_policy.owner_only_groups)
         drop, _, _ = plan_drop(proxies, public_rules, eff_exclude, pool_dead)
         picked = select_nodes_full(proxies, sorted(drop))
         kept_names = {p['name'] for p in picked}
         source_names = {str(p['name']) for p in proxies if isinstance(p, dict) and p.get('name')}
         public_groups: Optional[List[Any]] = prune_groups(
-            doc.get('proxy-groups') or [], drop | (source_names - kept_names))
+            public_groups_src, drop | (source_names - kept_names))
     else:
         picked = select_nodes(proxies, whitelist, eff_exclude + pool_dead)
         public_groups, public_rules = None, None
     _rules.assert_no_owner_only(picked, include_owner_only, prefixes)
+    if not include_owner_only and tier_policy is not None and tier_policy.owner_only_nodes:
+        if any(
+            isinstance(p, dict) and tier_policy.is_owner_only_node(str(p.get('name') or ''))
+            for p in picked
+        ):
+            raise ValueError('owner-only node survived selection stage')
     if not [p['name'] for p in picked]:
         raise ValueError('render produced zero nodes; refusing to publish an empty subscription')
     return picked, public_groups, public_rules
@@ -356,6 +411,8 @@ def _apply_user_overlays_stage(
     user_name: str,
     user_id: str,
     include_owner_only: bool,
+    user_plan: str = 'paid',
+    tier_policy: Optional[TierPolicy] = None,
     ingress_entries: Optional[List[Dict[str, Any]]],
     owner_feed_proxies: Optional[List[Dict[str, Any]]],
     owner_feed_config: Optional[_owner_feed.OwnerFeedConfig],
@@ -410,6 +467,21 @@ def _apply_user_overlays_stage(
             if drop_items:
                 final_groups = prune_subscriber_groups(
                     final_groups, drop_items, final_rules or [])
+        if pool_feed_proxies and not include_owner_only and user_plan == 'free' and tier_policy is not None:
+            if tier_policy.free_pool_feed_mode == 'none':
+                pool_feed_proxies = None
+            else:
+                filtered_pool = [
+                    p for p in pool_feed_proxies
+                    if isinstance(p, dict)
+                    and not tier_policy.is_limited_node(str(p.get('name') or ''))
+                ]
+                if tier_policy.free_pool_feed_mode == 'non_residential':
+                    filtered_pool = [
+                        p for p in filtered_pool
+                        if not _pool_feed._is_residential_proxy_name(str(p.get('name') or ''))
+                    ]
+                pool_feed_proxies = filtered_pool or None
         if pool_feed_proxies:
             existing_pool_names = {str(p.get('name') or '') for p in picked if isinstance(p, dict)}
             added_pool, pool_group = _pool_feed.build_overlay(
@@ -511,6 +583,8 @@ def _apply_user_overlays_stage(
             pname = str(p.get('name') or '')
             if _rules._strip_prefix(pname).startswith('[owner]'):
                 raise ValueError('owner-only node survived render for non-admin recipient')
+            if tier_policy is not None and tier_policy.is_owner_only_node(pname):
+                raise ValueError('owner-only node survived render for non-admin recipient')
             srv = str(p.get('server') or '').strip()
             if srv and srv in blocked_servers:
                 raise ValueError('owner-feed server survived render for non-admin recipient')
@@ -539,10 +613,32 @@ def _assemble_groups_and_rules_stage(
     pool_group: Optional[Dict[str, Any]] = None,
     pool_regional_groups: Optional[List[Dict[str, Any]]] = None,
     has_user_creds: bool,
+    include_owner_only: bool = False,
+    user_plan: str = 'paid',
+    tier_policy: Optional[TierPolicy] = None,
 ) -> Tuple[Optional[List[Any]], Optional[List[Any]]]:
     names = [p['name'] for p in picked]
     relay_hops = {SUBSCRIBER_RELAY_GROUP, SUBSCRIBER_RELAY_MESH_NAME}
+    free_tier_active = (
+        not include_owner_only
+        and user_plan == 'free'
+        and tier_policy is not None
+        and tier_policy.is_active()
+    )
     if scope != 'full':
+        if free_tier_active and tier_policy is not None:
+            filtered = [
+                p for p in picked
+                if not (
+                    isinstance(p, dict)
+                    and str(p.get('name') or '') not in relay_hops
+                    and tier_policy.is_limited_node(str(p.get('name') or ''))
+                )
+            ]
+            if not filtered:
+                raise ValueError('free-tier render produced zero nodes; refusing to publish')
+            picked[:] = filtered
+            names = [p['name'] for p in picked]
         auto = dict(PUBLIC_GROUPS[1])
         auto['proxies'] = [
             n for n in names
@@ -613,9 +709,30 @@ def _assemble_groups_and_rules_stage(
         _wire_group(owner_feed_group)
     elif owner_feed_target:
         _wire_target(owner_feed_target)
+    tier_hidden: set = set()
+    if free_tier_active and scope == 'full' and tier_policy is not None:
+        new_picked, final_groups, final_rules, tier_hidden = apply_free_tier_policy(
+            picked, final_groups or [], final_rules or [], tier_policy,
+            relay_hops=relay_hops,
+        )
+        if not [p['name'] for p in new_picked]:
+            raise ValueError('free-tier render produced zero nodes; refusing to publish')
+        picked[:] = new_picked
+        names = [p['name'] for p in picked]
     ensure_all_nodes_in_match_target(
         final_groups or [], final_rules or [], names,
-        tuple(relay_hops | set(owner_feed_names)))
+        tuple(relay_hops | set(owner_feed_names) | tier_hidden))
+    if free_tier_active and tier_policy is not None:
+        match_target = _match_target(final_rules or [])
+        for g in final_groups or []:
+            if not isinstance(g, dict) or g.get('name') not in (match_target, 'AUTO'):
+                continue
+            for m in (g.get('proxies') or []):
+                ms = str(m)
+                if ms in tier_hidden or tier_policy.is_limited_node(ms):
+                    raise ValueError(
+                        f'free-tier leak gate: limited member {ms!r} appeared in group {g.get("name")!r}'
+                    )
     if has_user_creds:
         final_rules = with_server_direct_rules(final_rules or [], picked)
     for g in final_groups or []:
@@ -650,9 +767,11 @@ def _render(source_path: Path, share_nodes_path: Path, exclude_path: Path,
             cred_map: Optional[List[Dict[str, Any]]] = None,
             other_secrets: Optional[List[str]] = None,
             pool_dead_path: Optional[Path] = None,
+            tier_policy_path: Optional[Path] = None,
             user_name: str = '',
             user_id: str = '',
             include_owner_only: bool = False,
+            user_plan: str = 'paid',
             scope: str = 'whitelist',
             ingress_entries: Optional[List[Dict[str, Any]]] = None,
             owner_feed_proxies: Optional[List[Dict[str, Any]]] = None,
@@ -664,12 +783,15 @@ def _render(source_path: Path, share_nodes_path: Path, exclude_path: Path,
     cfg = config or current_config(scope=scope)
     exclude = load_json_list(exclude_path)
     pool_dead = load_json_list(pool_dead_path) if pool_dead_path else []
+    eff_tp = tier_policy_path if tier_policy_path is not None else (share_nodes_path.parent / 'tier-policy.json')
     if cfg.scope == 'full' and user_credentials is None:
         return _render_full_mirror(source_path, out_path, meta_path,
                                    exclude=exclude, pool_dead=pool_dead,
                                    include_owner_only=include_owner_only,
+                                   tier_policy_path=eff_tp,
                                    config=cfg)
 
+    tier_policy = load_tier_policy(eff_tp)
     source_bytes = source_path.read_bytes()
     doc = _sh.yaml_load(source_bytes)
     if not isinstance(doc, dict):
@@ -681,6 +803,7 @@ def _render(source_path: Path, share_nodes_path: Path, exclude_path: Path,
         doc, proxies, whitelist, exclude, pool_dead,
         scope=cfg.scope, include_owner_only=include_owner_only,
         prefixes=_effective_owner_prefixes(cfg.owner_only_prefixes),
+        tier_policy=tier_policy,
     )
     (
         picked, final_groups, final_rules, relay_dropped, relay_added,
@@ -693,6 +816,8 @@ def _render(source_path: Path, share_nodes_path: Path, exclude_path: Path,
         user_name=user_name,
         user_id=user_id,
         include_owner_only=include_owner_only,
+        user_plan=user_plan,
+        tier_policy=tier_policy,
         ingress_entries=ingress_entries,
         owner_feed_proxies=owner_feed_proxies,
         owner_feed_config=owner_feed_config,
@@ -712,6 +837,9 @@ def _render(source_path: Path, share_nodes_path: Path, exclude_path: Path,
         pool_group=pool_group,
         pool_regional_groups=pool_regional_groups,
         has_user_creds=(user_credentials is not None),
+        include_owner_only=include_owner_only,
+        user_plan=user_plan,
+        tier_policy=tier_policy,
     )
     body = _serialize_and_gate_stage(picked, final_groups, final_rules, other_secrets=other_secrets)
     body_bytes = body.encode('utf-8')
@@ -734,13 +862,20 @@ def _render(source_path: Path, share_nodes_path: Path, exclude_path: Path,
 
 
 def check_leaks(out_text: str, whitelist: List[str], proxies: List[Dict[str, Any]],
-                scope: str = 'whitelist') -> List[str]:
+                scope: str = 'whitelist',
+                tier_policy: Optional[TierPolicy] = None) -> List[str]:
     """Fail if non-shareable material appears in the public output."""
     bad: List[str] = []
     if scope == 'full':
         for name in (p.get('name') or '' for p in proxies):
             if any(name.startswith(pre) for pre in LOOP_GUARD_PREFIXES) and name in out_text:
                 bad.append(f'loop-guard:{name}')
+            if tier_policy is not None and name and tier_policy.is_owner_only_node(str(name)) and name in out_text:
+                bad.append(f'owner-only-node:{name}')
+        if tier_policy is not None:
+            for gname in tier_policy.owner_only_groups:
+                if gname and gname in out_text:
+                    bad.append(f'owner-only-group:{gname}')
         return sorted(set(bad))
     wl = set(whitelist)
     secret_keys = ('uuid', 'password', 'public-key', 'private-key')
@@ -777,15 +912,16 @@ def main() -> int:
 
     paths = default_paths()
     meta = render(paths['source'], paths['share_nodes'], paths['exclude'], paths['out'], paths['meta'],
-                  pool_dead_path=paths['pool_dead'])
+                  pool_dead_path=paths['pool_dead'], tier_policy_path=paths['tier_policy'])
     print(json.dumps(meta, ensure_ascii=False))
 
     if args.check_leaks:
         src_doc = _sh.yaml_load(paths['source'].read_bytes())
         wl = load_json_list(paths['share_nodes'])
         out_text = paths['out'].read_text(encoding='utf-8')
+        policy = load_tier_policy(paths['tier_policy'])
         bad = check_leaks(out_text, wl, src_doc.get('proxies') or [],
-                          scope=share_scope())
+                          scope=share_scope(), tier_policy=policy)
         if bad:
             print('LEAK DETECTED:\n  ' + '\n  '.join(bad), file=sys.stderr)
             return 2

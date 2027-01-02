@@ -121,6 +121,7 @@ const DashboardInner: React.FC<DashboardPageProps> = ({ data }) => {
   const [regenSubmitting, setRegenSubmitting] = useState(false);
   const { user } = data;
   const isAdmin = data.role === "admin" || user.role === "admin";
+  const isPaid = isAdmin || user.plan === "paid";
   const hasRestriction = Boolean(data.statusReason);
   const initial = (user.username.trim().slice(0, 1) || "?").toUpperCase();
 
@@ -323,6 +324,10 @@ const DashboardInner: React.FC<DashboardPageProps> = ({ data }) => {
               label={isAdmin ? "管理员" : "成员"}
               tone={isAdmin ? "accent" : "neutral"}
               icon={isAdmin ? "shield" : "user"}
+            />
+            <Tag
+              label={isPaid ? "付费版" : "免费版"}
+              tone={isPaid ? "emerald" : "neutral"}
             />
             <Tag
               label={hasRestriction ? "服务受限" : "状态正常"}

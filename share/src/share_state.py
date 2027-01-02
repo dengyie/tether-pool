@@ -79,7 +79,7 @@ class ShareState:
         and pool-dead.json are optional (render reads a missing one as empty), so a
         fresh install without them must still render; the source pool is
         mandatory and its absence raises."""
-        for key in ('source', 'share_nodes', 'exclude', 'pool_dead'):
+        for key in ('source', 'share_nodes', 'exclude', 'pool_dead', 'tier_policy'):
             try:
                 data = self.paths[key].read_bytes()
             except FileNotFoundError:
@@ -381,6 +381,7 @@ class ShareState:
         self._hash_inputs(h)
         h.update(hashlib.sha256(
             json.dumps({'c': creds, 'm': cred_map, 'r': user.get('role'),
+                        'pl': users.effective_plan(user),
                         'i': ingress_digest, 'o': owner_digest, 'of': owner_fp,
                         'p': pool_digest, 'pf': pool_fp},
                        sort_keys=True,
@@ -403,6 +404,7 @@ class ShareState:
                 self.paths['exclude'], out_path, None,
                 user=user, cred_map=cred_map, other_secrets=other_secrets,
                 pool_dead_path=self.paths['pool_dead'],
+                tier_policy_path=self.paths['tier_policy'],
                 ingress_entries=ingress_entries,
                 owner_feed_proxies=owner_proxies,
                 owner_feed_config=owner_cfg,
@@ -453,13 +455,16 @@ class ShareState:
                     f'{user.get("username")}: {e!r}\n')
         return body_path, stale
 
-    def gateway_nodes(self, *, include_owner_only: bool = True, relay: bool = True) -> tuple:
+    def gateway_nodes(self, *, include_owner_only: bool = True, relay: bool = True,
+                      plan: str = 'paid') -> tuple:
         """Node rows for /nodes from the self-maintained pool (verdicts come
         from our own probes through the gateway, see node_pool):
         [{name,type,udp,status,alive,delay,checkedAt,fails,since}]. No
         server/uuid ever leaves. ([], error) while the pool has no verdicts."""
         snap = self.pool.snapshot()
         export_list = gateway_probe.export_nodes(self.paths['source'])
+        tier_policy = render_rules.load_tier_policy(self.paths.get('tier_policy'))
+        is_free_view = (not include_owner_only and str(plan or 'paid').strip().lower() == 'free')
         hidden: set[str] = set()
         allowed: Optional[set[str]] = None
         prefixes: tuple[str, ...] = ()
@@ -469,6 +474,14 @@ class ShareState:
                 hidden.update(
                     str(n['name']) for n in export_list
                     if str(n['name']).startswith(prefixes))
+            if tier_policy.owner_only_nodes:
+                hidden.update(
+                    str(n['name']) for n in export_list
+                    if tier_policy.is_owner_only_node(str(n['name'])))
+            if is_free_view:
+                hidden.update(
+                    str(n['name']) for n in export_list
+                    if tier_policy.is_limited_node(str(n['name'])))
             try:
                 hidden.update(
                     str(x) for x in render_public.load_json_list(self.paths['exclude']))
@@ -495,6 +508,8 @@ class ShareState:
             if not include_owner_only and (
                 name in hidden
                 or (prefixes and name.startswith(prefixes))
+                or tier_policy.is_owner_only_node(name)
+                or (is_free_view and tier_policy.is_limited_node(name))
                 or (allowed is not None and name not in allowed)
             ):
                 continue
@@ -519,7 +534,7 @@ class ShareState:
                 'source': ('ip-pool' if name.startswith(pool_feed.POOL_PREFIX) else 'core'),
             })
 
-        if self.pool_feed_enabled():
+        if self.pool_feed_enabled() and not (is_free_view and tier_policy.free_pool_feed_mode == 'none'):
             pool_proxies, pool_cfg = self._pool_feed_proxies()
             if pool_proxies and pool_cfg is not None:
                 display_meta, disk_fetched, _ = pool_feed.load_display_meta(pool_cfg)
@@ -536,6 +551,11 @@ class ShareState:
                         continue
                     pname = str(p.get('name') or '').strip()
                     if not pname or pname in seen_names:
+                        continue
+                    if is_free_view and tier_policy.free_pool_feed_mode == 'non_residential':
+                        if pool_feed._is_residential_proxy_name(pname):
+                            continue
+                    if is_free_view and tier_policy.is_limited_node(pname):
                         continue
                     bare = render_rules._strip_prefix(pname)
                     suffix = bare[len(pool_cfg.prefix):] if bare.startswith(pool_cfg.prefix) else bare
@@ -602,6 +622,7 @@ class ShareState:
                     self.paths['source'], self.paths['share_nodes'],
                     self.paths['exclude'], self.paths['out'], self.paths['meta'],
                     pool_dead_path=self.paths['pool_dead'],
+                    tier_policy_path=self.paths['tier_policy'],
                 )
                 self.last_inputs_sha = inputs_sha
                 self.last_meta = meta

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import ipaddress
+import json
 import math
 import os
 from pathlib import Path
@@ -730,6 +731,329 @@ def relay_pool_group_for() -> Dict[str, Any]:
         'lazy': False,
         'proxies': [SUBSCRIBER_RELAY_GROUP, SUBSCRIBER_RELAY_MESH_NAME],
     }
+
+
+VALID_FREE_POOL_FEED_MODES = ('all', 'non_residential', 'none')
+DEFAULT_FREE_SPECIALTY_GROUPS: Tuple[str, ...] = (
+    '🎯Google', 'gpt', 'claude', 'muse', 'grok',
+)
+
+
+@dataclass(frozen=True)
+class TierPolicy:
+    """Declarative owner-only and free/paid tier isolation policy."""
+
+    owner_only_nodes: Tuple[str, ...] = ()
+    owner_only_groups: Tuple[str, ...] = ()
+    limited_nodes: Tuple[str, ...] = ()
+    limited_prefixes: Tuple[str, ...] = ()
+    limited_name_patterns: Tuple[str, ...] = ()
+    free_specialty_groups: Tuple[str, ...] = DEFAULT_FREE_SPECIALTY_GROUPS
+    free_pool_feed_mode: str = 'all'
+    free_split_youtube_to_proxy: bool = False
+
+    def is_active(self) -> bool:
+        return bool(
+            self.owner_only_nodes
+            or self.owner_only_groups
+            or self.limited_nodes
+            or self.limited_prefixes
+            or self.limited_name_patterns
+            or self.free_pool_feed_mode != 'all'
+            or self.free_split_youtube_to_proxy
+        )
+
+    def is_owner_only_node(self, name: str) -> bool:
+        text = str(name or '')
+        if not text or not self.owner_only_nodes:
+            return False
+        bare = _strip_prefix(text)
+        owners = set(self.owner_only_nodes)
+        return text in owners or bare in owners
+
+    def is_limited_node(self, name: str) -> bool:
+        text = str(name or '')
+        if not text:
+            return False
+        bare = _strip_prefix(text)
+        if self.limited_nodes:
+            limited = set(self.limited_nodes)
+            if text in limited or bare in limited:
+                return True
+        if self.limited_prefixes and (
+            bare.startswith(self.limited_prefixes)
+            or text.startswith(self.limited_prefixes)
+        ):
+            return True
+        for pat in self.limited_name_patterns:
+            if not pat:
+                continue
+            if re.search(rf'(?<![A-Za-z0-9]){re.escape(pat)}(?![A-Za-z0-9])', bare, re.IGNORECASE):
+                return True
+        return False
+
+
+def _policy_str_tuple(raw: Dict[str, Any], key: str,
+                      default: Tuple[str, ...] = (), *, path: Path) -> Tuple[str, ...]:
+    if key not in raw:
+        return default
+    val = raw[key]
+    if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
+        raise ValueError(f'{path}: "{key}" must be a list of strings')
+    return tuple(dict.fromkeys(x.strip() for x in val if x.strip()))
+
+
+def load_tier_policy(path: Optional[Path]) -> TierPolicy:
+    """Load tier-policy.json; missing file is a no-op, malformed file fails closed."""
+    if path is None or not path.exists():
+        return TierPolicy()
+    try:
+        raw = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f'{path}: invalid tier policy JSON: {exc}') from exc
+    if not isinstance(raw, dict):
+        raise ValueError(f'{path}: expected a JSON object')
+    mode = raw.get('free_pool_feed_mode', 'all')
+    if not isinstance(mode, str) or mode.strip() not in VALID_FREE_POOL_FEED_MODES:
+        raise ValueError(
+            f'{path}: "free_pool_feed_mode" must be one of {VALID_FREE_POOL_FEED_MODES}'
+        )
+    split_yt = raw.get('free_split_youtube_to_proxy', False)
+    if not isinstance(split_yt, bool):
+        raise ValueError(f'{path}: "free_split_youtube_to_proxy" must be a boolean')
+    return TierPolicy(
+        owner_only_nodes=_policy_str_tuple(raw, 'owner_only_nodes', path=path),
+        owner_only_groups=_policy_str_tuple(raw, 'owner_only_groups', path=path),
+        limited_nodes=_policy_str_tuple(raw, 'limited_nodes', path=path),
+        limited_prefixes=_policy_str_tuple(raw, 'limited_prefixes', path=path),
+        limited_name_patterns=_policy_str_tuple(raw, 'limited_name_patterns', path=path),
+        free_specialty_groups=_policy_str_tuple(
+            raw, 'free_specialty_groups', DEFAULT_FREE_SPECIALTY_GROUPS, path=path
+        ),
+        free_pool_feed_mode=mode.strip(),
+        free_split_youtube_to_proxy=split_yt,
+    )
+
+
+def _rule_target(rule: Any) -> Optional[str]:
+    parts = [x.strip() for x in str(rule).split(',')]
+    if len(parts) < 2:
+        return None
+    if parts[0].upper() == 'MATCH':
+        return parts[1]
+    if len(parts) < 3:
+        return None
+    if parts[-1].lower() in ('no-resolve', 'src') and len(parts) >= 4:
+        return parts[-2]
+    return parts[-1]
+
+
+def strip_owner_only_groups_and_rules(
+    groups: List[Any],
+    rules: List[Any],
+    owner_only_groups: Tuple[str, ...],
+) -> Tuple[List[Any], List[Any]]:
+    """Remove owner-only groups, group references, and rules targeting them."""
+    drop_groups = {str(g).strip() for g in (owner_only_groups or ()) if str(g).strip()}
+    if not drop_groups:
+        return list(groups or []), list(rules or [])
+    kept_groups = [
+        g for g in (groups or [])
+        if not (isinstance(g, dict) and str(g.get('name') or '') in drop_groups)
+    ]
+    kept_groups = prune_groups(kept_groups, drop_groups)
+    kept_rules = [r for r in (rules or []) if _rule_target(r) not in drop_groups]
+    return kept_groups, kept_rules
+
+
+_YOUTUBE_MEDIA_DOMAINS = frozenset({
+    'youtube.com', 'googlevideo.com', 'ytimg.com', 'youtu.be',
+    'ggpht.com', 'gvt0.com', 'gvt1.com', 'gvt2.com', 'gvt3.com',
+})
+
+
+def rewrite_youtube_rules_to_target(
+    rules: List[Any],
+    specialty_groups: Tuple[str, ...],
+    target: str = 'PROXY',
+) -> List[Any]:
+    """Rewrite YouTube media rules from specialty groups to ``target`` (keeps accounts.youtube.com)."""
+    spec = set(specialty_groups or ())
+    if not spec:
+        return list(rules or [])
+    out: List[Any] = []
+    for r in rules or []:
+        parts = [x.strip() for x in str(r).split(',')]
+        if (
+            len(parts) >= 3
+            and parts[0].upper() in ('DOMAIN', 'DOMAIN-SUFFIX')
+            and parts[1].lower() in _YOUTUBE_MEDIA_DOMAINS
+            and parts[2] in spec
+        ):
+            parts[2] = target
+            out.append(','.join(parts))
+        else:
+            out.append(r)
+    return out
+
+
+def apply_free_tier_policy(
+    picked: List[Dict[str, Any]],
+    groups: List[Any],
+    rules: List[Any],
+    policy: TierPolicy,
+    *,
+    relay_hops: set,
+) -> Tuple[List[Dict[str, Any]], List[Any], List[Any], set]:
+    """Isolate limited nodes out of PROXY/AUTO while preserving specialty groups."""
+    match_target = _match_target(rules or [])
+    cur_rules = (
+        rewrite_youtube_rules_to_target(rules or [], policy.free_specialty_groups, match_target)
+        if policy.free_split_youtube_to_proxy
+        else list(rules or [])
+    )
+    cur_groups: List[Any] = [
+        dict(g, proxies=list(g['proxies']))
+        if isinstance(g, dict) and isinstance(g.get('proxies'), list)
+        else (dict(g) if isinstance(g, dict) else g)
+        for g in (groups or [])
+    ]
+    limited_proxies = {
+        str(p['name'])
+        for p in picked
+        if isinstance(p, dict)
+        and p.get('name')
+        and str(p['name']) not in relay_hops
+        and policy.is_limited_node(str(p['name']))
+    }
+    group_names = {str(g.get('name')) for g in cur_groups if isinstance(g, dict) and g.get('name')}
+    specialty_set = set(policy.free_specialty_groups) & group_names
+    protected_groups = specialty_set | {match_target, 'AUTO', SUBSCRIBER_RELAY_MESH_GROUP}
+    builtins = {'DIRECT', 'REJECT'}
+
+    limited_only_groups: set = set()
+    changed = True
+    while changed:
+        changed = False
+        limited_all = limited_proxies | limited_only_groups
+        for p in picked:
+            if not isinstance(p, dict):
+                continue
+            pname = str(p.get('name') or '')
+            if not pname or pname in relay_hops or pname in limited_proxies:
+                continue
+            dp = str(p.get('dialer-proxy') or '')
+            if dp and dp in limited_all:
+                limited_proxies.add(pname)
+                changed = True
+        limited_all = limited_proxies | limited_only_groups
+        for g in cur_groups:
+            if not isinstance(g, dict):
+                continue
+            gname = str(g.get('name') or '')
+            if not gname or gname in protected_groups or gname in limited_only_groups:
+                continue
+            if g.get('use'):
+                continue
+            members = [str(m) for m in (g.get('proxies') or []) if str(m) not in builtins]
+            if members and all(m in limited_all for m in members):
+                limited_only_groups.add(gname)
+                changed = True
+
+    limited_all = limited_proxies | limited_only_groups
+    if limited_all:
+        cur_groups = [
+            (
+                dict(g, proxies=([m for m in g['proxies'] if str(m) not in limited_all] or ['DIRECT']))
+                if (
+                    isinstance(g, dict)
+                    and isinstance(g.get('proxies'), list)
+                    and str(g.get('name') or '') not in specialty_set
+                    and str(g.get('name') or '') not in limited_only_groups
+                    and str(g.get('name') or '') != SUBSCRIBER_RELAY_MESH_GROUP
+                )
+                else g
+            )
+            for g in cur_groups
+        ]
+
+    groups_by_name = {str(g.get('name')): g for g in cur_groups if isinstance(g, dict) and g.get('name')}
+    proxies_by_name = {str(p.get('name')): p for p in picked if isinstance(p, dict) and p.get('name')}
+    skip_expand = {match_target, 'AUTO', 'DIRECT', 'REJECT', SUBSCRIBER_RELAY_MESH_GROUP}
+
+    required_groups: set = set()
+    required_proxies: set = set()
+    queue: List[str] = list(specialty_set)
+    visited_groups: set = set()
+    visited_dialers: set = set()
+
+    def _follow_dialers(proxy_name: str) -> None:
+        cur_name = proxy_name
+        while cur_name and cur_name not in visited_dialers:
+            visited_dialers.add(cur_name)
+            node = proxies_by_name.get(cur_name)
+            if node is None:
+                break
+            dp = str(node.get('dialer-proxy') or '')
+            if not dp or dp in skip_expand:
+                break
+            if dp in proxies_by_name:
+                required_proxies.add(dp)
+                cur_name = dp
+            elif dp in groups_by_name:
+                if dp not in visited_groups:
+                    queue.append(dp)
+                break
+            else:
+                break
+
+    while queue:
+        gname = queue.pop(0)
+        if gname in visited_groups or gname in skip_expand:
+            continue
+        grp = groups_by_name.get(gname)
+        if grp is None:
+            continue
+        visited_groups.add(gname)
+        if gname not in specialty_set:
+            required_groups.add(gname)
+        for member in (grp.get('proxies') or []):
+            m = str(member)
+            if not m or m in skip_expand:
+                continue
+            if m in groups_by_name:
+                if m not in visited_groups:
+                    queue.append(m)
+            elif m in proxies_by_name:
+                required_proxies.add(m)
+                _follow_dialers(m)
+
+    keep_limited = limited_proxies & required_proxies
+    drop_limited = limited_proxies - keep_limited
+    keep_limited_groups = limited_only_groups & required_groups
+    drop_limited_groups = limited_only_groups - keep_limited_groups
+
+    new_picked = [
+        p for p in picked
+        if not (isinstance(p, dict) and str(p.get('name') or '') in drop_limited)
+    ]
+    next_groups: List[Any] = []
+    for g in cur_groups:
+        if not isinstance(g, dict):
+            next_groups.append(g)
+            continue
+        gname = str(g.get('name') or '')
+        if gname in drop_limited_groups:
+            continue
+        if gname in keep_limited_groups:
+            next_groups.append(dict(g, hidden=True))
+        else:
+            next_groups.append(g)
+
+    to_prune = drop_limited | drop_limited_groups
+    if to_prune:
+        next_groups = prune_subscriber_groups(next_groups, to_prune, cur_rules)
+    return new_picked, next_groups, cur_rules, (keep_limited | keep_limited_groups)
 
 
 def substitute_credentials(picked: List[Dict[str, Any]],

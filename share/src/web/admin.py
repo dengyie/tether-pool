@@ -141,6 +141,11 @@ class AdminRoutesMixin:
         except ValueError:
             self._redirect('/admin?err=' + quote('配额/有效期/重置日格式不正确'))
             return
+        raw_plan = self._field(form, 'plan').strip().lower()
+        plan = raw_plan or 'free'
+        if plan not in users.VALID_PLANS:
+            self._redirect('/admin?err=' + quote('套餐类型仅支持 free 或 paid'))
+            return
         notes = self._field(form, 'notes').strip()
         if quota_gb < 0 or expire_days < 0:
             self._redirect('/admin?err=' + quote('配额/有效期天数不能为负数'))
@@ -148,6 +153,7 @@ class AdminRoutesMixin:
         try:
             rec = users.create_user(
                 users.users_file(), username, password,
+                plan=plan,
                 quota_bytes=int(quota_gb * (1 << 30)) if quota_gb > 0 else 0,
                 reset_day=reset_day,
                 expire_ts=int(time.time() + expire_days * 86400) if expire_days > 0 else 0,
@@ -175,7 +181,7 @@ class AdminRoutesMixin:
                 token_store.revoke_by_id(tokens_path, tok_rec['id'])
                 raise
         self._audit(admin['username'], 'user.create', target=username,
-                    quota_gb=quota_gb, expire_days=expire_days, reset_day=reset_day)
+                    plan=plan, quota_gb=quota_gb, expire_days=expire_days, reset_day=reset_day)
         url = f'{self._ctx.pages.public_host()}/sub/{plaintext}'
         body = self._ctx.pages.reveal_page(
             url, back='/admin', title_note=f'新用户 {username}',
@@ -243,6 +249,16 @@ class AdminRoutesMixin:
                 self._audit(admin['username'], 'user.set-email',
                             target=target['username'])
                 self._redirect('/admin?msg=' + quote(f'[{target["username"]}] 邮箱已更新'))
+            elif action == 'set-plan':
+                plan = value.lower()
+                if plan not in users.VALID_PLANS:
+                    self._redirect('/admin?err=' + quote('套餐类型仅支持 free 或 paid'))
+                    return
+                users.set_plan(users.users_file(), uid, plan)
+                self._audit(admin['username'], 'user.set-plan',
+                            target=target['username'], value=plan)
+                label = '付费版' if plan == 'paid' else '免费版'
+                self._redirect('/admin?msg=' + quote(f'[{target["username"]}] 套餐已切换为 {label}'))
             elif action in ('disable', 'enable'):
                 status = 'disabled' if action == 'disable' else 'active'
                 users.set_status(users.users_file(), uid, status)

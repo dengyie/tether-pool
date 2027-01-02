@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, Iterable, List, Optional
 
+import users as _users
 from ui.shell import VISIBLE_BRAND, _shell
 
 
@@ -17,6 +18,7 @@ def _admin_user_row(
         'id': str(u.get('id') or ''),
         'username': str(u.get('username') or ''),
         'role': str(u.get('role') or 'user'),
+        'plan': _users.effective_plan(u),
         'status': str(u.get('status') or 'active'),
         'email': str(u.get('email') or ''),
         'notes': str(u.get('notes') or ''),

@@ -96,6 +96,7 @@ function syncAdminUrl(next: AdminWorkspaceTab): void {
 type StatusBucket = "all" | "active" | "warning" | "disabled";
 
 type AdminActionType =
+  | "set-plan"
   | "set-quota"
   | "adjust-quota"
   | "set-expire"
@@ -126,6 +127,7 @@ const ACTION_OPTIONS: {
   noValue?: boolean;
   danger?: boolean;
 }[] = [
+  { value: "set-plan", label: "切换套餐 (Free/Paid)", placeholder: "选择 free 或 paid" },
   { value: "set-quota", label: "设配额 (GB)", placeholder: "输入 GB 数值（0 为不限）" },
   { value: "adjust-quota", label: "增减配额 (GB)", placeholder: "输入正负 GB，如 +10 或 -5" },
   { value: "set-expire", label: "设到期 (天数)", placeholder: "输入有效天数（0 为不限）" },
@@ -137,6 +139,7 @@ const ACTION_OPTIONS: {
 ];
 
 const ACTION_LABEL: Record<AdminActionType, string> = {
+  "set-plan": "切换套餐 (Free/Paid)",
   "set-quota": "设配额 (GB)",
   "adjust-quota": "增减配额 (GB)",
   "set-expire": "设到期 (天数)",
@@ -176,6 +179,22 @@ function validateManageAction(
   }
 
   const trimmed = rawValue.trim();
+
+  if (action === "set-plan") {
+    const plan = trimmed.toLowerCase();
+    if (plan !== "free" && plan !== "paid") {
+      return { ok: false, error: "请选择有效的套餐（free 或 paid）" };
+    }
+    if (user.role === "admin" && plan === "free") {
+      return { ok: false, error: "管理员账号固定为付费版，不可降级为免费版" };
+    }
+    return {
+      ok: true,
+      submitAction: "set-plan",
+      submitValue: plan,
+      displayValue: plan === "paid" ? "付费版 (Paid)" : "免费版 (Free)",
+    };
+  }
 
   if (action === "set-quota") {
     if (!trimmed) {
@@ -872,6 +891,11 @@ export const AdminPage: React.FC<AdminPageProps> = ({ data }) => {
                                   {u.role === "admin" && (
                                     <Tag tone="accent" size="sm" label="admin" />
                                   )}
+                                  <Tag
+                                    tone={u.role === "admin" || u.plan === "paid" ? "emerald" : "neutral"}
+                                    size="sm"
+                                    label={u.role === "admin" || u.plan === "paid" ? "付费版" : "免费版"}
+                                  />
                                 </div>
                                 {(u.email || u.notes) && (
                                   <div className="mt-0.5 flex flex-wrap items-center gap-x-2 text-[11.5px] text-[var(--ink-3)]">
@@ -975,7 +999,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({ data }) => {
               description: "计量口径、订阅 401 阻断与凭据轮换机制",
               icon: "info",
               content:
-                "用量仅统计自建节点及计量中转入口上报字节；配额超限、到期或停用都会让订阅返回 401（客户端自动更新失败）。真踢出已导入节点仍需节点侧轮换凭据。所有管理操作与安全事件均记录在「审计流水」页（支持 CSV 导出）。",
+                "用量仅统计自建节点及计量中转入口上报字节；配额超限、到期或停用都会让订阅返回 401（客户端自动更新失败）。真踢出已导入节点仍需节点侧轮换凭据。免费版（Free）的 PROXY / AUTO 仅包含不限量节点与普通洁净 IP-Pool，限量节点仅保留于 Google / AI 专项组且 YouTube 媒体分流至 PROXY；付费版（Paid）可使用全部非站长私有节点。新建账号后如需接入中转池，请在服务端同步 MANGO-RELAY 凭据。所有管理操作与安全事件均记录在「审计流水」页（支持 CSV 导出）。",
             },
           ]}
           className="mc-glass !border-[var(--line)] !bg-[var(--paper-raised)]"
@@ -1062,6 +1086,11 @@ export const AdminPage: React.FC<AdminPageProps> = ({ data }) => {
                   {managedUser.role === "admin" && (
                     <Tag tone="accent" size="sm" label="admin" />
                   )}
+                  <Tag
+                    tone={managedUser.role === "admin" || managedUser.plan === "paid" ? "emerald" : "neutral"}
+                    size="sm"
+                    label={managedUser.role === "admin" || managedUser.plan === "paid" ? "付费版" : "免费版"}
+                  />
                   <Tag tone={managedStatus.tone} size="sm" label={managedStatus.label} />
                 </div>
               </div>
@@ -1122,8 +1151,19 @@ export const AdminPage: React.FC<AdminPageProps> = ({ data }) => {
                   aria-label={`为 ${managedUser.username} 选择操作`}
                   value={manageAction}
                   onChange={(e) => {
-                    setManageAction(e.target.value as AdminActionType);
-                    setManageValue("");
+                    const nextAction = e.target.value as AdminActionType;
+                    setManageAction(nextAction);
+                    if (nextAction === "set-plan") {
+                      setManageValue(
+                        managedUser.role === "admin"
+                          ? "paid"
+                          : managedUser.plan === "paid"
+                            ? "free"
+                            : "paid"
+                      );
+                    } else {
+                      setManageValue("");
+                    }
                     setManageError("");
                   }}
                   className="h-9 w-full rounded-lg border border-[var(--line-2)] bg-[var(--surface)] px-2.5 text-xs font-medium text-[var(--ink)] focus:border-[var(--accent)] focus:outline-none"
@@ -1143,35 +1183,55 @@ export const AdminPage: React.FC<AdminPageProps> = ({ data }) => {
                 hint={
                   manageAction === "regen-token"
                     ? "执行后将立即使旧链接失效，并跳转展示新订阅链接"
-                    : noValueRequired
-                      ? "当前操作无需填写参数，点击下方按钮后将弹出二次确认"
-                      : adjustDeltaPreview || activeOptMeta?.placeholder
+                    : manageAction === "set-plan"
+                      ? "切换后无需重启服务，用户下次拉取订阅即刻生效（管理员恒享付费版+私有节点）"
+                      : noValueRequired
+                        ? "当前操作无需填写参数，点击下方按钮后将弹出二次确认"
+                        : adjustDeltaPreview || activeOptMeta?.placeholder
                 }
               >
-                <input
-                  id="manage-action-value"
-                  name="value"
-                  type={manageAction === "reset-password" ? "password" : "text"}
-                  inputMode={
-                    manageAction === "set-quota" ||
-                    manageAction === "adjust-quota" ||
-                    manageAction === "set-expire"
-                      ? "decimal"
-                      : manageAction === "set-email"
-                        ? "email"
-                        : undefined
-                  }
-                  value={manageValue}
-                  disabled={noValueRequired}
-                  onChange={(e) => {
-                    setManageValue(e.target.value);
-                    if (manageError) setManageError("");
-                  }}
-                  placeholder={activeOptMeta?.placeholder || "参数"}
-                  aria-label={`${managedUser.username} 操作参数`}
-                  aria-invalid={manageError ? "true" : undefined}
-                  className="h-9 w-full rounded-lg border border-[var(--line-2)] bg-[var(--surface)] px-3 text-xs text-[var(--ink)] placeholder:text-[var(--ink-3)] focus:border-[var(--accent)] focus:outline-none disabled:cursor-not-allowed disabled:opacity-50"
-                />
+                {manageAction === "set-plan" ? (
+                  <select
+                    id="manage-action-value"
+                    name="value"
+                    value={manageValue || "free"}
+                    onChange={(e) => {
+                      setManageValue(e.target.value);
+                      if (manageError) setManageError("");
+                    }}
+                    aria-label={`${managedUser.username} 操作参数`}
+                    aria-invalid={manageError ? "true" : undefined}
+                    className="h-9 w-full rounded-lg border border-[var(--line-2)] bg-[var(--surface)] px-2.5 text-xs font-medium text-[var(--ink)] focus:border-[var(--accent)] focus:outline-none"
+                  >
+                    <option value="free">免费版 (Free)</option>
+                    <option value="paid">付费版 (Paid)</option>
+                  </select>
+                ) : (
+                  <input
+                    id="manage-action-value"
+                    name="value"
+                    type={manageAction === "reset-password" ? "password" : "text"}
+                    inputMode={
+                      manageAction === "set-quota" ||
+                      manageAction === "adjust-quota" ||
+                      manageAction === "set-expire"
+                        ? "decimal"
+                        : manageAction === "set-email"
+                          ? "email"
+                          : undefined
+                    }
+                    value={manageValue}
+                    disabled={noValueRequired}
+                    onChange={(e) => {
+                      setManageValue(e.target.value);
+                      if (manageError) setManageError("");
+                    }}
+                    placeholder={activeOptMeta?.placeholder || "参数"}
+                    aria-label={`${managedUser.username} 操作参数`}
+                    aria-invalid={manageError ? "true" : undefined}
+                    className="h-9 w-full rounded-lg border border-[var(--line-2)] bg-[var(--surface)] px-3 text-xs text-[var(--ink)] placeholder:text-[var(--ink-3)] focus:border-[var(--accent)] focus:outline-none disabled:cursor-not-allowed disabled:opacity-50"
+                  />
+                )}
               </FormField>
 
               <div className="pt-1">
@@ -1343,6 +1403,22 @@ export const AdminPage: React.FC<AdminPageProps> = ({ data }) => {
               type="text"
               className="h-9 w-full rounded-lg border border-[var(--line-2)] bg-[var(--paper)] px-3 text-sm text-[var(--ink)] focus:border-[var(--accent)] focus:outline-none"
             />
+          </FormField>
+
+          <FormField
+            label="用户套餐"
+            htmlFor="n-plan"
+            hint="免费版仅在 PROXY / AUTO 使用不限量节点，专项组保留高质量节点"
+          >
+            <select
+              id="n-plan"
+              name="plan"
+              defaultValue="free"
+              className="h-9 w-full rounded-lg border border-[var(--line-2)] bg-[var(--paper)] px-2.5 text-sm text-[var(--ink)] focus:border-[var(--accent)] focus:outline-none"
+            >
+              <option value="free">免费版 (Free)</option>
+              <option value="paid">付费版 (Paid)</option>
+            </select>
           </FormField>
 
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">

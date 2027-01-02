@@ -155,7 +155,8 @@ class MemberRoutesMixin:
         state = self._ctx.state
         is_admin = user.get('role') == 'admin'
         nodes, err = state.gateway_nodes(
-            include_owner_only=is_admin, relay=_user_has_relay(user))
+            include_owner_only=is_admin, relay=_user_has_relay(user),
+            plan=users.effective_plan(user))
         meta = state.read_meta()
         pool_p50, pool_p90 = _nodes_pool_latencies_ms(state)
         html_body = self._ctx.pages.nodes_page(
@@ -175,7 +176,8 @@ class MemberRoutesMixin:
         state = self._ctx.state
         is_admin = user.get('role') == 'admin'
         nodes, err = state.gateway_nodes(
-            include_owner_only=is_admin, relay=_user_has_relay(user))
+            include_owner_only=is_admin, relay=_user_has_relay(user),
+            plan=users.effective_plan(user))
         if not nodes and err:
             self._send(503, json.dumps({'error': err}).encode())
             return

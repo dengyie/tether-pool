@@ -132,6 +132,13 @@ def cmd_rotate_node_credential(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_set_plan(args: argparse.Namespace) -> int:
+    rec = us.set_plan_by_name(us.users_file(), args.username, args.plan)
+    us.audit_cli('user.set-plan', target=rec['username'], value=args.plan)
+    print(f'[{rec["username"]}] plan -> {rec["plan"]} (effective={us.effective_plan(rec)})')
+    return 0
+
+
 def cmd_list(_args: argparse.Namespace) -> int:
     with us.locked(us.users_file()):
         records = us.load(us.users_file())
@@ -140,6 +147,7 @@ def cmd_list(_args: argparse.Namespace) -> int:
                   if r.get('expire_ts') else 'never')
         email = r.get('email') or '-'
         print(f'{r["id"]:14} {r["username"]:20} {r.get("role", "user"):6} '
+              f'plan={us.effective_plan(r):4} '
               f'{r.get("status", "active"):9} {us.usage_view(r):34} expire={expire} '
               f'token={r.get("token_id") or "-"} {email}')
     return 0
@@ -199,6 +207,11 @@ def main() -> int:
     p.add_argument('username')
     p.add_argument('node')
     p.set_defaults(func=cmd_rotate_node_credential)
+
+    p = sub.add_parser('set-plan', help='set account plan (free or paid)')
+    p.add_argument('username')
+    p.add_argument('plan', choices=us.VALID_PLANS)
+    p.set_defaults(func=cmd_set_plan)
 
     p = sub.add_parser('list', help='list accounts')
     p.set_defaults(func=cmd_list)

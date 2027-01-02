@@ -80,6 +80,7 @@ from traffic_ingest import (  # noqa: F401 - re-exported for callers/tests
 )
 
 USER_MODE = 0o640
+VALID_PLANS = ('free', 'paid')
 USERNAME_RE = re.compile(r'^[a-z0-9][a-z0-9_-]{2,31}$')
 _LOGIN_FAILS_MAX = auth.LOGIN_FAILS_MAX
 
@@ -191,7 +192,21 @@ def find_by_token_id(records: List[Dict[str, Any]], token_id: str) -> Optional[D
     return None
 
 
+def normalize_plan(plan: Any, *, role: str = 'user') -> str:
+    """Normalize account plan; admins always inherit paid tier."""
+    if str(role or '').strip().lower() == 'admin':
+        return 'paid'
+    return 'paid' if str(plan or '').strip().lower() == 'paid' else 'free'
+
+
+def effective_plan(rec: Optional[Dict[str, Any]]) -> str:
+    """Return effective plan ('free' | 'paid') for a user record (legacy-safe)."""
+    data = rec or {}
+    return normalize_plan(data.get('plan'), role=str(data.get('role') or 'user'))
+
+
 def create_user(path: Path, username: str, password: str, *, role: str = 'user',
+                plan: Optional[str] = None,
                 quota_bytes: int = 0, reset_day: int = 1, expire_ts: int = 0,
                 notes: str = '', token_id: str = '', email: str = '',
                 now: Optional[int] = None) -> Dict[str, Any]:
@@ -202,10 +217,15 @@ def create_user(path: Path, username: str, password: str, *, role: str = 'user',
     err = validate_password(password)
     if err:
         raise ValueError(err)
+    if plan is not None and str(plan).strip() != '':
+        raw_plan = str(plan).strip().lower()
+        if raw_plan not in VALID_PLANS:
+            raise ValueError('套餐类型仅支持 free 或 paid')
     quota_bytes = max(0, int(quota_bytes or 0))
     reset_day = min(28, max(1, int(reset_day or 1)))
     expire_ts = max(0, int(expire_ts or 0))
     role = role if role in ('user', 'admin') else 'user'
+    eff_plan = normalize_plan(plan, role=role)
     err = validate_email(email)
     if err:
         raise ValueError(err)
@@ -223,6 +243,7 @@ def create_user(path: Path, username: str, password: str, *, role: str = 'user',
             'username': username,
             'password': hash_password(password),
             'role': role,
+            'plan': eff_plan,
             'status': 'active',
             'quota_bytes': quota_bytes,
             'reset_day': reset_day,
@@ -406,6 +427,34 @@ def set_status(path: Path, uid: str, status: str) -> Dict[str, Any]:
         r['session_epoch'] = int(r.get('session_epoch', 0) or 0) + 1
 
     return update_user(path, uid, _m)
+
+
+def set_plan(path: Path, uid: str, plan: str) -> Dict[str, Any]:
+    """Switch an account plan between 'free' and 'paid' (admins stay paid)."""
+    norm = str(plan or '').strip().lower()
+    if norm not in VALID_PLANS:
+        raise ValueError('套餐类型仅支持 free 或 paid')
+
+    def _m(r: Dict[str, Any]) -> None:
+        if str(r.get('role') or '').strip().lower() == 'admin' and norm == 'free':
+            raise ValueError('管理员账号固定为付费版，不可降级为免费版')
+        r['plan'] = norm
+
+    return update_user(path, uid, _m)
+
+
+def set_plan_by_name(path: Path, username: str, plan: str) -> Dict[str, Any]:
+    """Switch an account plan by username between 'free' and 'paid' (admins stay paid)."""
+    norm = str(plan or '').strip().lower()
+    if norm not in VALID_PLANS:
+        raise ValueError('套餐类型仅支持 free 或 paid')
+
+    def _m(r: Dict[str, Any]) -> None:
+        if str(r.get('role') or '').strip().lower() == 'admin' and norm == 'free':
+            raise ValueError('管理员账号固定为付费版，不可降级为免费版')
+        r['plan'] = norm
+
+    return _update_by_name(path, username, _m)
 
 
 # ---------------------------------------------------------------- ingest

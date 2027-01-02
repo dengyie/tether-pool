@@ -592,6 +592,7 @@ describe("1. All 10 Pages Render Cleanly & Interactive Flows", () => {
       expect(profileCard.querySelector(".-mt-8")).not.toBeInTheDocument();
       expect(profileCard.innerHTML).not.toMatch(/\bh-24\b|-mt-8/);
       expect(screen.getByText("成员")).toBeInTheDocument();
+      expect(screen.getByText("免费版")).toBeInTheDocument();
       expect(screen.getAllByText("状态正常").length).toBeGreaterThanOrEqual(1);
       const shortcutNav = screen.getByRole("navigation", { name: "快捷入口" });
       expect(shortcutNav.querySelector('a[href="/ippool"]')).toBeInTheDocument();
@@ -1496,6 +1497,48 @@ describe("1. All 10 Pages Render Cleanly & Interactive Flows", () => {
       const createDrawer = screen.getByRole("dialog", { name: "新建用户" });
       expect(createDrawer).toBeInTheDocument();
       expect(createDrawer.querySelector('form[method="post"][action="/admin/users"]')).toBeInTheDocument();
+      const planCreateSelect = createDrawer.querySelector('select[name="plan"]') as HTMLSelectElement;
+      expect(planCreateSelect).toBeInTheDocument();
+      expect(planCreateSelect.value).toBe("free");
+    });
+
+    it("shows plan badges, switches non-admin plan via set-plan, and blocks downgrading admin inline", async () => {
+      const user = userEvent.setup();
+      const mixedAdminData: Extract<PageBootstrap, { page: "admin" }> = {
+        ...adminData,
+        users: [
+          { ...adminData.users[0], plan: "free" },
+          { ...adminData.users[1], role: "admin", plan: "paid" },
+        ],
+      };
+      render(<App bootstrap={mixedAdminData} />);
+      const tableWrap = document.querySelector(".table-wrap") as HTMLElement;
+      expect(within(tableWrap).getByText("免费版")).toBeInTheDocument();
+      expect(within(tableWrap).getByText("付费版")).toBeInTheDocument();
+
+      // Switch alice free -> paid
+      await user.click(within(tableWrap).getByRole("button", { name: "管理 alice" }));
+      const aliceDrawer = screen.getByRole("dialog", { name: "管理账号 · alice" });
+      await user.selectOptions(within(aliceDrawer).getByLabelText("为 alice 选择操作"), "set-plan");
+      const alicePlanSelect = within(aliceDrawer).getByLabelText("alice 操作参数") as HTMLSelectElement;
+      expect(alicePlanSelect.value).toBe("paid");
+      await user.click(within(aliceDrawer).getByRole("button", { name: "执行操作" }));
+      const confirmDialog = screen.getByRole("dialog", { name: "确认执行「切换套餐 (Free/Paid)」" });
+      expect(confirmDialog.textContent).toContain("付费版 (Paid)");
+      await user.click(within(confirmDialog).getByRole("button", { name: "取消" }));
+      await user.click(within(aliceDrawer).getByRole("button", { name: "关闭抽屉" }));
+
+      // Admin user defaults to paid and blocks downgrade to free inline
+      const adminName = mixedAdminData.users[1].username;
+      await user.click(within(tableWrap).getByRole("button", { name: `管理 ${adminName}` }));
+      const ownerDrawer = screen.getByRole("dialog", { name: `管理账号 · ${adminName}` });
+      await user.selectOptions(within(ownerDrawer).getByLabelText(`为 ${adminName} 选择操作`), "set-plan");
+      const ownerPlanSelect = within(ownerDrawer).getByLabelText(`${adminName} 操作参数`) as HTMLSelectElement;
+      expect(ownerPlanSelect.value).toBe("paid");
+      await user.selectOptions(ownerPlanSelect, "free");
+      await user.click(within(ownerDrawer).getByRole("button", { name: "执行操作" }));
+      expect(within(ownerDrawer).getByText("管理员账号固定为付费版，不可降级为免费版")).toBeInTheDocument();
+      expect(screen.queryByRole("dialog", { name: /确认执行/ })).not.toBeInTheDocument();
     });
 
     it("formats adjust-quota +10 as +10 GB (never ++10 GB) and validates negative quota inline without calling fetch", async () => {

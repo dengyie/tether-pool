@@ -91,10 +91,13 @@ def _safe_json(payload: Any) -> str:
 def sanitize_user_summary(user: Dict[str, Any] | None) -> Dict[str, Any]:
     """Return a public-safe UserSummary dict without password hashes or internal fields."""
     u = user or {}
+    role = str(u.get('role') or 'user')
+    plan = 'paid' if (role == 'admin' or str(u.get('plan') or '').strip().lower() == 'paid') else 'free'
     return {
         'id': str(u.get('id') or ''),
         'username': str(u.get('username') or ''),
-        'role': str(u.get('role') or 'user'),
+        'role': role,
+        'plan': plan,
         'status': str(u.get('status') or 'active'),
         'quotaBytes': int(u.get('quota_bytes') or 0),
         'usedBytes': int(u.get('used_bytes') or 0),
